@@ -803,6 +803,14 @@ impl Prefer {
 }
 
 impl SegmentSearch<'_> {
+    /// The traveller's extra change minutes the searches carry (DS-798,
+    /// in [`Self::restrictions`]); 0 for none.
+    #[must_use]
+    pub fn change_extra_minutes(&self) -> u32 {
+        self.restrictions
+            .map_or(0, Restrictions::change_extra_minutes)
+    }
+
     /// One segment, `bound` either way. Returns the itineraries (possibly
     /// none) and `cappedByMaxChanges`, or `Err` for an unrecognised CRS.
     ///
@@ -1307,22 +1315,25 @@ pub struct SegmentResult {
 /// record at all.
 const WAYPOINT_FALLBACK_CHANGE_MINUTES: u32 = 5;
 
-/// The minimum change time a waypoint chain charges at `tiploc` -- the same
-/// figure the CSA/RAPTOR searches charge for an ordinary change there.
-fn waypoint_change_minutes(interchange: &InterchangeData, tiploc: Option<&str>) -> u32 {
-    tiploc.map_or(WAYPOINT_FALLBACK_CHANGE_MINUTES, |tiploc| {
-        match schedule_query::minimum_change_time(interchange, tiploc) {
-            schedule_query::ChangeTime::Finite(minutes) => minutes,
-            schedule_query::ChangeTime::NoInterchange => WAYPOINT_FALLBACK_CHANGE_MINUTES,
-        }
-    })
+/// The minimum change time a waypoint chain charges at `tiploc`, plus the
+/// traveller's `extra` change minutes (DS-798, 0 for none) -- the same
+/// figure the CSA/RAPTOR searches charge for an ordinary change there
+/// (`trip_planner::Restrictions::with_change_extra_minutes`).
+fn waypoint_change_minutes(interchange: &InterchangeData, tiploc: Option<&str>, extra: u32) -> u32 {
+    extra
+        + tiploc.map_or(WAYPOINT_FALLBACK_CHANGE_MINUTES, |tiploc| {
+            match schedule_query::minimum_change_time(interchange, tiploc) {
+                schedule_query::ChangeTime::Finite(minutes) => minutes,
+                schedule_query::ChangeTime::NoInterchange => WAYPOINT_FALLBACK_CHANGE_MINUTES,
+            }
+        })
 }
 
 /// When the traveller can leave the waypoint `itinerary` arrives at: its
-/// arrival plus the minimum change time at the `TIPLOC` it arrives at.
-fn ready_after(itinerary: &PlannedItinerary, interchange: &InterchangeData) -> u32 {
+/// arrival plus the change time at the `TIPLOC` it arrives at.
+fn ready_after(itinerary: &PlannedItinerary, interchange: &InterchangeData, extra: u32) -> u32 {
     itinerary.arrival_min
-        + waypoint_change_minutes(interchange, itinerary.arrival_tiploc.as_deref())
+        + waypoint_change_minutes(interchange, itinerary.arrival_tiploc.as_deref(), extra)
 }
 
 /// The earliest a segment following `itineraries` can start: the earliest
@@ -1333,10 +1344,11 @@ fn ready_after(itinerary: &PlannedItinerary, interchange: &InterchangeData) -> u
 pub fn chain_ready_min(
     itineraries: &[PlannedItinerary],
     interchange: &InterchangeData,
+    extra: u32,
 ) -> Option<u32> {
     itineraries
         .iter()
-        .map(|itinerary| ready_after(itinerary, interchange))
+        .map(|itinerary| ready_after(itinerary, interchange, extra))
         .min()
 }
 
@@ -1349,6 +1361,7 @@ pub fn chain_ready_min(
 pub fn chain_deadline_min(
     itineraries: &[PlannedItinerary],
     interchange: &InterchangeData,
+    extra: u32,
 ) -> Option<u32> {
     itineraries
         .iter()
@@ -1356,6 +1369,7 @@ pub fn chain_deadline_min(
             itinerary.departure_min.checked_sub(waypoint_change_minutes(
                 interchange,
                 itinerary.departure_tiploc.as_deref(),
+                extra,
             ))
         })
         .max()
@@ -2014,6 +2028,7 @@ fn plan_trip_joint(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, Stri
     }
     let search = &input.search;
     let interchange = search.interchange;
+    let extra = search.change_extra_minutes();
     let mut stops: Vec<&str> = vec![input.origin_crs];
     stops.extend(input.waypoints.iter().map(String::as_str));
     stops.push(input.destination_crs);
@@ -2252,7 +2267,7 @@ fn plan_trip_joint(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, Stri
     match input.time {
         TimeBound::DepartAfter(start) => {
             segments[0].depart_after_min = Some(start);
-            set_waypoint_ready_mins(&mut segments, interchange);
+            set_waypoint_ready_mins(&mut segments, interchange, extra);
         }
         TimeBound::ArriveBy(deadline) => {
             segments[last - 1].arrive_by_min = Some(deadline);
@@ -2263,7 +2278,7 @@ fn plan_trip_joint(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, Stri
                             &segments[index].itineraries[j],
                             &segments[index + 1].itineraries[j],
                         );
-                        waypoint_deadline_min(previous, next, interchange)
+                        waypoint_deadline_min(previous, next, interchange, extra)
                     })
                     .max();
                 segments[index].arrive_by_min = latest;
@@ -2396,12 +2411,13 @@ pub fn waypoint_ready_min(
     previous: &PlannedItinerary,
     next: &PlannedItinerary,
     interchange: &InterchangeData,
+    extra: u32,
 ) -> u32 {
     if next.continues_previous_train {
         previous.arrival_min
     } else {
         previous.arrival_min
-            + waypoint_change_minutes(interchange, next.departure_tiploc.as_deref())
+            + waypoint_change_minutes(interchange, next.departure_tiploc.as_deref(), extra)
     }
 }
 
@@ -2411,13 +2427,17 @@ pub fn waypoint_ready_min(
 /// ([`waypoint_ready_min`]); `None` when no journey was found. The live
 /// overlay calls it again once the legs carry live times, so a later
 /// segment's `departAfter` is the live arrival plus the change time.
-pub fn set_waypoint_ready_mins(segments: &mut [SegmentResult], interchange: &InterchangeData) {
+pub fn set_waypoint_ready_mins(
+    segments: &mut [SegmentResult],
+    interchange: &InterchangeData,
+    extra: u32,
+) {
     for index in 1..segments.len() {
         let ready = segments[index - 1]
             .itineraries
             .iter()
             .zip(&segments[index].itineraries)
-            .map(|(previous, next)| waypoint_ready_min(previous, next, interchange))
+            .map(|(previous, next)| waypoint_ready_min(previous, next, interchange, extra))
             .min();
         segments[index].depart_after_min = ready;
     }
@@ -2429,6 +2449,7 @@ fn waypoint_deadline_min(
     previous: &PlannedItinerary,
     next: &PlannedItinerary,
     interchange: &InterchangeData,
+    extra: u32,
 ) -> u32 {
     let _ = previous;
     if next.continues_previous_train {
@@ -2437,6 +2458,7 @@ fn waypoint_deadline_min(
         next.departure_min.saturating_sub(waypoint_change_minutes(
             interchange,
             next.departure_tiploc.as_deref(),
+            extra,
         ))
     }
 }
@@ -2572,6 +2594,7 @@ pub struct JourneySummary {
 pub fn journey_summaries(
     segments: &[SegmentResult],
     interchange: &InterchangeData,
+    extra: u32,
 ) -> Vec<JourneySummary> {
     let Some(count) = segments.first().map(|s| s.itineraries.len()) else {
         return Vec::new();
@@ -2599,7 +2622,7 @@ pub fn journey_summaries(
                 Some(
                     parts.iter().all(|p| p.live_feasible != Some(false))
                         && parts.windows(2).all(|pair| {
-                            waypoint_ready_min(pair[0], pair[1], interchange)
+                            waypoint_ready_min(pair[0], pair[1], interchange, extra)
                                 <= pair[1].departure_min
                         }),
                 )
@@ -2637,7 +2660,8 @@ pub fn label_options(
     time: TimeBound,
     prefer_codes: Option<&[String]>,
 ) {
-    let summaries = journey_summaries(segments, interchange);
+    // The labels read times and changes only, never `liveFeasible`.
+    let summaries = journey_summaries(segments, interchange, 0);
     if summaries.is_empty() {
         return;
     }
@@ -2710,6 +2734,7 @@ pub fn label_options(
 /// infeasible plan fails on.
 fn plan_chained(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, String> {
     let interchange = input.search.interchange;
+    let extra = input.search.change_extra_minutes();
     let mut stops: Vec<&str> = vec![input.origin_crs];
     stops.extend(input.waypoints.iter().map(String::as_str));
     stops.push(input.destination_crs);
@@ -2739,7 +2764,7 @@ fn plan_chained(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, String>
             for (&(from, to), (from_tiplocs, to_tiplocs)) in pairs.iter().zip(&resolved) {
                 let start = match segments.last() {
                     None => Some(first),
-                    Some(previous) => chain_ready_min(&previous.itineraries, interchange),
+                    Some(previous) => chain_ready_min(&previous.itineraries, interchange, extra),
                 };
                 let Some(start) = start else {
                     segments.push(empty(from, to));
@@ -2761,7 +2786,7 @@ fn plan_chained(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, String>
             for (&(from, to), (from_tiplocs, to_tiplocs)) in pairs.iter().zip(&resolved).rev() {
                 let deadline = match segments.last() {
                     None => Some(last),
-                    Some(next) => chain_deadline_min(&next.itineraries, interchange),
+                    Some(next) => chain_deadline_min(&next.itineraries, interchange, extra),
                 };
                 let Some(deadline) = deadline else {
                     segments.push(empty(from, to));
@@ -3057,7 +3082,19 @@ fn explain_empty_segment(
         search.fastest(&from_tiplocs, &to_tiplocs, bound, restrictions)
     };
 
-    let restricted = search.restrictions.is_some();
+    // The traveller's extra change minutes (DS-798) are not a restriction
+    // to blame: every variant below keeps them, and "unrestricted" is the
+    // search with them alone.
+    let extra = search.change_extra_minutes();
+    let with_extra = |base: Option<Restrictions>| -> Option<Restrictions> {
+        match base {
+            _ if extra == 0 => base,
+            Some(base) => Some(base.with_change_extra_minutes(extra)),
+            None => Some(Restrictions::default().with_change_extra_minutes(extra)),
+        }
+    };
+    let unrestricted = with_extra(None);
+    let restricted = search.restrictions.is_some_and(|r| !r.is_empty());
     let rule = search
         .restrictions
         .and_then(Restrictions::operator_rule)
@@ -3068,12 +3105,12 @@ fn explain_empty_segment(
         let base = build_restrictions(search.connections, search.interchange, input.passes, lists)
             .ok()
             .flatten();
-        match (&rule, with_rule) {
+        with_extra(match (&rule, with_rule) {
             (Some(rule), true) => Some(base.unwrap_or_default().with_operator_rule(rule.clone())),
             _ => base,
-        }
+        })
     };
-    if restricted && found(bound, None).is_some() {
+    if restricted && found(bound, unrestricted.as_ref()).is_some() {
         if let Some(rule) = &rule
             && let Some(reason) = explain_operator_rule(
                 input,
@@ -4355,7 +4392,7 @@ mod tests {
                 assert_eq!(train_uids(&segments[1].itineraries[0]), vec!["T1"]);
                 assert!(!segments[0].itineraries[0].continues_previous_train);
                 assert!(segments[1].itineraries[0].continues_previous_train);
-                let journeys = journey_summaries(&segments, &stations());
+                let journeys = journey_summaries(&segments, &stations(), 0);
                 assert_eq!(journeys.len(), 1);
                 assert_eq!(journeys[0].change_count, 0, "no change at MKC");
                 assert_eq!(
@@ -4436,7 +4473,7 @@ mod tests {
                 vec![vec!["D1"], vec!["U3"]],
             ]
         );
-        let journeys = journey_summaries(&segments, &stations());
+        let journeys = journey_summaries(&segments, &stations(), 0);
         assert_eq!(
             journeys.iter().map(|j| j.change_count).collect::<Vec<_>>(),
             vec![0, 2]
@@ -4477,7 +4514,7 @@ mod tests {
         );
         assert!(!segments[1].itineraries[1].continues_previous_train);
         assert!(segments[2].itineraries[1].continues_previous_train);
-        let journeys = journey_summaries(&segments, &stations());
+        let journeys = journey_summaries(&segments, &stations(), 0);
         assert_eq!(
             journeys
                 .iter()
@@ -4594,7 +4631,7 @@ mod tests {
     }
 
     fn via_hits(segments: &[SegmentResult]) -> Vec<Vec<(String, usize, usize, &'static str)>> {
-        journey_summaries(segments, &stations())
+        journey_summaries(segments, &stations(), 0)
             .iter()
             .map(|journey| {
                 journey
@@ -4689,7 +4726,7 @@ mod tests {
         let (connections, passes) = day(&[("F1", F1), ("S1", S1), ("N1", N1)]);
         let none = AvoidLists::default();
         let matched = |segments: &[SegmentResult]| -> Vec<(String, Option<String>, &str)> {
-            journey_summaries(segments, &stations())[0]
+            journey_summaries(segments, &stations(), 0)[0]
                 .via_satisfied_by
                 .iter()
                 .map(|v| (v.crs.clone(), v.matched_crs.clone(), v.how))
@@ -5242,7 +5279,7 @@ mod tests {
         };
         assert_eq!(counts(&segments[0]), [1, 0]);
         assert_eq!(counts(&segments[1]), [1, 0]);
-        let journeys = journey_summaries(&segments, &stations());
+        let journeys = journey_summaries(&segments, &stations(), 0);
         assert_eq!(
             journeys
                 .iter()

@@ -321,9 +321,17 @@ enum SessionFailure {
 /// worked out once. It records nothing itself; each caller records the
 /// rejection it turns into a response.
 async fn resolve_session(parts: &Parts, app: &App) -> Result<AuthenticatedUser, SessionFailure> {
+    resolve_session_headers(&parts.headers, app).await
+}
+
+/// [`resolve_session`] on the request's headers alone.
+async fn resolve_session_headers(
+    headers: &HeaderMap,
+    app: &App,
+) -> Result<AuthenticatedUser, SessionFailure> {
     use crate::session_events::{ReadFuture, Resolution};
 
-    let token = parse_cookie(&parts.headers, SESSION_COOKIE_NAME);
+    let token = parse_cookie(headers, SESSION_COOKIE_NAME);
     let resolution = crate::session_events::resolve(
         token.as_deref(),
         crate::data::users::SessionLifetime::from_config(&app.config).max_age_days,
@@ -445,6 +453,22 @@ async fn slide_session_expiry(app: &App, hashed: &str, session: &crate::data::us
 /// (today, only the `500` DB-error case) propagates as a real error
 /// response, exactly like it would for a route requiring auth outright.
 pub struct OptionalAuthenticatedUser(pub Option<AuthenticatedUser>);
+
+/// [`OptionalAuthenticatedUser`] read on demand, for a handler that needs
+/// the session only sometimes (`/Trips/plan`'s stored change time, DS-798),
+/// so a request that does not need it costs no session read. `Ok(None)` for
+/// an anonymous request, without recording anything; `Err` when the lookup
+/// itself failed.
+pub async fn optional_session_user(
+    headers: &HeaderMap,
+    app: &App,
+) -> Result<Option<AuthenticatedUser>, (StatusCode, String)> {
+    match resolve_session_headers(headers, app).await {
+        Ok(user) => Ok(Some(user)),
+        Err(SessionFailure::Anonymous(_)) => Ok(None),
+        Err(SessionFailure::Unavailable(response)) => Err(response),
+    }
+}
 
 impl FromRequestParts<App> for OptionalAuthenticatedUser {
     type Rejection = (StatusCode, String);

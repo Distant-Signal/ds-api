@@ -3,6 +3,33 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-29: `GET /Trips/plan?extraChangeMinutes=` and `appliedExtraChangeMinutes` (DS-798)
+
+Additive, and only while `JOURNEY_TIGHT_CONNECTIONS` is on (off, the plan is
+as before and nothing is echoed). No migration, no grant, no change to
+`api-types/openapi/v1.json`; `api-types/api.ts` gains
+`TripPlanResponse.appliedExtraChangeMinutes`.
+
+- `?extraChangeMinutes=0..30` (whole minutes): plan every change with that
+  much more than the station's minimum change time, from any caller. A `400`
+  (`extraChangeMinutes must be a whole number from 0 to 30, not '<value>'`)
+  for anything else, before any database read; absent or empty is not given.
+- Without it, a browser session's own `changeExtraMinutes` setting
+  (`PUT /public/preferences/change-time`) applies. The parameter overrides
+  it; `extraChangeMinutes=0` plans without it. A request with an
+  `Authorization` header (a personal token) or no session never gets the
+  stored setting.
+- `appliedExtraChangeMinutes`: the minutes applied, present only when more
+  than 0. A session's response is `private, no-store`.
+- The first boarding and staying aboard are free; a change after a walk or
+  at a waypoint needs it too. A plan with it may have fewer options or a
+  later arrival. Live `interchangeFeasible` and `liveFeasible` use it.
+  See [trip-plan-live.md](trip-plan-live.md).
+
+DS-MCP: no change needed. It calls `/Trips/plan` without a session, so the
+stored setting never applies; it may pass `extraChangeMinutes` for a user
+who asks for more time to change.
+
 ## 2026-11-28: platform pseudo-CRS names on boards and train lists (DS-800)
 
 Names only, no shape change. A destination or origin the timetable gives as

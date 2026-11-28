@@ -221,8 +221,11 @@ impl<'a> Search<'a> {
             return id;
         }
         let allows_interchange = restrictions::allows_interchange(self.restrictions, tiploc);
+        // Plus the traveller's own extra (DS-798), as `csa::Scan::stop_id`.
         let change_time = match minimum_change_time(self.interchange, tiploc) {
-            ChangeTime::Finite(minutes) => Some(minutes),
+            ChangeTime::Finite(minutes) => {
+                Some(minutes + restrictions::change_extra(self.restrictions))
+            }
             ChangeTime::NoInterchange => None,
         };
         let id = self.stops.len();
