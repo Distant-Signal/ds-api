@@ -66,6 +66,7 @@ SQLX_TEST_SKIPS = (
     "routes::change_time_db_tests",
     "corpus::db_tests",
     "crosswalk::db_tests",
+    "crs_names::db_tests",
     "freshness::db_tests",
     "line_timetable::db_tests",
     "routes::auth::logout_everywhere_db_tests",

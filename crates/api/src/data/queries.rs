@@ -5512,7 +5512,9 @@ pub async fn movement_events_for_train(
 /// batched sibling of the `LEFT JOIN stations` pattern used everywhere else
 /// in this data model (`pin_origin_name`, etc.), for a stop list built from
 /// several separate CRS codes rather than one join target. A code with no
-/// reference row is simply absent from the map.
+/// reference row is simply absent from the map, except a platform or other
+/// pseudo-CRS code (`RDZ`), which takes its CORPUS name or its catalogue
+/// alias's station name (`data::crs_names`).
 ///
 /// Keys are [`normalize_code`]d CRS codes (the stored form), matching
 /// this file's single TIPLOC/CRS normalization convention (see
@@ -5552,6 +5554,9 @@ pub async fn station_names_for_crs_batch(
             }
         }
     }
+    // Platform and other pseudo-CRS codes with no `stations` row: the
+    // CORPUS name, or the catalogue alias's station (`data::crs_names`).
+    crate::data::crs_names::fill_missing_names(pool, crs_codes, &mut names).await?;
     Ok(names)
 }
 
