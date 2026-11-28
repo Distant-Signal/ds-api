@@ -1327,6 +1327,7 @@ async fn session_cleanup_sweep_loop(app: App) {
         regular_journey_days: app.config.regular_journey_retention_days,
         stale_push_subscription_days: app.config.stale_push_subscription_days,
         inactive_account_days: app.config.inactive_account_retention_days,
+        personal_token_idle_days: app.personal_tokens.settings.idle_days,
     };
     loop {
         interval.tick().await;

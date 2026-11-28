@@ -30,8 +30,14 @@ pub struct RetentionPolicy {
     /// Push subscriptions of users who have not logged in for this many
     /// days (and whose subscription was not renewed in that time either).
     pub stale_push_subscription_days: i64,
-    /// Whole accounts with no login for this many days and no live session.
+    /// Whole accounts with no activity for this many days (the latest of
+    /// the login and the last connected-app grant or personal token
+    /// activity), no live session, no live grant and no live token.
     pub inactive_account_days: i64,
+    /// `PERSONAL_TOKENS_IDLE_DAYS`: how long a personal API token may sit
+    /// unused and still count as live, which keeps its owner's account out
+    /// of the inactive-account sweep. Only read when that sweep is on.
+    pub personal_token_idle_days: i64,
     /// Regular-journey occurrences (journeys made from a template) whose
     /// last leg is more than this many days ago, when nothing on them
     /// matters for Delay Repay ([`prune_regular_occurrences`]; regular
@@ -137,16 +143,41 @@ pub async fn prune_personal_data(
 
     if policy.inactive_account_days > 0 {
         let cutoff = now - Duration::days(policy.inactive_account_days);
-        let inactive: Vec<String> = sqlx::query_scalar(
-            "SELECT u.id FROM users u \
-             WHERE u.last_login_at < $1 \
-               AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = u.id AND s.expires_at > $2) \
-             ORDER BY u.last_login_at \
+        // Using DS-MCP or a personal token never touches `last_login_at`, so
+        // the window runs from the latest of the login and the user's last
+        // grant or token activity (created, used, revoked, and for a token
+        // expired: a future expiry is not activity). A grant or token that can still be used
+        // (`grant_live_sql`, `token_live_sql`: the auth paths' predicates)
+        // protects the account outright.
+        let inactive: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT a.id FROM ( \
+                 SELECT u.id, GREATEST( \
+                     u.last_login_at, \
+                     COALESCE((SELECT max(GREATEST(g.created_at, g.last_used_at, g.revoked_at)) \
+                               FROM delegated_grants g WHERE g.user_id = u.id), u.last_login_at), \
+                     COALESCE((SELECT max(GREATEST(t.created_at, t.last_used_at, t.revoked_at, \
+                                                   CASE WHEN t.expires_at <= $2 \
+                                                         AND (t.revoked_at IS NULL \
+                                                              OR t.revoked_at >= t.expires_at) \
+                                                        THEN t.expires_at END)) \
+                               FROM personal_api_tokens t WHERE t.user_id = u.id), u.last_login_at) \
+                 ) AS last_active \
+                 FROM users u \
+                 WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = u.id AND s.expires_at > $2) \
+                   AND NOT EXISTS (SELECT 1 FROM delegated_grants g WHERE g.user_id = u.id AND {}) \
+                   AND NOT EXISTS (SELECT 1 FROM personal_api_tokens t WHERE t.user_id = u.id AND {}) \
+             ) a \
+             WHERE a.last_active < $1 \
+             ORDER BY a.last_active, a.id \
              LIMIT $3",
-        )
+            crate::data::delegated::grant_live_sql("g", "$2", "$4"),
+            crate::data::personal_tokens::token_live_sql("t", "$2", "$5"),
+        ))
         .bind(cutoff)
         .bind(now)
         .bind(MAX_ACCOUNTS_PER_RUN)
+        .bind(i32::try_from(crate::auth::delegated::GRANT_IDLE_DAYS)?)
+        .bind(i32::try_from(policy.personal_token_idle_days)?)
         .fetch_all(pool)
         .await?;
         for user_id in inactive {
@@ -404,6 +435,7 @@ mod db_tests {
         past_travel_days: 0,
         stale_push_subscription_days: 0,
         inactive_account_days: 0,
+        personal_token_idle_days: 90,
         regular_journey_days: 0,
     };
 
@@ -642,6 +674,15 @@ mod db_tests {
         .execute(&pool)
         .await
         .unwrap();
+        // The seeded grant and token are live and would protect `gone`
+        // (covered below); this test is about the login and session rules.
+        for table in ["delegated_grants", "personal_api_tokens"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE user_id = $1"))
+                .bind(gone)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         // `gone`'s seeded session is expired; `ret-inact-session` has a live one.
         sqlx::query("UPDATE sessions SET expires_at = NOW() - INTERVAL '1 day' WHERE user_id = $1")
             .bind(gone)
@@ -690,6 +731,418 @@ mod db_tests {
         .unwrap();
         assert_eq!(role, "owner");
         cleanup(&pool, "ret-inact-").await;
+    }
+
+    // --- Inactive accounts and connected-app / personal-token activity
+    // (DS-775). Times are explicit so the boundaries are exact. ----------
+
+    fn ago(now: DateTime<Utc>, days: i64) -> DateTime<Utc> {
+        now - Duration::days(days)
+    }
+
+    async fn seed_login(pool: &PgPool, id: &str, login: DateTime<Utc>) {
+        seed_user(pool, id).await;
+        sqlx::query("UPDATE users SET last_login_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(login)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn seed_grant(
+        pool: &PgPool,
+        owner: &str,
+        client: &str,
+        created: DateTime<Utc>,
+        used: Option<DateTime<Utc>>,
+        revoked: Option<DateTime<Utc>>,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO delegated_grants (user_id, client, client_display_name, scopes, \
+                 created_at, last_used_at, revoked_at, revoked_reason) \
+             VALUES ($1, $2, 'App', '{journeys:read}', $3, $4, $5, \
+                     CASE WHEN $5::timestamptz IS NULL THEN NULL ELSE 'user' END) RETURNING id",
+        )
+        .bind(owner)
+        .bind(client)
+        .bind(created)
+        .bind(used)
+        .bind(revoked)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn seed_token(
+        pool: &PgPool,
+        owner: &str,
+        name: &str,
+        created: DateTime<Utc>,
+        used: Option<DateTime<Utc>>,
+        expires: DateTime<Utc>,
+        revoked: Option<DateTime<Utc>>,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO personal_api_tokens (user_id, name, token_hash, hint, scopes, \
+                 created_at, last_used_at, expires_at, revoked_at, revoked_reason) \
+             VALUES ($1, $2, sha256(convert_to($1 || $2, 'UTF8')), 'AbC1', '{lines:read}', \
+                     $3, $4, $5, $6, CASE WHEN $6::timestamptz IS NULL THEN NULL ELSE 'user' END) \
+             RETURNING id",
+        )
+        .bind(owner)
+        .bind(name)
+        .bind(created)
+        .bind(used)
+        .bind(expires)
+        .bind(revoked)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn exists(pool: &PgPool, id: &str) -> bool {
+        count(pool, "SELECT COUNT(*) FROM users WHERE id = $1", id).await == 1
+    }
+
+    const INACTIVE_730: RetentionPolicy = RetentionPolicy {
+        inactive_account_days: 730,
+        personal_token_idle_days: 90,
+        ..OFF
+    };
+
+    /// The window runs from the latest of the login and the grant's
+    /// activity: 800 days since login, but a grant last used 100 days ago
+    /// and revoked 10 days ago (the idle revocation, as the hourly sweep
+    /// would have made it) keeps the account; once that is also older than
+    /// the window, the account goes.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn inactivity_runs_from_the_latest_grant_activity() {
+        let pool = connect().await;
+        cleanup(&pool, "ret-act-g").await;
+        let now = Utc::now();
+        seed_login(&pool, "ret-act-g-recent", ago(now, 800)).await;
+        seed_grant(
+            &pool,
+            "ret-act-g-recent",
+            "ds-mcp",
+            ago(now, 300),
+            Some(ago(now, 100)),
+            Some(ago(now, 10)),
+        )
+        .await;
+        seed_login(&pool, "ret-act-g-old", ago(now, 800)).await;
+        seed_grant(
+            &pool,
+            "ret-act-g-old",
+            "ds-mcp",
+            ago(now, 900),
+            Some(ago(now, 850)),
+            Some(ago(now, 740)),
+        )
+        .await;
+        // Revoked without ever being used: created_at and revoked_at count.
+        seed_login(&pool, "ret-act-g-unused", ago(now, 800)).await;
+        seed_grant(
+            &pool,
+            "ret-act-g-unused",
+            "ds-mcp",
+            ago(now, 750),
+            None,
+            Some(ago(now, 735)),
+        )
+        .await;
+        seed_login(&pool, "ret-act-g-nothing", ago(now, 800)).await;
+        // Someone else's live grant protects only its owner.
+        seed_login(&pool, "ret-act-g-owner", ago(now, 800)).await;
+        seed_grant(
+            &pool,
+            "ret-act-g-owner",
+            "ds-mcp",
+            ago(now, 5),
+            Some(ago(now, 1)),
+            None,
+        )
+        .await;
+
+        prune_personal_data(&pool, INACTIVE_730, now).await.unwrap();
+        assert!(exists(&pool, "ret-act-g-recent").await, "800/100/10 case");
+        assert!(!exists(&pool, "ret-act-g-old").await, "latest 740 days");
+        assert!(!exists(&pool, "ret-act-g-unused").await, "latest 735 days");
+        assert!(
+            !exists(&pool, "ret-act-g-nothing").await,
+            "no grants at all"
+        );
+        assert!(exists(&pool, "ret-act-g-owner").await, "live grant kept");
+        cleanup(&pool, "ret-act-g").await;
+    }
+
+    /// A user with only an old token: the window runs from its last use,
+    /// expiry (once passed) or revocation; another user's token does not
+    /// protect; a live token protects whatever its age.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn inactivity_runs_from_the_latest_token_activity() {
+        let pool = connect().await;
+        cleanup(&pool, "ret-act-t").await;
+        let now = Utc::now();
+        // Expired 200 days ago, never revoked: expiry is the latest date.
+        seed_login(&pool, "ret-act-t-expired", ago(now, 800)).await;
+        seed_token(
+            &pool,
+            "ret-act-t-expired",
+            "a",
+            ago(now, 900),
+            Some(ago(now, 750)),
+            ago(now, 200),
+            None,
+        )
+        .await;
+        // Used 745 days ago, expired 740 days ago: older than the window.
+        seed_login(&pool, "ret-act-t-gone", ago(now, 800)).await;
+        seed_token(
+            &pool,
+            "ret-act-t-gone",
+            "a",
+            ago(now, 900),
+            Some(ago(now, 745)),
+            ago(now, 740),
+            None,
+        )
+        .await;
+        // Revoked 20 days ago, though it would only have expired later.
+        seed_login(&pool, "ret-act-t-revoked", ago(now, 800)).await;
+        seed_token(
+            &pool,
+            "ret-act-t-revoked",
+            "a",
+            ago(now, 900),
+            Some(ago(now, 800)),
+            now + Duration::days(100),
+            Some(ago(now, 20)),
+        )
+        .await;
+        // Idle-revoked 735 days ago with a far future expiry: the future
+        // expiry is not activity.
+        seed_login(&pool, "ret-act-t-future", ago(now, 800)).await;
+        seed_token(
+            &pool,
+            "ret-act-t-future",
+            "a",
+            ago(now, 900),
+            Some(ago(now, 830)),
+            now + Duration::days(300),
+            Some(ago(now, 735)),
+        )
+        .await;
+        seed_login(&pool, "ret-act-t-other", ago(now, 800)).await;
+        seed_login(&pool, "ret-act-t-owner", ago(now, 800)).await;
+        seed_token(
+            &pool,
+            "ret-act-t-owner",
+            "a",
+            ago(now, 5),
+            None,
+            now + Duration::days(30),
+            None,
+        )
+        .await;
+
+        prune_personal_data(&pool, INACTIVE_730, now).await.unwrap();
+        assert!(exists(&pool, "ret-act-t-expired").await);
+        assert!(!exists(&pool, "ret-act-t-gone").await);
+        assert!(exists(&pool, "ret-act-t-revoked").await);
+        assert!(!exists(&pool, "ret-act-t-future").await);
+        assert!(!exists(&pool, "ret-act-t-other").await, "not protected");
+        assert!(exists(&pool, "ret-act-t-owner").await);
+
+        // A token still live under a long idle limit protects its owner
+        // although its last use is outside the window.
+        seed_login(&pool, "ret-act-t-live", ago(now, 900)).await;
+        seed_token(
+            &pool,
+            "ret-act-t-live",
+            "a",
+            ago(now, 900),
+            Some(ago(now, 800)),
+            now + Duration::days(30),
+            None,
+        )
+        .await;
+        seed_login(&pool, "ret-act-t-idle", ago(now, 900)).await;
+        seed_token(
+            &pool,
+            "ret-act-t-idle",
+            "a",
+            ago(now, 900),
+            Some(ago(now, 800)),
+            now + Duration::days(30),
+            None,
+        )
+        .await;
+        let long_idle = RetentionPolicy {
+            personal_token_idle_days: 1000,
+            ..INACTIVE_730
+        };
+        prune_personal_data(&pool, long_idle, now).await.unwrap();
+        assert!(
+            exists(&pool, "ret-act-t-live").await,
+            "live under 1000 days"
+        );
+        assert!(
+            exists(&pool, "ret-act-t-idle").await,
+            "live under 1000 days"
+        );
+        prune_personal_data(&pool, INACTIVE_730, now).await.unwrap();
+        assert!(!exists(&pool, "ret-act-t-live").await, "idle under 90 days");
+        cleanup(&pool, "ret-act-t").await;
+    }
+
+    /// Exactly the window: a login (or grant activity) 730 days ago is not
+    /// yet inactive; a second older is.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn the_inactivity_boundary_is_exactly_the_window() {
+        let pool = connect().await;
+        cleanup(&pool, "ret-act-b").await;
+        let now = Utc::now();
+        let cutoff = ago(now, 730);
+        seed_login(&pool, "ret-act-b-on", cutoff).await;
+        seed_login(&pool, "ret-act-b-past", cutoff - Duration::seconds(1)).await;
+        seed_login(&pool, "ret-act-b-grant-on", ago(now, 900)).await;
+        seed_grant(
+            &pool,
+            "ret-act-b-grant-on",
+            "ds-mcp",
+            ago(now, 900),
+            None,
+            Some(cutoff),
+        )
+        .await;
+        seed_login(&pool, "ret-act-b-grant-past", ago(now, 900)).await;
+        seed_grant(
+            &pool,
+            "ret-act-b-grant-past",
+            "ds-mcp",
+            ago(now, 900),
+            None,
+            Some(cutoff - Duration::seconds(1)),
+        )
+        .await;
+        prune_personal_data(&pool, INACTIVE_730, now).await.unwrap();
+        assert!(exists(&pool, "ret-act-b-on").await);
+        assert!(!exists(&pool, "ret-act-b-past").await);
+        assert!(exists(&pool, "ret-act-b-grant-on").await);
+        assert!(!exists(&pool, "ret-act-b-grant-past").await);
+        cleanup(&pool, "ret-act-b").await;
+    }
+
+    /// The liveness SQL the inactive-account sweep uses agrees with the
+    /// auth paths' own checks (`auth::delegated`, `personal_tokens::gate`)
+    /// at every boundary: the idle limit to the second, an expiry at
+    /// exactly `now`, and a revoked row.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn the_liveness_sql_matches_the_auth_checks() {
+        use crate::auth::delegated::GRANT_IDLE_DAYS;
+        let pool = connect().await;
+        cleanup(&pool, "ret-act-e").await;
+        seed_user(&pool, "ret-act-e-user").await;
+        let now = Utc::now();
+        let grant_live = crate::data::delegated::grant_live_sql("g", "$2", "$3");
+        let token_live = crate::data::personal_tokens::token_live_sql("t", "$2", "$3");
+        let offsets = [
+            Duration::days(GRANT_IDLE_DAYS) - Duration::seconds(1),
+            Duration::days(GRANT_IDLE_DAYS),
+            Duration::days(GRANT_IDLE_DAYS) + Duration::seconds(1),
+        ];
+        for (i, offset) in offsets.into_iter().enumerate() {
+            let last_use = now - offset;
+            // The auth path's test, as written in the two gates.
+            let idle = now - last_use > Duration::days(GRANT_IDLE_DAYS);
+            let auth_live = !idle;
+            let id = seed_grant(
+                &pool,
+                "ret-act-e-user",
+                &format!("c{i}"),
+                ago(now, 400),
+                Some(last_use),
+                None,
+            )
+            .await;
+            let sql_live: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM delegated_grants g WHERE g.id = $1 AND {grant_live})"
+            ))
+            .bind(id)
+            .bind(now)
+            .bind(i32::try_from(GRANT_IDLE_DAYS).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(sql_live, auth_live, "grant, offset {offset}");
+
+            let id = seed_token(
+                &pool,
+                "ret-act-e-user",
+                &format!("t{i}"),
+                ago(now, 400),
+                Some(last_use),
+                now + Duration::days(10),
+                None,
+            )
+            .await;
+            let sql_live: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM personal_api_tokens t WHERE t.id = $1 AND {token_live})"
+            ))
+            .bind(id)
+            .bind(now)
+            .bind(i32::try_from(GRANT_IDLE_DAYS).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(sql_live, auth_live, "token, offset {offset}");
+        }
+        // Expiry: the gate refuses `expires_at <= now`.
+        for (i, expires) in [now - Duration::seconds(1), now, now + Duration::seconds(1)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = seed_token(
+                &pool,
+                "ret-act-e-user",
+                &format!("x{i}"),
+                ago(now, 5),
+                None,
+                expires,
+                None,
+            )
+            .await;
+            let sql_live: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM personal_api_tokens t WHERE t.id = $1 AND {token_live})"
+            ))
+            .bind(id)
+            .bind(now)
+            .bind(90_i32)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let refused = expires <= now;
+            assert_eq!(sql_live, !refused, "expiry {i}");
+        }
+        // A revoked row is never live.
+        let id = seed_grant(&pool, "ret-act-e-user", "rv", now, Some(now), Some(now)).await;
+        let sql_live: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT 1 FROM delegated_grants g WHERE g.id = $1 AND {grant_live})"
+        ))
+        .bind(id)
+        .bind(now)
+        .bind(90_i32)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!sql_live);
+        cleanup(&pool, "ret-act-e").await;
     }
 
     /// The usage-analytics sweep runs even with every switchable limit off.

@@ -137,6 +137,8 @@ To turn it on for ds-mcp:
 | Account deletion | Rows cascade |
 | **Kill switch:** `enabled: false` for the client | Every token for it `401` at once, and its listener is not bound if no client is enabled |
 
+A grant's use counts as account activity for the optional inactive-account deletion (`INACTIVE_ACCOUNT_RETENTION_DAYS`, `personal-data-retention.md`): an account with a live grant is never deleted as inactive, and its window runs from the grant's last use or revocation.
+
 For a suspected ds-mcp compromise: set `enabled: false` and deploy, rotate
 the `distant-signal-api` secret in Authentik, and if needed revoke every
 grant:
