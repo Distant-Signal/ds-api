@@ -3,6 +3,19 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-28: `via` on station board rows (DS-795)
+
+Additive, behind the same `STATION_BOARD_ENABLED` switch. Every
+`StationBoardDeparture` and `StationBoardArrival` row gains `via`
+(`string | null`, `api-types/api.ts`), `null` except for a loop (circular)
+working: a departure whose `destinationCrs` is the board's own station, or an
+arrival whose `originCrs` equals its `destinationCrs`. It is the station name
+of the stop nearest the middle of the journey by booked time (the apex of the
+loop), derived from the timetable's calling pattern in one extra batched read
+over the rows kept; the client shows "London Waterloo via Hounslow". No
+migration, no grant, no new ingest, no change to `api-types/openapi/v1.json`.
+**A client must tolerate a field it does not know.**
+
 ## 2026-11-28: custom lines no longer take `headcodePrefixes` (DS-804)
 
 `POST /public/lines` and `PUT /public/lines/{id}` now answer `400` ("Headcode prefixes
