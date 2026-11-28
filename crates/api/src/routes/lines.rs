@@ -820,11 +820,22 @@ struct CreateLineRequest {
     name: String,
     operators: Vec<String>,
     stations: Vec<String>,
+    /// Still read so an old client's `[]` parses, but a non-empty list is a
+    /// 400: see [`HEADCODE_PREFIXES_UNSUPPORTED`].
     #[serde(default)]
     headcode_prefixes: Vec<String>,
     #[serde(default)]
     destination_crs_filter: Vec<String>,
 }
+
+/// The 400 for a non-empty `headcode_prefixes`. The aggregator matches the
+/// prefixes against each sampled departure's headcode, but poller-ldbws
+/// reads the public `GetDepBoardWithDetails` board, which has no headcode,
+/// so the filter can never match anything (ds-workers now ignores it for a
+/// departure without a headcode). No production custom line set one when
+/// this was added (DS-804).
+const HEADCODE_PREFIXES_UNSUPPORTED: &str = "Headcode prefixes aren't supported, because live \
+     departure data doesn't include headcodes. Leave the list empty.";
 
 /// A real 3-letter station code, ASCII-alphabetic only, case-insensitive --
 /// same check as `routes::trains::normalize_crs`/`journeys::is_three_letter_crs`/
@@ -913,8 +924,8 @@ fn reject_unknown_stations(
 /// so this bounds recurring work as well as storage (API-7). 100 leaves
 /// room above it (it was 200 before the DS-534 assessment).
 const MAX_CUSTOM_LINE_STATIONS: usize = 100;
-/// Most entries in each of `operators`, `headcode_prefixes` and
-/// `destination_crs_filter` (API-7).
+/// Most entries in each of `operators` and `destination_crs_filter`
+/// (API-7).
 const MAX_CUSTOM_LINE_LIST_ITEMS: usize = 32;
 
 /// Every body check `create_line` and `update_line` share. Only
@@ -946,14 +957,9 @@ fn validate_line_request(req: &CreateLineRequest) -> Result<(), (StatusCode, Str
         |v| super::is_ascii_code(v.trim(), 2, 3, false),
     )
     .map_err(bad_request)?;
-    super::validate_code_list(
-        "Headcode prefixes",
-        &req.headcode_prefixes,
-        MAX_CUSTOM_LINE_LIST_ITEMS,
-        "up to four letters or digits, like 1P",
-        |v| super::is_ascii_code(v.trim(), 1, 4, false),
-    )
-    .map_err(bad_request)?;
+    if !req.headcode_prefixes.is_empty() {
+        return Err(bad_request(HEADCODE_PREFIXES_UNSUPPORTED.to_string()));
+    }
     super::validate_code_list(
         "Destination stations",
         &req.destination_crs_filter,
@@ -1392,7 +1398,7 @@ mod tests {
             name: "My Commute".to_string(),
             operators: vec!["SW".to_string()],
             stations: vec!["WOK".to_string(), "WAT".to_string()],
-            headcode_prefixes: vec!["1P".to_string()],
+            headcode_prefixes: vec![],
             destination_crs_filter: vec!["WAT".to_string()],
         }
     }
@@ -1420,14 +1426,10 @@ mod tests {
                 "too many operators",
                 Box::new(|r| r.operators = vec!["SW".to_string(); 33]),
             ),
-            (
-                "long headcode",
-                Box::new(|r| r.headcode_prefixes = vec!["1P234".to_string()]),
-            ),
-            (
-                "headcode punctuation",
-                Box::new(|r| r.headcode_prefixes = vec!["1/".to_string()]),
-            ),
+            ("huge headcode", {
+                let huge = huge.clone();
+                Box::new(move |r| r.headcode_prefixes = vec![huge.clone()])
+            }),
             (
                 "bad destination",
                 Box::new(|r| r.destination_crs_filter = vec!["Waterloo".to_string()]),
@@ -1448,6 +1450,20 @@ mod tests {
                 err.1.len()
             );
         }
+    }
+
+    #[test]
+    fn validate_line_request_rejects_any_headcode_prefix() {
+        let mut req = line_request();
+        req.headcode_prefixes = vec!["1P".to_string()];
+        let err = validate_line_request(&req).expect_err("a headcode prefix");
+        assert_eq!(
+            err,
+            (
+                StatusCode::BAD_REQUEST,
+                HEADCODE_PREFIXES_UNSUPPORTED.to_string()
+            )
+        );
     }
 
     /// `n` distinct well-formed codes (`AAA`, `AAB`, ...).

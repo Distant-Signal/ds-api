@@ -3,6 +3,22 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-28: custom lines no longer take `headcodePrefixes` (DS-804)
+
+`POST /public/lines` and `PUT /public/lines/{id}` now answer `400` ("Headcode prefixes
+aren't supported, because live departure data doesn't include headcodes.
+Leave the list empty.") when `headcodePrefixes` is a non-empty list. The
+field is still accepted when it is missing or `[]`, and `GET /public/lines/{id}`
+still serves it (always `[]` for a line written from now on). The filter
+never worked: the sampled departure boards carry no headcode, so a line that
+set prefixes lost every sample and never got an inferred status (the
+aggregator now ignores prefixes for a departure without a headcode). No
+production custom line set one. No migration, no grant, no change to
+`api-types/api.ts` or `api-types/openapi/v1.json`.
+
+DS-MCP: no change needed, unless it sends `headcodePrefixes` when creating or
+editing a custom line; it should send `[]` or leave the field out.
+
 ## 2026-11-28: `GET /public/stations/{crs}/board?board=arrivals` (DS-765)
 
 Additive, behind the same `STATION_BOARD_ENABLED` switch as the board. The
