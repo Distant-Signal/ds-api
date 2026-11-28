@@ -439,3 +439,68 @@ async fn the_journey_list_says_where_each_legs_train_detail_comes_from() {
 
     cleanup(&pool).await;
 }
+
+/// A leg bound to a train tracked long ago (DS-658): ds-workers' pin keeps
+/// the `trains` row, but `schedule_calling_points_full` is only kept 8 days
+/// for an unpinned train and may be gone (a row pruned before the pin
+/// shipped). The journey route builds the leg's stops from
+/// `trains.calling_points` either way, so the leg keeps its stops when the
+/// timetable rows go.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn an_old_tracked_legs_stops_come_from_the_trains_row_without_the_timetable() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    sqlx::query("DELETE FROM schedule_calling_points_full WHERE uid LIKE 'LEGSNAP%'")
+        .execute(&pool)
+        .await
+        .expect("delete schedule_calling_points_full");
+    let cookie = session(&pool).await;
+    let date = chrono::Utc::now().date_naive() - chrono::Duration::days(400);
+    let train = seed_train(&pool, UID, date).await;
+    // A timetable row that disagrees with the `trains` row, so the test
+    // shows which one the stops come from.
+    sqlx::query(
+        "INSERT INTO schedule_calling_points_full \
+             (service_date, uid, seq, tiploc, kind, booked_departure, public_departure, \
+              working_departure, day_offset) \
+         VALUES ($1, $2, 0, 'ZZSNAPX', 'origin', TIME '09:00', TIME '09:00', \
+                 TIME '09:00', 0)",
+    )
+    .bind(date)
+    .bind(UID)
+    .execute(&pool)
+    .await
+    .expect("seed schedule_calling_points_full");
+    let journey = new_journey(&pool).await;
+    seed_leg(&pool, journey, 1, date, Some(train)).await;
+    let router = router(pool.clone());
+    let uri = format!("/Journeys/{journey}");
+    let tiplocs = |detail: &Value| -> Vec<String> {
+        let leg = &detail["legs"][0];
+        assert_eq!(leg["trainDetail"], "live", "{leg}");
+        leg["trackedTrainState"]["journeyStops"]
+            .as_array()
+            .unwrap_or_else(|| panic!("stops: {leg}"))
+            .iter()
+            .map(|stop| stop["tiploc"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let want = ["ZZSNAPA", "ZZSNAPB", "ZZSNAPC"];
+
+    let (status, detail) = get(&router, &uri, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(tiplocs(&detail), want, "the trains row wins");
+
+    // The timetable rows age out; the leg keeps its stops.
+    sqlx::query("DELETE FROM schedule_calling_points_full WHERE uid = $1")
+        .bind(UID)
+        .execute(&pool)
+        .await
+        .expect("delete schedule_calling_points_full");
+    let (status, detail) = get(&router, &uri, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(tiplocs(&detail), want, "{detail}");
+
+    cleanup(&pool).await;
+}
