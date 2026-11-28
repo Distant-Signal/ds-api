@@ -656,7 +656,12 @@ fn leaves_before(legs: &[SuggestionLeg], earliest: DateTime<Utc>) -> bool {
             SuggestionLeg::Train { departure, .. } => Some(*departure),
             SuggestionLeg::Untracked { .. } => None,
         })
-        .is_some_and(|departure| departure < earliest)
+        // Whole minutes, floored (`journey_feasibility::floor_minute`), as
+        // the connection rule compares them.
+        .is_some_and(|departure| {
+            crate::data::journey_feasibility::floor_minute(departure)
+                < crate::data::journey_feasibility::floor_minute(earliest)
+        })
 }
 
 /// Everything [`build_set`] needs besides the plans.
@@ -767,7 +772,9 @@ pub fn build_set(
             let delay_minutes = inputs
                 .booked_arrival
                 .filter(|_| ends_at_destination == Some(true) && planned.rejoins_leg_id.is_none())
-                .map(|booked| (candidate.arrival - booked).num_minutes());
+                .map(|booked| {
+                    crate::data::journey_feasibility::whole_minutes(booked, candidate.arrival)
+                });
             Suggestion {
                 id: format!("s{}", position + 1),
                 departure: candidate.departure,

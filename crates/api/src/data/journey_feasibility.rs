@@ -10,13 +10,18 @@
 //! 1. each train leg's calls become a connection chain, and
 //!    [`trip_plan_live::evaluate_chain`] applies the train's
 //!    [`trip_plan_live::TrainLive`] (read with
-//!    [`trip_plan_live::fetch_train_lives`] inside the live window, else the
+//!    [`trip_plan_live::fetch_train_lives`] inside the live window, or with
+//!    `JOURNEY_TIGHT_CONNECTIONS` [`trip_plan_live::fetch_train_lives_with_darwin`],
+//!    which adds the Darwin Push Port where TRUST has nothing; else the
 //!    timetable alone): which calls still happen, and when;
 //! 2. [`evaluate_connections`] (pure) walks the legs in order and judges
 //!    each change with [`trip_plan_live::interchange_feasible`], charging
 //!    the minimum change time (`schedule_query::minimum_change_time`, MSN)
 //!    at the boarding station, or a fixed link (read both ways) plus that
 //!    MSN when the change is between two stations.
+//!
+//! Every minute here follows one rounding rule, [`floor_minute`]: instants
+//! are floored to the whole minute before they are compared or subtracted.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -33,6 +38,15 @@ use crate::data::trip_planning::{self, GraphCache};
 /// A change with less spare time than this, after the minimum change time,
 /// is at risk once delays have eaten into it (spec §5.1).
 pub const AT_RISK_SLACK_MINUTES: i64 = 3;
+
+/// Hysteresis (DS-638, tight rules only): a change already judged missed
+/// (a `connection_missed` break holds it, see [`JourneyTimings::hold_missed`])
+/// counts as working again only once it has at least this many minutes to
+/// spare after what it needs. At exactly the minimum it stays missed, so a
+/// one minute wobble of a live estimate (a Darwin or TRUST update) around
+/// the minimum neither ends the break nor, coming back, opens a new one
+/// (and pushes again): the state changes only after a move of two minutes.
+pub const RECOVERY_MARGIN_MINUTES: i64 = 1;
 
 /// The env switch for the tight-connection rules ([`ConnectionRules`]).
 pub const TIGHT_CONNECTIONS_ENV: &str = "JOURNEY_TIGHT_CONNECTIONS";
@@ -228,6 +242,14 @@ pub struct LegConnection {
     pub extra_minutes: Option<u32>,
 }
 
+impl LegConnection {
+    /// Minutes to spare after what the change needs (`gapMinutes` less
+    /// `minimumChangeMinutes`), when both are known; negative when short.
+    pub fn slack_minutes(&self) -> Option<i64> {
+        Some(self.gap_minutes? - i64::from(self.minimum_change_minutes?))
+    }
+}
+
 /// A ride of a timetabled leg, by its scheduled times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -297,13 +319,32 @@ pub fn walk_minutes(leg: &LegTiming) -> u32 {
             arrival: Some(arrival),
             rides,
             walk: true,
-        } if rides.is_empty() => u32::try_from((*arrival - *departure).num_minutes()).unwrap_or(0),
+        } if rides.is_empty() => u32::try_from(whole_minutes(*departure, *arrival)).unwrap_or(0),
         _ => 0,
     }
 }
 
-fn whole_minutes(from: DateTime<Utc>, to: DateTime<Utc>) -> i64 {
-    (to - from).num_minutes()
+/// The whole minute `at` falls in, in minutes since the Unix epoch: the
+/// seconds are dropped (floored, toward the past).
+///
+/// The one rounding rule of a journey's judgement (DS-638): every instant
+/// is floored to its whole minute before it is compared or subtracted, so
+/// every gap, slack, walk and delay in minutes is a difference of two whole
+/// minutes, exact, never a duration truncated toward zero (which rounds a
+/// negative gap up). It is the rule the live overlay already follows: a
+/// call's delay is `floor(observed - scheduled)` against a whole-minute
+/// public time (`trip_plan_live::delay_between`, so a 7.5 minute delay is
+/// 7), and service minutes are floored (`trip_plan_live::service_minute`),
+/// the minutes the trip planner works in. London's offset from UTC is whole
+/// hours, so flooring in UTC is flooring on London's clock.
+pub fn floor_minute(at: DateTime<Utc>) -> i64 {
+    at.timestamp().div_euclid(60)
+}
+
+/// Whole minutes from `from` to `to` by [`floor_minute`] (negative when
+/// `to` is earlier).
+pub fn whole_minutes(from: DateTime<Utc>, to: DateTime<Utc>) -> i64 {
+    floor_minute(to) - floor_minute(from)
 }
 
 /// The state of a change with `gap` minutes available, `planned_gap` on
@@ -830,6 +871,40 @@ impl JourneyTimings {
             walk_minutes,
         };
         required_change(&ready, next, &self.interchange, self.rules)
+    }
+
+    /// Hysteresis for a change already judged missed (DS-638): `held` is
+    /// the index of the leg a `connection_missed` break names (open, or
+    /// dismissed and not yet cleared), and the change onto it stays
+    /// [`ConnectionState::Missed`] while it works by less than
+    /// [`RECOVERY_MARGIN_MINUTES`]. Only with [`ConnectionRules::tight`], and
+    /// only once the onward train has left (what `missed` means under those
+    /// rules): a train still there is `tight` or better and ends the break,
+    /// as before. Never for a change judged `tight`, `missed` or `unknown`.
+    /// `true` when it held the change.
+    pub fn hold_missed(&mut self, held: usize) -> bool {
+        if !self.rules.tight {
+            return false;
+        }
+        let Some(LegTiming::Train(next)) = self.timings.get(held) else {
+            return false;
+        };
+        if !next.departed {
+            return false;
+        }
+        let Some(Some(connection)) = self.connections.get_mut(held) else {
+            return false;
+        };
+        let near = matches!(
+            connection.state,
+            ConnectionState::Ok | ConnectionState::AtRisk
+        ) && connection
+            .slack_minutes()
+            .is_some_and(|slack| (0..RECOVERY_MARGIN_MINUTES).contains(&slack));
+        if near {
+            connection.state = ConnectionState::Missed;
+        }
+        near
     }
 
     /// [`Self::change_minutes`] without the traveller's own extra minutes
@@ -1730,5 +1805,144 @@ mod tests {
                 .get("extraMinutes")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn every_minute_is_an_instant_floored_to_its_minute() {
+        let t = |text: &str| -> DateTime<Utc> { text.parse().unwrap() };
+        assert_eq!(floor_minute(t("1970-01-01T00:00:59Z")), 0);
+        assert_eq!(floor_minute(t("1969-12-31T23:59:59Z")), -1);
+        // A difference of two floored minutes, never a truncated duration:
+        // 10:04:50 to 10:10:00 is 6, as 10:04 to 10:10 on the minute grid
+        // every live time is on.
+        assert_eq!(
+            whole_minutes(t("2026-10-22T10:04:50Z"), t("2026-10-22T10:10:00Z")),
+            6
+        );
+        assert_eq!(
+            whole_minutes(t("2026-10-22T10:00:30Z"), t("2026-10-22T10:05:10Z")),
+            5
+        );
+        // A negative gap is floored too: truncating 20 seconds short toward
+        // zero read 0, which made a train leaving first look catchable.
+        assert_eq!(
+            whole_minutes(t("2026-10-22T10:06:10Z"), t("2026-10-22T10:05:50Z")),
+            -1
+        );
+        // Gaps add up: a to b plus b to c is a to c.
+        let (a, b, c) = (
+            t("2026-10-22T10:00:40Z"),
+            t("2026-10-22T10:03:20Z"),
+            t("2026-10-22T10:07:10Z"),
+        );
+        assert_eq!(
+            whole_minutes(a, b) + whole_minutes(b, c),
+            whole_minutes(a, c)
+        );
+        // A walk's planned minutes follow the same rule.
+        let walk = LegTiming::Untracked {
+            departure: Some(t("2026-10-22T10:00:40Z")),
+            arrival: Some(t("2026-10-22T10:04:10Z")),
+            rides: Vec::new(),
+            walk: true,
+        };
+        assert_eq!(walk_minutes(&walk), 4);
+    }
+
+    /// Train A1 into York, booked 15 minutes before B1 leaves (MSN 5):
+    /// `delay` minutes late into York; `departed`, whether B1 has left.
+    fn york_change(delay: u32, departed: bool, rules: ConnectionRules) -> JourneyTimings {
+        let mut onward = train("B1", ("YRK", "YORK"), "EDB", 615, 615, 760, 760, true);
+        if let LegTiming::Train(t) = &mut onward {
+            t.departed = departed;
+        }
+        JourneyTimings::from_timings(
+            vec![
+                train(
+                    "A1",
+                    ("KGX", "KNGX"),
+                    "YRK",
+                    480,
+                    480,
+                    600,
+                    600 + delay,
+                    true,
+                ),
+                onward,
+            ],
+            Arc::new(interchange()),
+            rules,
+        )
+    }
+
+    fn held_state(delay: u32, departed: bool, rules: ConnectionRules) -> (bool, ConnectionState) {
+        let mut timings = york_change(delay, departed, rules);
+        let held = timings.hold_missed(1);
+        (held, timings.connections[1].as_ref().unwrap().state)
+    }
+
+    #[test]
+    fn a_held_change_stays_missed_only_at_exactly_the_minimum() {
+        use ConnectionState::{AtRisk, Missed};
+        // 11 late: 4 minutes for the 5 needed, and B1 has gone.
+        assert_eq!(held_state(11, true, TIGHT), (false, Missed));
+        // 10 late: exactly the 5 needed. Left alone it is at risk; held
+        // (a break names it) it stays missed.
+        assert_eq!(
+            york_change(10, true, TIGHT).connections[1]
+                .as_ref()
+                .unwrap()
+                .state,
+            AtRisk
+        );
+        assert_eq!(held_state(10, true, TIGHT), (true, Missed));
+        // 9 late: a minute to spare, past the margin: it has recovered.
+        assert_eq!(held_state(9, true, TIGHT), (false, AtRisk));
+        // B1 still there: tight or better ends the break, as before.
+        assert_eq!(held_state(10, false, TIGHT), (false, AtRisk));
+        assert_eq!(
+            held_state(11, false, TIGHT),
+            (false, ConnectionState::Tight)
+        );
+        // The switch off: nothing held, the judgement as it was.
+        assert_eq!(
+            held_state(10, true, ConnectionRules::default()),
+            (false, AtRisk)
+        );
+        // Not a train, or no such leg: nothing to hold.
+        let mut timings = york_change(10, true, TIGHT);
+        assert!(!timings.hold_missed(0));
+        assert!(!timings.hold_missed(7));
+    }
+
+    /// Delays read one after another, the break opening on `missed` and
+    /// held by the hysteresis while it is open (the sweep's loop, without
+    /// the database): how many breaks were opened.
+    fn breaks_opened(delays: &[u32]) -> usize {
+        let mut open = false;
+        let mut opened = 0;
+        for &delay in delays {
+            let mut timings = york_change(delay, true, TIGHT);
+            if open {
+                timings.hold_missed(1);
+            }
+            let missed = timings.connections[1].as_ref().unwrap().state == ConnectionState::Missed;
+            if missed && !open {
+                opened += 1;
+            }
+            open = missed;
+        }
+        opened
+    }
+
+    #[test]
+    fn a_one_minute_wobble_at_the_minimum_opens_one_break() {
+        // The estimate wobbling between 4 and 5 minutes for the 5 needed.
+        assert_eq!(breaks_opened(&[11, 10, 11, 10, 11, 10, 11]), 1);
+        // Recovering takes a minute to spare; then going wrong again by two
+        // minutes is a new break, as it should be.
+        assert_eq!(breaks_opened(&[11, 10, 9, 10, 11]), 2);
+        // Never missed: never opened.
+        assert_eq!(breaks_opened(&[0, 9, 10, 9, 10]), 0);
     }
 }

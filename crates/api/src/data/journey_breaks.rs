@@ -709,6 +709,66 @@ pub fn detect(
     None
 }
 
+/// The leg a `connection_missed` break holds for the hysteresis rule
+/// ([`crate::data::journey_feasibility::JourneyTimings::hold_missed`]):
+/// the open break's trigger leg when it is a `connection_missed` one, else,
+/// with no break open, the journey's latest break's when that is a
+/// `connection_missed` one the traveller dismissed and the leg has not been
+/// seen recovered from since (`cleared_at` unset, see [`clear_dismissed`]).
+pub async fn held_connection_leg(pool: &PgPool, journey_id: i64) -> anyhow::Result<Option<i64>> {
+    let latest: Option<LatestBreak> = sqlx::query_as(
+        "SELECT status, cause, trigger_leg_id, cleared_at FROM journey_breaks \
+         WHERE journey_id = $1 ORDER BY (status = 'open') DESC, id DESC LIMIT 1",
+    )
+    .bind(journey_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(latest.and_then(|(status, cause, leg, cleared_at)| {
+        held_leg(&status, &cause, leg, cleared_at.is_some())
+    }))
+}
+
+/// [`held_connection_leg`]'s rule on the break it read (`status`, `cause`,
+/// `trigger_leg_id`, `cleared`). Pure.
+fn held_leg(status: &str, cause: &str, leg: Option<i64>, cleared: bool) -> Option<i64> {
+    let holds = cause == Cause::ConnectionMissed.as_str()
+        && (status == "open" || (status == "dismissed" && !cleared));
+    leg.filter(|_| holds)
+}
+
+/// Applies the hysteresis rule (DS-638) to a journey's freshly judged
+/// `timings` before anything reads their states: the change onto the leg a
+/// `connection_missed` break holds ([`held_connection_leg`]) stays missed
+/// while it works by less than
+/// [`crate::data::journey_feasibility::RECOVERY_MARGIN_MINUTES`]. With the
+/// tight rules off it reads nothing and changes nothing. Best effort: a
+/// failed read applies no hold. `legs`: the journey's leg ids, in order.
+pub async fn apply_hysteresis(
+    pool: &PgPool,
+    journey_id: i64,
+    legs: &[i64],
+    timings: &mut crate::data::journey_feasibility::JourneyTimings,
+) {
+    if !timings.rules.tight {
+        return;
+    }
+    let held = match held_connection_leg(pool, journey_id).await {
+        Ok(held) => held,
+        Err(err) => {
+            tracing::warn!(error = ?err, journey_id, "could not read the journey's breaks for the hysteresis rule");
+            return;
+        }
+    };
+    if let Some(index) = held.and_then(|leg| legs.iter().position(|id| *id == leg))
+        && timings.hold_missed(index)
+    {
+        metrics::counter!(ds_runtime::metrics::metric_name(
+            "api_journey_connection_held_total"
+        ))
+        .increment(1);
+    }
+}
+
 /// Who missed a train the traveller marked missed (§4.2, §14 Q5: the data
 /// decides): the railway when the change onto it no longer worked on live
 /// times, else the traveller.
@@ -743,8 +803,8 @@ pub fn fingerprint(
                 text,
                 "|{}:{}:{}:{}",
                 t.uid,
-                t.live_dep.timestamp() / 60,
-                t.live_arr.timestamp() / 60,
+                crate::data::journey_feasibility::floor_minute(t.live_dep),
+                crate::data::journey_feasibility::floor_minute(t.live_arr),
                 t.served
             );
         }
@@ -756,6 +816,30 @@ pub fn fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_connection_missed_break_still_standing_holds_its_leg() {
+        assert_eq!(
+            held_leg("open", "connection_missed", Some(7), false),
+            Some(7)
+        );
+        assert_eq!(
+            held_leg("dismissed", "connection_missed", Some(7), false),
+            Some(7)
+        );
+        // Seen recovered since it was dismissed: nothing held.
+        assert_eq!(
+            held_leg("dismissed", "connection_missed", Some(7), true),
+            None
+        );
+        for status in ["recovered", "accepted", "expired"] {
+            assert_eq!(held_leg(status, "connection_missed", Some(7), false), None);
+        }
+        for cause in ["cancelled", "part_cancelled", "skipped_stop", "user_missed"] {
+            assert_eq!(held_leg("open", cause, Some(7), false), None, "{cause}");
+        }
+        assert_eq!(held_leg("open", "connection_missed", None, false), None);
+    }
 
     #[test]
     fn severity_follows_the_cause_and_the_best_alternative() {

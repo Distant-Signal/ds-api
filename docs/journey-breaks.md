@@ -246,9 +246,36 @@ its own break (`cancelled`). The states only get worse as delay grows
   (DS-798), to a session's own plans or with `?extraChangeMinutes=`, at
   search time ([trip-plan-live.md](trip-plan-live.md), "Extra time to
   change trains"), so a journey planned with it and saved reads `ok`.
-- **Not done.** Hysteresis (a `tight` change returning to `atRisk` only once
-  clear by a minute) needs the last state remembered, and nothing stores
-  it; the times are whole minutes (a 7.5 minute delay reads 7), unchanged.
+- **Hysteresis (DS-638).** A change a `connection_missed` break holds
+  (the open break's trigger leg, or the journey's latest break when it is a
+  `connection_missed` one the traveller dismissed and has not been seen
+  recovered from) stays `missed` while it works by less than
+  `RECOVERY_MARGIN_MINUTES` (1): at exactly the time it needs it is still
+  missed, with a minute to spare it has recovered. So a live estimate
+  wobbling by a minute around the minimum (a Darwin or TRUST update) neither
+  ends the break as `recovered` nor stamps `cleared_at` on a dismissed one,
+  and coming back it opens no new break: one break, one notice. Only a move
+  of two minutes changes the state. It applies under this switch only, and
+  only once the onward train has left (what `missed` means here): a train
+  still there reads `tight` or better and ends the break as before. A page
+  read, the sweep and every alternatives or replace request judge with it
+  (`journey_breaks::apply_hysteresis`, in `analyse` and on `GET
+  /Journeys/{id}`), so the served `connection.state` and the banner agree.
+  Off, nothing is read and nothing changes. `ok`, `atRisk` and `tight` have
+  no hysteresis: they are not breaks and push nothing, and holding them
+  would need the last state stored (a ds-core column), which nothing has.
+- **One rounding rule.** Every instant is floored to its whole minute
+  before it is compared or subtracted (`journey_feasibility::floor_minute`),
+  so a gap, a slack, a walk's planned minutes, a suggestion's delay against
+  the booked arrival and the "can still be caught" test are differences of
+  whole minutes. It is the live overlay's own rule (a call's delay is
+  floored against its whole-minute public time, so a 7.5 minute delay reads
+  7; service minutes are floored), which the trip planner works in, so a
+  live time on the minute grid reads the same everywhere. It changes
+  nothing for times already on whole minutes (every train time is); a time
+  with seconds (a walk or Tube leg's planned times) is floored instead of
+  its duration being truncated toward zero, which read a gap 20 seconds
+  short as 0, not -1.
 
 ## Metrics
 
@@ -262,6 +289,7 @@ its own break (`cancelled`). The states only get worse as delay grows
 | `api_journey_replan_accepted_total` | `via`, `rank`, `pick`, `fit` |
 | `api_journey_missed_total` | `state` (`before_departure`, `departed`, `arrived`) |
 | `api_journey_replan_stale_total` | |
+| `api_journey_connection_held_total` | (a change the hysteresis kept `missed`, per judgement) |
 | `api_journey_breaks_sweep_seconds` | |
 | `notifier_journey_break_notice_total` | `result` (`sent`, `opt_out`, `muted`, `not_worse`, `acted`, `unconfirmed`, `in_app`) |
 
