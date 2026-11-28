@@ -230,6 +230,27 @@ where
     Ok(result.rows_affected())
 }
 
+/// SQL for "this token (table alias `alias`) has been unused for longer
+/// than `idle_days`": the same test as the auth gate's
+/// `now - last_use > idle_days` (`personal_tokens::gate`). `now` and `days`
+/// are placeholders like `$1`. The hourly sweep revokes on it and the
+/// inactive-account sweep (`data::retention`) reads its negation.
+pub fn token_idle_sql(alias: &str, now: &str, days: &str) -> String {
+    format!(
+        "COALESCE({alias}.last_used_at, {alias}.created_at) < {now} - make_interval(days => {days})"
+    )
+}
+
+/// SQL for "this token can still authenticate": unrevoked
+/// ([`find_active_by_hash`]), not expired (`expires_at <= now` is refused)
+/// and not idle.
+pub fn token_live_sql(alias: &str, now: &str, days: &str) -> String {
+    format!(
+        "{alias}.revoked_at IS NULL AND {alias}.expires_at > {now} AND NOT ({})",
+        token_idle_sql(alias, now, days)
+    )
+}
+
 /// What one [`sweep`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SweepOutcome {
@@ -261,11 +282,11 @@ pub async fn sweep(
     .execute(pool)
     .await?
     .rows_affected();
-    let inactive = sqlx::query(
-        "UPDATE personal_api_tokens SET revoked_at = $1, revoked_reason = 'inactive' \
-         WHERE revoked_at IS NULL \
-           AND COALESCE(last_used_at, created_at) < $1 - make_interval(days => $2)",
-    )
+    let inactive = sqlx::query(&format!(
+        "UPDATE personal_api_tokens t SET revoked_at = $1, revoked_reason = 'inactive' \
+         WHERE t.revoked_at IS NULL AND {}",
+        token_idle_sql("t", "$1", "$2")
+    ))
     .bind(now)
     .bind(i32::try_from(idle_days)?)
     .execute(pool)

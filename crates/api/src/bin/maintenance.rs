@@ -75,12 +75,13 @@ struct Args {
 }
 
 impl Args {
-    fn retention_policy(&self) -> RetentionPolicy {
+    fn retention_policy(&self, personal_token_idle_days: i64) -> RetentionPolicy {
         RetentionPolicy {
             past_travel_days: self.past_travel_retention_days,
             regular_journey_days: self.regular_journey_retention_days,
             stale_push_subscription_days: self.stale_push_subscription_days,
             inactive_account_days: self.inactive_account_retention_days,
+            personal_token_idle_days,
         }
     }
 }
@@ -130,7 +131,7 @@ async fn run() -> anyhow::Result<()> {
     .await?;
     let mut report = run_pass(
         &pool,
-        args.retention_policy(),
+        args.retention_policy(personal_tokens.idle_days),
         args.delegated_revoked_grant_retention_days,
         recently_deleted.retention_days,
         chrono::Utc::now(),
@@ -387,6 +388,7 @@ mod tests {
             past_travel_days: 548,
             stale_push_subscription_days: 0,
             inactive_account_days: 0,
+            personal_token_idle_days: 90,
             regular_journey_days: 0,
         };
         let report = run_pass(&pool, policy, 365, 7, chrono::Utc::now()).await;
@@ -479,6 +481,7 @@ mod tests {
             past_travel_days: 548,
             stale_push_subscription_days: 0,
             inactive_account_days: 0,
+            personal_token_idle_days: 90,
             regular_journey_days: 0,
         };
         let report = run_pass(&pool, policy, 365, 7, chrono::Utc::now()).await;

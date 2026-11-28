@@ -102,8 +102,10 @@ All four are on the api (`crates/api/src/data/config.rs`), and are set in the ch
 |---|---|---|---|
 | `PAST_TRAVEL_RETENTION_DAYS` | `api.pastTravelRetentionDays` | 548 | Deletes these after the given number of days: tracked trains (with their ticket details), leftover ticket rows with no train, journeys and template skip markers. |
 | `STALE_PUSH_SUBSCRIPTION_DAYS` | `api.stalePushSubscriptionDays` | 365 | Deletes push subscriptions of users who have been absent this long. |
-| `INACTIVE_ACCOUNT_RETENTION_DAYS` | `api.inactiveAccountRetentionDays` | **0 (off)** | Deletes whole accounts with no login and no live session for this long, at most 100 per run. |
+| `INACTIVE_ACCOUNT_RETENTION_DAYS` | `api.inactiveAccountRetentionDays` | **0 (off)** | Deletes whole accounts with no activity for this long (the latest of the last login and the last connected-app grant or personal token activity), no live session, no live connected-app grant and no live personal token, at most 100 per run. |
 | `REGULAR_JOURNEY_RETENTION_DAYS` | `api.regularJourneyRetentionDays` | **0 (off)** | Deletes journeys made from a regular journey this many days after their last leg, unless they matter for Delay Repay (see `journeys` above), at most 500 per run. The chart sets 90 once the privacy page says so. |
+
+Using Distant Signal through a connected app (DS-MCP) or a personal token never records a login, so the sweep counts that use as activity: the window runs from the latest of `users.last_login_at`, each grant's `created_at`, `last_used_at` and `revoked_at`, and each token's `created_at`, `last_used_at`, `revoked_at` and `expires_at` (once it has passed, and only if the token was not revoked earlier; a future expiry is not activity). A grant or token that can still be used (not revoked, not expired, not past its idle limit: the same tests the request checks make) protects the account outright. So someone who only uses a connected app gets the full window after the grant's last use, idle revocation or revocation. The stale push subscription rule above still goes by login time alone.
 
 `INACTIVE_ACCOUNT_RETENTION_DAYS` is off by default because the app holds no email addresses, so a user cannot be warned first. Before enabling it (the audit suggests 730), state it in the privacy notice.
 

@@ -523,6 +523,27 @@ pub async fn recent_deletions(pool: &PgPool, user_id: &str) -> Result<Vec<Deleti
     .await?)
 }
 
+/// SQL for "this grant (table alias `alias`) has been unused for longer
+/// than the idle limit": the same test as the auth path's
+/// `now - last_use > GRANT_IDLE_DAYS` (`auth::delegated`), strictly older.
+/// `now` and `days` are placeholders like `$1`. The hourly sweep revokes on
+/// it and the inactive-account sweep (`data::retention`) reads its
+/// negation, so neither can drift from the other.
+pub fn grant_idle_sql(alias: &str, now: &str, days: &str) -> String {
+    format!(
+        "COALESCE({alias}.last_used_at, {alias}.created_at) < {now} - make_interval(days => {days})"
+    )
+}
+
+/// SQL for "this grant can still be used": what the auth path needs of a
+/// grant row, an unrevoked row ([`active_grant`]) that is not idle.
+pub fn grant_live_sql(alias: &str, now: &str, days: &str) -> String {
+    format!(
+        "{alias}.revoked_at IS NULL AND NOT ({})",
+        grant_idle_sql(alias, now, days)
+    )
+}
+
 /// What one sweep did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SweepOutcome {
@@ -556,11 +577,11 @@ pub async fn sweep(
     revoked_retention_days: i64,
     web_deletion_retention_days: i64,
 ) -> Result<SweepOutcome> {
-    let inactive_grants = sqlx::query(
-        "UPDATE delegated_grants SET revoked_at = $1, revoked_reason = 'inactive' \
-         WHERE revoked_at IS NULL \
-           AND COALESCE(last_used_at, created_at) < $1 - make_interval(days => $2)",
-    )
+    let inactive_grants = sqlx::query(&format!(
+        "UPDATE delegated_grants g SET revoked_at = $1, revoked_reason = 'inactive' \
+         WHERE g.revoked_at IS NULL AND {}",
+        grant_idle_sql("g", "$1", "$2")
+    ))
     .bind(now)
     .bind(i32::try_from(idle_days)?)
     .execute(pool)
