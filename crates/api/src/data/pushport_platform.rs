@@ -21,10 +21,12 @@
 //!   polled after Darwin's row last changed shows a different one (the
 //!   newer of two Darwin views wins). A confirmed one (`conf`) makes the
 //!   basis `confirmed`.
-//! - `planned_platform` falls back to Darwin's planned platform, so
-//!   `platform_changed` compares against Darwin's plan when the timetable
-//!   has no booked platform; with one, `apply_platform_basis` compares
-//!   against the timetable's.
+//! - `planned_platform` falls back to `darwin_calls.planned_platform`, but
+//!   Darwin schedule messages carry no platform, so that column is empty
+//!   in production and the fallback does nothing there (Darwin gives a
+//!   platform only on train-status updates). `platform_changed` compares
+//!   against the timetable's booked platform when there is one
+//!   (`apply_platform_basis`), else against the board's first-seen one.
 //! - A location Darwin cancelled serves its platform as `cancelled`.
 
 use chrono::{DateTime, NaiveTime, Timelike, Utc};
@@ -216,7 +218,9 @@ mod tests {
         assert_eq!(stops[0].platform.as_deref(), Some("5"));
         assert_eq!(stops[0].platform_basis, Some(PlatformBasis::Confirmed));
         assert_eq!(stops[0].display_platform.as_deref(), Some("5"));
-        // Against Darwin's planned 3, with no timetable platform.
+        // Against the fixture's planned 3 (a real Darwin schedule has no
+        // platform, so this is only reachable in a test), with no timetable
+        // platform.
         assert!(stops[0].platform_changed);
         let json = serde_json::to_value(&stops[0]).expect("serializes");
         assert_eq!(json["platformBasis"], "confirmed");
