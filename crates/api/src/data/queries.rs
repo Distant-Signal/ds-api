@@ -1828,10 +1828,13 @@ pub async fn search_schedule_calling_point_departures_in(
     // own train-day order, merged below.
     let previous_date = service_date.pred_opt().filter(|_| across_midnight);
     let mut rows: Vec<(bool, CallingPointRow)> = Vec::new();
-    for (previous, member) in [false, true]
-        .into_iter()
-        .flat_map(|previous| members.iter().map(move |member| (previous, member)))
-    {
+    let mut streams: Vec<(bool, &String)> = Vec::new();
+    for previous in [false, true] {
+        for member in &members {
+            streams.push((previous, member));
+        }
+    }
+    for (previous, member) in streams {
         let date = match (previous, previous_date) {
             (false, _) => service_date,
             (true, Some(previous_date)) => previous_date,
