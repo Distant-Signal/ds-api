@@ -387,6 +387,17 @@ pub enum ResolveMatchedOn {
     Timetable,
 }
 
+/// A station search result's `mode`, on a stop with no `stations` row:
+/// `reference::Suggestion::mode`.
+#[derive(TS)]
+#[ts(rename_all = "snake_case")]
+pub enum StationSearchMode {
+    Rail,
+    Metro,
+    Underground,
+    Bus,
+}
+
 /// A non-station location suggestion's `kind`:
 /// `reference::Suggestion::from_location`.
 #[derive(TS)]

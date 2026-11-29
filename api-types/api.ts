@@ -4964,6 +4964,12 @@ served: boolean, };
 export type StationOperatorSampleStats = { operator: string, sampleAvailability: SampleAvailability, sampleStats?: SampleStats, fullCoverageStats?: SampleStats, fullCoverageAvailability: FullCoverageAvailability, };
 
 /**
+ * A station search result's `mode`, on a stop with no `stations` row:
+ * `reference::Suggestion::mode`.
+ */
+export type StationSearchMode = "rail" | "metro" | "underground" | "bus";
+
+/**
  * The walks a Tube transfer leg's `minutes` include, at each end
  * (additive, 2026-11-02).
  */
@@ -5062,7 +5068,16 @@ kind?: LocationSuggestionKind,
  * The stop's parent station, when it has one (same rule as
  * `JourneyStop.parentCrs`).
  */
-parentCrs?: string, };
+parentCrs?: string, 
+/**
+ * Only on a station search result that has no `stations` row: a stop
+ * the timetable calls at (a Tyne and Wear Metro stop, an Underground
+ * stop, a rail replacement bus stop, a rail platform group): `rail`,
+ * `metro`, `underground` or `bus`. Absent for a National Rail station
+ * and for an operator. `GET /public/stations/{crs}/board` serves the
+ * stop's code.
+ */
+mode?: StationSearchMode, };
 
 /**
  * The alternatives for one break point, as served and stored.
