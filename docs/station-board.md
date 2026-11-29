@@ -132,7 +132,7 @@ gains only `board`):
   Reading's platforms 4A/4B; `ALE`, Liverpool South Parkway's high level) still
   gets a name: the catalogue's `crs_aliases` station, else the CORPUS name from
   `tiploc_crs` with platform and level suffixes (`HL`, `LL`, `HIGH LEVEL`,
-  `(PLATS 3-4)`, `PLATFORM 2`, `ELL`, `CROSSRAIL`) stripped, `JN`/`PW`/`INT`
+  `(PLATS 3-4)`, `PLATFORM 2`, `ELL`, `CROSSRAIL`, `LT`/`LUL`) stripped, `JN`/`PW`/`INT`
   expanded, and the spelling of the `stations` row of that name when there is
   one (`data/crs_names.rs`). It is part of the one batched name lookup, at most
   two extra queries for all codes together. A code with no name anywhere has a

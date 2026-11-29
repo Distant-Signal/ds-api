@@ -46,22 +46,26 @@ const EXPANSIONS: &[(&str, &str)] = &[
 
 /// Trailing words that name a platform group or level of a station, not
 /// the place: `READING (PLATS 4A-4B)`, `TAMWORTH HL`, `GLASGOW CENTRAL LOW
-/// LEVEL`, `HIGHBURY AND ISLINGTON ELL`, `PADDINGTON CROSSRAIL`. Longest
-/// first, so `HIGH LEVEL` goes before `LEVEL`-like shorter forms.
+/// LEVEL`, `HIGHBURY AND ISLINGTON ELL`, `PADDINGTON CROSSRAIL`, and the
+/// London Underground tags (`UPMINSTER L.T.`, `ELEPHANT & CASTLE (LT)`,
+/// `HAMMERSMITH (DISTRICT) LUL`). Strips repeatedly, one marker at a time.
 const SUFFIXES: &[&str] = &[
     " HIGH LEVEL",
     " LOW LEVEL",
     " CROSSRAIL",
     " L.L.",
+    " L.T.",
+    " LUL",
     " ELL",
     " HL",
     " LL",
+    " LT",
 ];
 
 /// A trailing `(...)` group that is a platform list or the Crossrail tag.
 fn is_platform_group(inner: &str) -> bool {
     let inner = inner.trim();
-    inner == "CROSSRAIL" || inner.starts_with("PLAT") || inner.starts_with("PLATFORM")
+    matches!(inner, "CROSSRAIL" | "LT" | "L.T." | "LUL") || inner.starts_with("PLAT")
 }
 
 /// Strips one trailing platform or level marker; `None` when there is none
@@ -314,6 +318,11 @@ mod tests {
             ("PADDINGTON CROSSRAIL", "Paddington"),
             ("ABBEY WOOD (CROSSRAIL)", "Abbey Wood"),
             ("RETFORD LOW LEVEL", "Retford"),
+            ("LICHFIELD TRENT VALLEY HL", "Lichfield Trent Valley"),
+            ("ELEPHANT & CASTLE (LT)", "Elephant & Castle"),
+            ("UPMINSTER L.T.", "Upminster"),
+            ("HAMMERSMITH (DISTRICT) LUL", "Hammersmith (District)"),
+            ("AIRPORT (NEWCASTLE)", "Airport (Newcastle)"),
             ("MOORFIELDS", "Moorfields"),
             ("BONN HBF", "Bonn HBF"),
             ("MARNE-LA-VALLEE", "Marne-La-Vallee"),
