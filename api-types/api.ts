@@ -4738,6 +4738,12 @@ departures: Array<StationBoardDeparture>,
  */
 arrivals?: Array<StationBoardArrival>, 
 /**
+ * More rows are still to come after the `limit` rows served, in the
+ * window asked for (the board's rows after the last one shown). A
+ * larger `limit` (at most 30) shows more of them; there is no cursor.
+ */
+hasMore: boolean, 
+/**
  * The credits the data needs; republish them with it.
  */
 attribution: Array<TransitAttribution>, };

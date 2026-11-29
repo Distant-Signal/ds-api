@@ -64,6 +64,7 @@ and no index leads with the CRS across dates, hence the reference tables.
       "cancelReason": null
     }
   ],
+  "hasMore": false,
   "attribution": [
     {
       "licence": "LicenseRef-RDM-Data-Sharing-Agreement",
@@ -74,6 +75,10 @@ and no index leads with the CRS across dates, hence the reference tables.
 ```
 
 - `board` echoes which board this is.
+- `hasMore` is `true` when more rows are on the board, in the window asked
+  for, after the `limit` rows served (the build keeps looking for one row past
+  `limit`; it is also `true` when the timetable read, `limit` + 40 rows, was
+  cut). There is no cursor: ask for a larger `limit` (at most 30).
 - `scheduled` is the public (booked) departure shown to passengers, `HH:MM`,
   on day `dayOffset` (1 after the service date's midnight) of `serviceDate`.
   `expected` is Darwin's actual or forecast departure with its own
@@ -125,6 +130,7 @@ gains only `board`):
       "cancelReason": null
     }
   ],
+  "hasMore": false,
   "attribution": [ ... ]
 }
 ```
@@ -192,7 +198,7 @@ via (for example when two loops are near-equal).
 | `cancelled` | Darwin has cancelled the call. `cancelReason` is the reason's text when Darwin gave a known code. |
 | `delayed` | A Darwin forecast or actual at least a minute after the booked time (`delayMinutes`), or Darwin's "delayed, time unknown" (`delayMinutes` and `expected` are `null`). |
 | `onTime` | A Darwin forecast or actual within the booked minute or earlier (`delayMinutes` 0). |
-| `booked` | No live data. The board never says `onTime` without Darwin's word. |
+| `booked` | No live data. The board never says `onTime` without Darwin's word. A `booked` row stays on the board until 15 minutes after its booked time, so one in the past is a train with no word that it left: label it so. |
 
 ### `platformStatus`
 
@@ -395,7 +401,12 @@ scan of `darwin_calls` or `darwin_services`).
 
 Rows that have left (a Darwin actual departure) or are no longer due (the
 forecast, else the booked time, is before the current minute) are dropped
-before the cut to `limit`. Rows are ordered by their shown booked time.
+before the cut to `limit`. A row with no live time (`booked`, or Darwin's
+"delayed, time unknown") is due until 15 minutes past its booked time
+(`BOOKED_ONLY_HOLD_MINUTES`), the look-back the timetable read already has: a
+train Darwin is silent about (Eurostar, a call Darwin does not carry) does
+not vanish at its booked minute, and keeps `status` `booked`. Rows are ordered
+by their shown booked time.
 
 ## How the arrivals board is read
 
