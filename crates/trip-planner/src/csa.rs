@@ -311,8 +311,12 @@ impl<'a> Scan<'a> {
             return id;
         }
         let allows_interchange = restrictions::allows_interchange(self.restrictions, tiploc);
+        // The traveller's own extra (DS-798) is part of every change's cost;
+        // the origin, which needs none, never reads it.
         let change_time = match minimum_change_time(self.interchange, tiploc) {
-            ChangeTime::Finite(minutes) if allows_interchange => Some(minutes),
+            ChangeTime::Finite(minutes) if allows_interchange => {
+                Some(minutes + restrictions::change_extra(self.restrictions))
+            }
             _ => None,
         };
         self.stops.push(Stop {

@@ -34,6 +34,14 @@
 //! journey alternatives' "same operator" search (mid-journey changes spec
 //! 2026-10-22 §17.7), which used to list the allowed trains by UID.
 //!
+//! A fifth, [`Restrictions::with_change_extra_minutes`], is not a ban: the
+//! traveller's own extra minutes to change trains (DS-798), added to the
+//! minimum change time of every fresh boarding that is a change (not at the
+//! origin, never for staying aboard), so a search under it offers only
+//! changes with that much more room. It lives here because these are the
+//! per-request rules every search already carries; the cached graph and
+//! interchange data are never changed for it.
+//!
 //! A blocked connection must also END the ride on that train: both searches
 //! decide "already aboard" by UID alone, so merely skipping the connection
 //! would let a passenger who boarded before the avoided station carry on
@@ -152,6 +160,9 @@ pub struct Restrictions {
     pass_legs: HashMap<String, Vec<PassLeg>>,
     /// When set, the operators that may (or may not) be ridden.
     operator_rule: Option<OperatorRule>,
+    /// Extra minutes on top of every change's minimum change time
+    /// (see [`Self::with_change_extra_minutes`]); 0 for none.
+    change_extra_minutes: u32,
     /// `no_call` or `pass_legs` is non-empty: [`Self::blocks`] has station
     /// rules to check. Without them it skips normalizing both TIPLOCs on
     /// every connection, which cost about a quarter of a restricted
@@ -246,9 +257,28 @@ impl Restrictions {
             no_call,
             pass_legs,
             operator_rule: None,
+            change_extra_minutes: 0,
             has_station_rules,
             coded,
         }
+    }
+
+    /// These restrictions, with `minutes` more on top of the minimum
+    /// change time of every change (DS-798): a fresh boarding anywhere but
+    /// at the origin, a sibling platform group or after a fixed link
+    /// included, and a waypoint's fallback change time too. Staying aboard
+    /// one train is never a change. Kept by every copy ([`Self::with_extra`],
+    /// [`Self::without_operator_rule`]).
+    #[must_use]
+    pub fn with_change_extra_minutes(mut self, minutes: u32) -> Self {
+        self.change_extra_minutes = minutes;
+        self
+    }
+
+    /// The extra minutes every change needs ([`Self::with_change_extra_minutes`]).
+    #[must_use]
+    pub fn change_extra_minutes(&self) -> u32 {
+        self.change_extra_minutes
     }
 
     /// These restrictions, riding only what `rule` allows.
@@ -308,6 +338,8 @@ impl Restrictions {
         copy
     }
 
+    /// No station or operator rule. The change extra is not a rule: a
+    /// search under it alone still offers every route.
     pub fn is_empty(&self) -> bool {
         self.no_interchange.is_empty()
             && self.no_call.is_empty()
@@ -372,6 +404,11 @@ pub(crate) fn allows_interchange(restrictions: Option<&Restrictions>, tiploc: &s
 /// but the stand-ins.
 pub(crate) fn allows_link(restrictions: Option<&Restrictions>, link: &FixedLink) -> bool {
     restrictions.map_or(!link.is_stand_in(), |r| r.allows_link(link))
+}
+
+/// `Restrictions::change_extra_minutes`, 0 with no restrictions.
+pub(crate) fn change_extra(restrictions: Option<&Restrictions>) -> u32 {
+    restrictions.map_or(0, Restrictions::change_extra_minutes)
 }
 
 /// `Restrictions::blocks`, treating "no restrictions" as not blocked.

@@ -381,6 +381,86 @@ struct TripPlanParams {
     /// `count` series' connecting journeys. See [`parse_direct`].
     #[serde(default)]
     direct: Option<String>,
+    /// `?extraChangeMinutes=0..30` (DS-798): extra whole minutes on top of
+    /// every change's minimum change time, for this request. Overrides the
+    /// signed-in caller's stored setting (`0` turns it off). Kept as a raw
+    /// string for [`parse_extra_change_minutes`]' own 400. See
+    /// [`change_extra_for_request`].
+    #[serde(default)]
+    extra_change_minutes: Option<String>,
+}
+
+/// Validates `?extraChangeMinutes=`: absent or empty is `None` (the
+/// caller's stored setting, if any, applies); otherwise a whole number
+/// from 0 to `preferences::MAX_CHANGE_EXTRA_MINUTES` (30). Anything else is
+/// a 400, before any database read.
+fn parse_extra_change_minutes(raw: Option<&str>) -> Result<Option<u32>, (StatusCode, String)> {
+    use crate::data::preferences::MAX_CHANGE_EXTRA_MINUTES;
+
+    let raw = raw.unwrap_or("").trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw.parse::<u32>() {
+        Ok(value) if value <= MAX_CHANGE_EXTRA_MINUTES => Ok(Some(value)),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "extraChangeMinutes must be a whole number from 0 to \
+                 {MAX_CHANGE_EXTRA_MINUTES}, not '{raw}'"
+            ),
+        )),
+    }
+}
+
+/// The extra minutes to change trains this plan is searched with (DS-798):
+///
+/// - none while `JOURNEY_TIGHT_CONNECTIONS` is off: the setting belongs to
+///   the tight-connection rules, and a saved journey ignores it then too
+///   (`journey_feasibility::ConnectionRules::with_extra`);
+/// - `explicit` (`?extraChangeMinutes=`), from any caller: it is the
+///   request's own input, so it discloses nothing;
+/// - otherwise the caller's stored `users.change_extra_minutes`, for a
+///   browser session only: never with an `Authorization` header (a
+///   personal token or a delegated client, which may not read the setting;
+///   `/Trips/plan` is not a delegated route anyway), and never for an
+///   anonymous request. A failed read plans without it (and the response
+///   then echoes none) rather than failing the plan.
+///
+/// The response echoes the value applied (`appliedExtraChangeMinutes`), and
+/// a request with a session cookie is `private, no-store`
+/// (`cache_control::default_private`), so a stored value never reaches a
+/// shared cache.
+async fn change_extra_for_request(
+    app: &App,
+    headers: &axum::http::HeaderMap,
+    explicit: Option<u32>,
+) -> u32 {
+    if !crate::data::journey_feasibility::connection_rules().tight {
+        return 0;
+    }
+    if let Some(minutes) = explicit {
+        return minutes;
+    }
+    if headers.contains_key(axum::http::header::AUTHORIZATION)
+        || crate::auth::parse_cookie(headers, crate::auth::SESSION_COOKIE_NAME).is_none()
+    {
+        return 0;
+    }
+    let user = match crate::auth::optional_session_user(headers, app).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return 0,
+        Err(_) => {
+            tracing::warn!("session lookup failed; planning without the stored change time");
+            return 0;
+        }
+    };
+    crate::data::preferences::change_extra_minutes(&app.database, &user.id)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = ?err, "could not read the change time setting; planning without it");
+            0
+        })
 }
 
 /// Which operator parameter a request used.
@@ -647,7 +727,7 @@ fn default_results() -> String {
 /// `GET /Trips/plan?origin=&destination=&date=[&waypoints=][&via=]
 /// [&departAfter=|&arriveBy=][&dayOffset=0|1][&acrossMidnight=true][&avoid=][&avoidStop=][&avoidChange=]
 /// [&results=fastest|options][&alternatives=true|false][&maxChanges=0..12][&live=true|false]
-/// [&count=1..8][&direct=all]`.
+/// [&count=1..8][&direct=all][&extraChangeMinutes=0..30]`.
 ///
 /// - `dayOffset=1` (2026-10-19): the `departAfter`/`arriveBy` time is on
 ///   the morning after `date`, still on `date`'s trains -- "arrive by 00:30
@@ -784,6 +864,11 @@ fn default_results() -> String {
 ///   stopping train a faster one overtakes too, merged in departure order
 ///   with the series' journeys that change ([`plan_trip_departures`]).
 ///   With `via`, the series alone. Echoed as `direct`.
+/// - `extraChangeMinutes=0..30` (DS-798), with `JOURNEY_TIGHT_CONNECTIONS`
+///   on: every change needs that much more than its minimum change time;
+///   without it, a browser session's own stored setting. Echoed as
+///   `appliedExtraChangeMinutes` when more than 0. See
+///   [`change_extra_for_request`] and docs/trip-plan-live.md.
 ///
 /// **Read this before adding work to this handler.** One request here reads
 /// every `schedule_calling_points_full` row for the requested date (hundreds
@@ -841,9 +926,10 @@ fn default_results() -> String {
 ///    at 00:00, which more than pays for a re-plan on a daytime query.
 async fn get_trip_plan(
     State(app): State<App>,
+    headers: axum::http::HeaderMap,
     Query(params): Query<TripPlanParams>,
 ) -> Result<Json<TripPlanResponse>, (StatusCode, String)> {
-    let result = plan_trip_request(app, params).await;
+    let result = plan_trip_request(app, &headers, params).await;
     // Usage analytics, phase 1 (DS-190): the outcome only, never the
     // stations asked about.
     crate::usage_events::FeatureEvent::record_result(
@@ -868,6 +954,7 @@ async fn get_trip_plan(
 )]
 async fn plan_trip_request(
     app: App,
+    headers: &axum::http::HeaderMap,
     params: TripPlanParams,
 ) -> Result<Json<TripPlanResponse>, (StatusCode, String)> {
     if params.results != "fastest" && params.results != "options" {
@@ -895,6 +982,7 @@ async fn plan_trip_request(
         across_midnight,
     )?;
     let direct = parse_direct(params.direct.as_deref(), count.is_some())?;
+    let explicit_extra = parse_extra_change_minutes(params.extra_change_minutes.as_deref())?;
     // A CRS, or a bus stop's or ferry terminal's `tiploc:` code.
     let mut origin = common::location_naming::normalize_location_code(&params.origin);
     let mut destination = common::location_naming::normalize_location_code(&params.destination);
@@ -1016,6 +1104,10 @@ async fn plan_trip_request(
     // that and only serialising the CPU afterwards would still let a few
     // callers exhaust this process's memory. `try_acquire`, so an overloaded
     // process sheds load immediately instead of queueing unboundedly.
+    // DS-798: one indexed read by user id, only for a session caller who
+    // gave no `extraChangeMinutes` while the tight rules are on.
+    let change_extra_minutes = change_extra_for_request(&app, headers, explicit_extra).await;
+
     let Ok(permit) = PLAN_SLOTS.try_acquire() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1064,6 +1156,7 @@ async fn plan_trip_request(
         prefer: prefer.clone(),
         access: access.clone(),
         transit,
+        change_extra_minutes,
     };
     // `acrossMidnight` (2026-10-20): the next service date's trains too,
     // from the same clock time, merged in (`data::trip_plan_overnight`).
@@ -1199,23 +1292,26 @@ async fn plan_trip_request(
         Vec::new()
     };
     // Before `segments` moves into the body.
-    let journeys =
-        trip_planning_itinerary::journey_summaries(&segments, request.interchange(&graph))
-            .into_iter()
-            .enumerate()
-            .map(|(j, journey)| TripPlanJourney {
-                change_count: journey.change_count,
-                access_change_count: journey.access_change_count,
-                departure: segment_clock(journey.departure_min),
-                arrival: segment_clock(journey.arrival_min),
-                total_duration_minutes: journey.arrival_min - journey.departure_min,
-                exceeds_recommended_changes: journey.exceeds_recommended_changes,
-                live_feasible: journey.live_feasible,
-                labels: (params.results == "options").then_some(journey.labels),
-                via_satisfied_by: (!request.vias.is_empty()).then_some(journey.via_satisfied_by),
-                waypoint_satisfied_by: waypoint_stops.get(j).cloned(),
-            })
-            .collect();
+    let journeys = trip_planning_itinerary::journey_summaries(
+        &segments,
+        request.interchange(&graph),
+        request.change_extra_minutes(),
+    )
+    .into_iter()
+    .enumerate()
+    .map(|(j, journey)| TripPlanJourney {
+        change_count: journey.change_count,
+        access_change_count: journey.access_change_count,
+        departure: segment_clock(journey.departure_min),
+        arrival: segment_clock(journey.arrival_min),
+        total_duration_minutes: journey.arrival_min - journey.departure_min,
+        exceeds_recommended_changes: journey.exceeds_recommended_changes,
+        live_feasible: journey.live_feasible,
+        labels: (params.results == "options").then_some(journey.labels),
+        via_satisfied_by: (!request.vias.is_empty()).then_some(journey.via_satisfied_by),
+        waypoint_satisfied_by: waypoint_stops.get(j).cloned(),
+    })
+    .collect();
     let body = TripPlanResponse {
         max_changes,
         arrive_by: match request.time {
@@ -1271,6 +1367,7 @@ async fn plan_trip_request(
         results: params.results,
         count,
         direct: direct.then_some("all"),
+        applied_extra_change_minutes: (change_extra_minutes > 0).then_some(change_extra_minutes),
     };
     Ok(Json(body))
 }
@@ -1351,6 +1448,14 @@ pub(crate) struct TripPlanResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<String>")]
     direct: Option<&'static str>,
+    /// Additive (2026-11-29, DS-798): the extra minutes to change trains
+    /// every change was planned with (`extraChangeMinutes`, or the signed-in
+    /// caller's stored setting), only when more than 0. Absent with
+    /// `JOURNEY_TIGHT_CONNECTIONS` off, and for a caller who neither asked
+    /// for any nor has a setting a session may use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    applied_extra_change_minutes: Option<u32>,
     /// Additive (2026-10-08): whether the timetable is still provisional.
     /// Once per response, not per journey or leg.
     #[serde(flatten)]
@@ -1494,6 +1599,10 @@ struct DateInputs {
     /// stop end, with the switch on. Searches the graph's transit
     /// interchange data, and dresses the transit legs.
     transit: bool,
+    /// The traveller's extra minutes to change trains (DS-798,
+    /// [`change_extra_for_request`]); 0 for none, and for a journey's own
+    /// alternatives (`plan_for_journey`), which apply it themselves.
+    change_extra_minutes: u32,
 }
 
 /// One service date's finished plan: searched, live-checked (when asked)
@@ -1856,6 +1965,19 @@ async fn plan_on_date(
                 .unwrap_or_default()
                 .with_operator_rule(rule.clone()),
         )),
+    };
+    // The extra change minutes (DS-798) ride in the search restrictions, so
+    // every search of this request charges them and the cached graph is
+    // shared unchanged.
+    let restrictions = if inputs.change_extra_minutes == 0 {
+        restrictions
+    } else {
+        Some(Arc::new(
+            restrictions
+                .map(|r| (*r).clone())
+                .unwrap_or_default()
+                .with_change_extra_minutes(inputs.change_extra_minutes),
+        ))
     };
     // A `TfL` stop end (DS-135): this request's own copy of the interchange
     // data with the stop's access links; the cached graph is not changed.
@@ -2597,6 +2719,13 @@ impl PlanRequest {
     ) -> &'a schedule_query::InterchangeData {
         self.interchange.as_deref().unwrap_or(&graph.interchange)
     }
+
+    /// The extra change minutes the searches carry (DS-798); 0 for none.
+    fn change_extra_minutes(&self) -> u32 {
+        self.restrictions
+            .as_deref()
+            .map_or(0, trip_planner::Restrictions::change_extra_minutes)
+    }
 }
 
 type PlanPermit = Arc<tokio::sync::SemaphorePermit<'static>>;
@@ -2783,18 +2912,22 @@ async fn plan_live(
                 snapshot,
                 overlaid: overlay.replaced_uids(),
                 overlaid_read: &overlay_read,
+                change_extra_minutes: request.change_extra_minutes(),
             },
         );
-        let invalidated = trip_plan_live::plan_invalidated(&probe, request.interchange(graph))
-            || depart_min.is_some_and(|depart_min| {
-                trip_plan_live::seed_became_catchable(
-                    &seeds,
-                    &chains,
-                    &lives,
-                    &origin_tiplocs,
-                    depart_min,
-                )
-            });
+        let invalidated = trip_plan_live::plan_invalidated(
+            &probe,
+            request.interchange(graph),
+            request.change_extra_minutes(),
+        ) || depart_min.is_some_and(|depart_min| {
+            trip_plan_live::seed_became_catchable(
+                &seeds,
+                &chains,
+                &lives,
+                &origin_tiplocs,
+                depart_min,
+            )
+        });
         if !invalidated {
             break;
         }
@@ -2832,6 +2965,7 @@ async fn plan_live(
             snapshot,
             overlaid: overlay.replaced_uids(),
             overlaid_read: &overlay_read,
+            change_extra_minutes: request.change_extra_minutes(),
         },
     );
     // A later waypoint segment can be left from the live arrival plus the
@@ -2841,7 +2975,11 @@ async fn plan_live(
             .windows(2)
             .all(|pair| pair[0].itineraries.len() == pair[1].itineraries.len())
     {
-        trip_planning_itinerary::set_waypoint_ready_mins(&mut segments, request.interchange(graph));
+        trip_planning_itinerary::set_waypoint_ready_mins(
+            &mut segments,
+            request.interchange(graph),
+            request.change_extra_minutes(),
+        );
     }
     metrics::counter!(ds_runtime::metrics::metric_name(
         "api_trip_plan_live_replans_total"
@@ -3165,6 +3303,7 @@ pub(crate) async fn regular_plan_query(
         prefer_operator: None,
         count: None,
         direct: None,
+        extra_change_minutes: None,
     };
     let operator_rule = parse_operator_filter(app, &params, &[date])
         .await
@@ -3274,6 +3413,8 @@ pub(crate) async fn plan_for_journey(
         access: None,
         // Journey alternatives and re-plans ride trains only (spec §9).
         transit: false,
+        // The alternatives carry the owner's extra in their ready time.
+        change_extra_minutes: 0,
     };
     // Past midnight on `query.date`'s clock (`across_midnight`): the next
     // date's trains too, from the same moment, planned concurrently under
@@ -4451,6 +4592,35 @@ mod tests {
         assert_eq!(params.max_changes.as_deref(), Some("4"));
     }
 
+    /// `?extraChangeMinutes=` (DS-798): a whole number from 0 to 30, read
+    /// from its camelCase name; absent or empty leaves the stored setting.
+    #[test]
+    fn extra_change_minutes_is_a_whole_number_from_zero_to_thirty() {
+        assert_eq!(parse_extra_change_minutes(None), Ok(None));
+        assert_eq!(parse_extra_change_minutes(Some(" ")), Ok(None));
+        for value in [0, 5, 10, 30] {
+            assert_eq!(
+                parse_extra_change_minutes(Some(&value.to_string())),
+                Ok(Some(value))
+            );
+        }
+        for bad in ["-1", "31", "2.5", "ten", "1e1", "+5 5"] {
+            let (status, message) = parse_extra_change_minutes(Some(bad)).unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(
+                message,
+                format!("extraChangeMinutes must be a whole number from 0 to 30, not '{bad}'")
+            );
+        }
+        let uri: axum::http::Uri = "http://example.com/Trips/plan?origin=EUS&destination=MKC&\
+                                     date=2026-09-23&extraChangeMinutes=10"
+            .parse()
+            .expect("parse uri");
+        let Query(params) =
+            Query::<TripPlanParams>::try_from_uri(&uri).expect("valid query string");
+        assert_eq!(params.extra_change_minutes.as_deref(), Some("10"));
+    }
+
     #[test]
     fn depart_after_and_arrive_by_are_mutually_exclusive() {
         let at = |h| NaiveTime::from_hms_opt(h, 30, 0);
@@ -4950,6 +5120,7 @@ mod tests {
     reason = "test code: casts of small known test values"
 )]
 mod db_tests {
+    mod change_extra;
     mod count_series;
     mod direct_series;
     mod live_darwin;

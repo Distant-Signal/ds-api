@@ -242,8 +242,10 @@ its own break (`cancelled`). The states only get worse as delay grows
   journey uses it (`connection.minimumChangeMinutes` includes it and
   `connection.extraMinutes` names it); a group member, a share link, a
   follower, a delegated client and a personal token read the change without
-  it, so nobody can work the setting out. `/Trips/plan` and the trip planner
-  do not apply it (anonymous, one cached graph): out of scope for now.
+  it, so nobody can work the setting out. `/Trips/plan` applies it too
+  (DS-798), to a session's own plans or with `?extraChangeMinutes=`, at
+  search time ([trip-plan-live.md](trip-plan-live.md), "Extra time to
+  change trains"), so a journey planned with it and saved reads `ok`.
 - **Not done.** Hysteresis (a `tight` change returning to `atRisk` only once
   clear by a minute) needs the last state remembered, and nothing stores
   it; the times are whole minutes (a 7.5 minute delay reads 7), unchanged.

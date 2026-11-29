@@ -209,8 +209,8 @@ fn code(tiploc: &str) -> StopCode {
 /// (`trip_planning_itinerary::WAYPOINT_FALLBACK_CHANGE_MINUTES`).
 pub const WAYPOINT_FALLBACK_CHANGE_MINUTES: u32 = 5;
 
-/// Minutes a fresh boarding at `tiploc` costs at `stage`, or `None` when it
-/// is not allowed (an avoided station, or a `NoInterchange` sentinel that is
+/// Minutes a fresh boarding at `tiploc` costs at `stage` (the change time
+/// plus the restrictions' change extra), or `None` when it is not allowed (an avoided station, or a `NoInterchange` sentinel that is
 /// not the waypoint just reached).
 pub(crate) fn change_minutes(
     interchange: &InterchangeData,
@@ -222,15 +222,17 @@ pub(crate) fn change_minutes(
     if !restrictions::allows_interchange(restrictions, tiploc) {
         return None;
     }
-    match minimum_change_time(interchange, tiploc) {
-        ChangeTime::Finite(minutes) => Some(minutes),
+    let minutes = match minimum_change_time(interchange, tiploc) {
+        ChangeTime::Finite(minutes) => minutes,
         ChangeTime::NoInterchange
             if stage > 0 && targets[stage - 1].contains(normalize_tiploc(tiploc)) =>
         {
-            Some(WAYPOINT_FALLBACK_CHANGE_MINUTES)
+            WAYPOINT_FALLBACK_CHANGE_MINUTES
         }
-        ChangeTime::NoInterchange => None,
-    }
+        ChangeTime::NoInterchange => return None,
+    };
+    // The traveller's own extra (DS-798), on the fallback too.
+    Some(minutes + restrictions::change_extra(restrictions))
 }
 
 /// The (stage, via progress) grid both directions search over: state

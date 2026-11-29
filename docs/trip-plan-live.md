@@ -59,8 +59,44 @@ reads no `darwin_calls`.
 off. `distant_signal_api_trip_plan_darwin_fallback_total{kind="actuals"|"forecasts"}`
 counts trains where Darwin filled something in.
 
-Not applied here: a traveller's own extra time to change trains
-(`users.change_extra_minutes`, DS-757). It shapes only the judgement of a
-saved journey for its owner ([journey-breaks.md](journey-breaks.md));
-`/Trips/plan` is anonymous and searches one cached graph, so a plan is
-unchanged by it (out of scope for now).
+## Extra time to change trains (DS-798)
+
+A traveller's own extra minutes to change trains (`users.change_extra_minutes`,
+DS-757, 0 to 30) shape the plan too, while `JOURNEY_TIGHT_CONNECTIONS` is on
+(the switch the saved journey's judgement needs; off, nothing below applies
+and nothing is echoed, though a bad parameter is still a 400).
+
+- **Which value.** `?extraChangeMinutes=0..30`, from any caller, anonymous
+  or not: it is the request's own input. Without it, a browser session's
+  stored setting (one read of `users` by id, `data::preferences`). Never the
+  stored setting for a request with an `Authorization` header (a personal
+  token; a delegated client cannot call this route at all) or without a
+  session, so a plan cannot reveal the setting to anyone but its owner. The
+  parameter wins, `0` included. A failed session or setting read plans
+  without it.
+- **Where.** At search time, as one more per-request rule in the searches'
+  `trip_planner::Restrictions` (`with_change_extra_minutes`): Connection
+  Scan, RAPTOR, the arrive-by search, waypoints (their fallback change time
+  too), the alternatives and the prefer-operator search all add it to the
+  minimum change time of every fresh boarding that is a change, after a
+  walk or at a sibling platform group included. The first boarding at the
+  origin and staying aboard one train stay free. The cached day graph, the
+  interchange data and the in-search snapshot are shared unchanged: nothing
+  is keyed by it. A plan with it can have fewer options or arrive later.
+- **Live.** The annotation (`interchangeFeasible`, `reliesOnLateDeparture`,
+  `liveFeasible`) and the waypoint chain (`departAfter` of a later segment,
+  re-plan triggers) charge it on every change, so a change the search
+  offered is never judged infeasible on the same times.
+- **Echo.** `appliedExtraChangeMinutes` on the response, only when more
+  than 0. A request with a session cookie or an `Authorization` header is
+  `private, no-store` (`cache_control::default_private`); an anonymous one
+  differs only by its URL.
+- **Agreement with a saved journey.** A journey planned with E extra
+  minutes and saved as planned is `ok` at every change for its owner with
+  the same E ([journey-breaks.md](journey-breaks.md), tested in
+  `journey_feasibility`'s `planner_consistency`). After a walk the planner
+  is the stricter of the two: it charges the walk and then the whole
+  minimum change time, where a saved journey needs the larger of the two.
+- **Not changed.** A saved journey's alternatives and re-plans
+  (`plan_for_journey`) keep applying the owner's setting their own way,
+  through the ready time.

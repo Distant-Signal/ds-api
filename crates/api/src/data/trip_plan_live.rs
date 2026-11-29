@@ -1164,6 +1164,10 @@ pub struct LiveContext<'a> {
     /// Which of `overlaid` the searches saw as read one by one (`lives`);
     /// the rest as the snapshot had them.
     pub overlaid_read: &'a HashSet<String>,
+    /// The traveller's extra minutes to change trains the searches ran
+    /// with (DS-798; 0 for none): added to every change judged here, never
+    /// to staying aboard one train.
+    pub change_extra_minutes: u32,
 }
 
 impl LiveContext<'_> {
@@ -1268,7 +1272,14 @@ pub fn origin_lookback_uids(
 /// arrival plus change time). Staying aboard through a waypoint is always
 /// fine. This is what triggers a
 /// re-plan; a plan that is merely late is annotated, not re-planned.
-pub fn plan_invalidated(segments: &[SegmentResult], interchange: &InterchangeData) -> bool {
+///
+/// `extra`: the traveller's extra change minutes the plan was searched with
+/// (DS-798), on every waypoint change.
+pub fn plan_invalidated(
+    segments: &[SegmentResult],
+    interchange: &InterchangeData,
+    extra: u32,
+) -> bool {
     if segments
         .iter()
         .flat_map(|s| &s.itineraries)
@@ -1287,10 +1298,12 @@ pub fn plan_invalidated(segments: &[SegmentResult], interchange: &InterchangeDat
                         previous,
                         next,
                         interchange,
+                        extra,
                     )
             });
         }
-        let ready = crate::data::trip_planning_itinerary::chain_ready_min(previous, interchange);
+        let ready =
+            crate::data::trip_planning_itinerary::chain_ready_min(previous, interchange, extra);
         let earliest_onward = next.iter().map(|i| i.departure_min).min();
         matches!((ready, earliest_onward), (Some(ready), Some(onward)) if onward < ready)
     })
@@ -1493,7 +1506,15 @@ pub fn annotate(segments: &mut [SegmentResult], ctx: &LiveContext<'_>) {
                         *departure_min = live_dep;
                         *arrival_min = live_arr;
 
-                        let change = change_minutes(ctx.interchange, from_tiploc);
+                        // A change needs the traveller's extra on top
+                        // (DS-798), as the searches charged it; staying
+                        // aboard needs none.
+                        let change = change_minutes(ctx.interchange, from_tiploc)
+                            + if previous_uid.as_deref() == Some(uid) {
+                                0
+                            } else {
+                                ctx.change_extra_minutes
+                            };
                         let interchange_feasible = previous_arrival.map(|arrival| {
                             interchange_feasible(i64::from(live_dep), i64::from(arrival), change)
                         });
@@ -2231,9 +2252,10 @@ mod tests {
                 snapshot: None,
                 overlaid: &HashSet::new(),
                 overlaid_read: &HashSet::new(),
+                change_extra_minutes: 0,
             },
         );
-        let invalidated = plan_invalidated(&segments, &interchange);
+        let invalidated = plan_invalidated(&segments, &interchange, 0);
         (segments, invalidated)
     }
 
@@ -2341,9 +2363,10 @@ mod tests {
                     snapshot: None,
                     overlaid: &HashSet::new(),
                     overlaid_read: &HashSet::new(),
+                    change_extra_minutes: 0,
                 },
             );
-            let invalidated = plan_invalidated(&segments, &interchange);
+            let invalidated = plan_invalidated(&segments, &interchange, 0);
             (segments, invalidated)
         };
         let (segments, invalidated) = annotated(0);
@@ -2614,6 +2637,7 @@ mod tests {
                 snapshot: Some(&snapshot),
                 overlaid: snapshot.overlay.replaced_uids(),
                 overlaid_read: &HashSet::new(),
+                change_extra_minutes: 0,
             },
         );
         let itinerary = &segments[0].itineraries[0];
@@ -2731,6 +2755,7 @@ mod tests {
                 snapshot: Some(&snapshot),
                 overlaid: snapshot.overlay.replaced_uids(),
                 overlaid_read: &HashSet::new(),
+                change_extra_minutes: 0,
             },
         );
         let itinerary = &segments[0].itineraries[0];
@@ -2872,9 +2897,10 @@ mod tests {
                 snapshot: None,
                 overlaid: &HashSet::new(),
                 overlaid_read: &HashSet::new(),
+                change_extra_minutes: 0,
             },
         );
-        let invalidated = plan_invalidated(&segments, &interchange);
+        let invalidated = plan_invalidated(&segments, &interchange, 0);
         (segments, invalidated)
     }
 

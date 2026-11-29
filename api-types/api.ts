@@ -6730,7 +6730,15 @@ count?: number,
 /**
  * Additive (2026-11-08, DS-398), with `direct=all` only: `"all"`.
  */
-direct?: string, provisional: boolean, provisionalFrom: string, };
+direct?: string, 
+/**
+ * Additive (2026-11-29, DS-798): the extra minutes to change trains
+ * every change was planned with (`extraChangeMinutes`, or the signed-in
+ * caller's stored setting), only when more than 0. Absent with
+ * `JOURNEY_TIGHT_CONNECTIONS` off, and for a caller who neither asked
+ * for any nor has a setting a session may use.
+ */
+appliedExtraChangeMinutes?: number, provisional: boolean, provisionalFrom: string, };
 
 /**
  * `GET /Trips/plan`'s `results`, checked by `plan_trip_request`.
