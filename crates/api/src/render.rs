@@ -39,6 +39,51 @@ pub const KNOWLEDGEBASE_INCIDENTS_CREDIT: &str =
 /// `TfL`'s licence makes this exact wording a condition of use.
 pub const TFL_CREDIT: &str = "Powered by TfL Open Data";
 
+/// SPDX-style `LicenseRef` for Iarnród Éireann's realtime service: it
+/// publishes no licence, the data is "provided as is" (`/attribution`,
+/// `irish-rail-realtime`).
+pub const IRISH_RAIL_REALTIME_LICENCE: &str = "LicenseRef-Irish-Rail-Realtime";
+
+/// Iarnród Éireann's realtime credit, as the personal-token routes carry it
+/// (`personal_tokens::IRISH_RAIL_REALTIME`).
+pub const IRISH_RAIL_REALTIME_CREDIT: &str =
+    "Live Irish Rail data from Iarnród Éireann, provided \"as is\".";
+
+/// The National Transport Authority's GTFS timetable (Iarnród Éireann's
+/// stations and lines), CC BY 4.0. The website's `/attribution` page
+/// (`nta-gtfs`) has the same wording: do not paraphrase.
+pub const NTA_GTFS_LICENCE: &str = "CC-BY-4.0";
+pub const NTA_GTFS_CREDIT: &str = "Irish Rail timetable data © National Transport Authority, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). The GTFS data is provided \"as is\", without warranty of any kind";
+
+/// Translink's data via `OpenDataNI` (NI Railways' stations and lines), under
+/// the Open Government Licence v3.0 (`/attribution`, `opendatani`).
+pub const OPENDATANI_LICENCE: &str = "OGL-UK-3.0";
+pub const OPENDATANI_CREDIT: &str = "Contains public sector information licensed under the Open Government Licence v3.0 (https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/). Translink data from OpenDataNI";
+
+/// The credits an island of Ireland response needs: the timetable
+/// catalogue's, for each network the answer draws on, then Iarnród
+/// Éireann's realtime credit when it carries live board data.
+pub fn island_of_ireland_attribution(
+    republic: bool,
+    northern: bool,
+    live: bool,
+) -> Vec<TransitAttribution> {
+    let mut credits = Vec::new();
+    if republic {
+        credits.push(credit(NTA_GTFS_LICENCE, NTA_GTFS_CREDIT));
+    }
+    if northern {
+        credits.push(credit(OPENDATANI_LICENCE, OPENDATANI_CREDIT));
+    }
+    if live {
+        credits.push(credit(
+            IRISH_RAIL_REALTIME_LICENCE,
+            IRISH_RAIL_REALTIME_CREDIT,
+        ));
+    }
+    credits
+}
+
 /// Which data a response element is built from, for its `attribution`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttributionScope {

@@ -145,6 +145,9 @@ fn visit_roots(v: &mut Collector) {
     v.visit::<crate::data::island_of_ireland::IslandOfIrelandStationResponse>();
     v.visit::<crate::data::island_of_ireland::IslandOfIrelandLineResponse>();
     v.visit::<crate::routes::island_of_ireland::IslandOfIrelandDepartureResponse>();
+    v.visit::<crate::routes::island_of_ireland::IslandOfIrelandDepartures>();
+    v.visit::<crate::routes::island_of_ireland::IslandOfIrelandArrivals>();
+    v.visit::<crate::routes::island_of_ireland::IslandOfIrelandStations>();
     v.visit::<crate::routes::island_of_ireland::IslandOfIrelandTrainResponse>();
     v.visit::<crate::routes::journey_irish_train::TrackIrishTrainRequest>();
     v.visit::<crate::routes::journey_irish_train::TrackIrishTrainResponse>();

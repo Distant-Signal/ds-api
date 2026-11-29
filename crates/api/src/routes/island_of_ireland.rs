@@ -6,6 +6,13 @@
 //! `StationCode`. Unauthenticated, read-only, no pagination -- the whole
 //! catalogue is a few hundred rows at most. The web app's Irish Rail
 //! pages read them (docs/api-changelog.md, 2026-11-04).
+//! `GET /public/island-of-ireland/stations?q=`: the same catalogue ranked
+//! by a name or code search. `GET .../stations/{id}/arrivals`: the same
+//! live board read by arrival, with its times also as instants with an
+//! offset (`routes::island_of_ireland_board`), as `departures` rows now
+//! carry beside their `HH:MM` strings. `?envelope=true` wraps a list in
+//! an object with its `attribution`; every response carries
+//! `Link: </attribution>; rel="license"` (docs/public-api.md).
 //! `GET /public/island-of-ireland/trains/{trainCode}/{date}`: one Iarnród
 //! Éireann train's board history (`island_of_ireland_trains` and its
 //! calls), read with `common::island_of_ireland::train_state`, for the web
@@ -16,15 +23,21 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use common::island_of_ireland::train_state::{self, LastLocation, LiveState};
-use common::island_of_ireland::{IslandOfIrelandDeparture, IslandOfIrelandNetwork};
+use common::island_of_ireland::{
+    IslandOfIrelandDeparture, IslandOfIrelandNetwork, IslandOfIrelandStationSample,
+};
+use common::transit::TransitAttribution;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Router};
 use crate::data::island_of_ireland::{
     self, IslandOfIrelandLineResponse, IslandOfIrelandStationResponse,
 };
+use crate::render::island_of_ireland_attribution;
+use crate::routes::island_of_ireland_board::BoardClock;
 
 /// `Cache-Control` for the two whole-catalogue dumps below
 /// (`list_stations`/`list_lines`) -- same rationale and value as
@@ -50,9 +63,24 @@ pub fn router() -> Router {
             axum::routing::get(get_station_departures),
         )
         .route(
+            "/island-of-ireland/stations/{id}/arrivals",
+            axum::routing::get(get_station_arrivals),
+        )
+        .route(
             "/island-of-ireland/trains/{train_code}/{date}",
             axum::routing::get(get_train),
         )
+        .layer(axum::middleware::map_response(license_link))
+}
+
+/// `Link: </attribution>; rel="license"` on every response of this router
+/// (the site's page of data sources and licences, docs/public-api.md).
+async fn license_link(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::LINK,
+        HeaderValue::from_static("</attribution>; rel=\"license\""),
+    );
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,24 +107,72 @@ fn parse_network(
     }
 }
 
+/// The query of `GET /public/island-of-ireland/stations`.
+#[derive(Debug, Deserialize)]
+struct StationQuery {
+    network: Option<String>,
+    /// A name or code to search for (`search` is the same parameter);
+    /// absent or blank: the whole catalogue.
+    q: Option<String>,
+    search: Option<String>,
+    /// With a search: at most this many (default 50, at most 200).
+    limit: Option<usize>,
+    /// `true`: `{attribution, stations}` instead of a bare array.
+    envelope: Option<bool>,
+}
+
+/// `GET /public/island-of-ireland/stations?envelope=true` as an object.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IslandOfIrelandStations {
+    /// The catalogue's credits: the NTA's timetable and Translink's data
+    /// (via `OpenDataNI`), for the networks asked about.
+    attribution: Vec<TransitAttribution>,
+    stations: Vec<IslandOfIrelandStationResponse>,
+}
+
+/// `GET /public/island-of-ireland/stations`, `?network=`, `?q=`/`?search=`
+/// and `?limit=`, `?envelope=true`. Without a search the whole catalogue in
+/// name order, as ever; with one, the matches best first
+/// (`island_of_ireland::search_stations`). The body is a bare array unless
+/// `envelope=true`.
 async fn list_stations(
     State(app): State<App>,
-    Query(filter): Query<NetworkFilter>,
-) -> Result<
-    (
-        [(header::HeaderName, &'static str); 1],
-        Json<Vec<IslandOfIrelandStationResponse>>,
-    ),
-    (StatusCode, String),
-> {
-    let network = parse_network(&filter.network)?;
-    let stations = island_of_ireland::list_stations(&app.database, network)
+    Query(query): Query<StationQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let network = parse_network(&query.network)?;
+    let mut stations = island_of_ireland::list_stations(&app.database, network)
         .await
         .map_err(internal_error)?;
-    Ok((
-        [(header::CACHE_CONTROL, CATALOGUE_CACHE_CONTROL)],
-        Json(stations),
-    ))
+    let search = query
+        .q
+        .as_deref()
+        .or(query.search.as_deref())
+        .filter(|text| !text.trim().is_empty());
+    if let Some(text) = search {
+        let limit = query
+            .limit
+            .unwrap_or(island_of_ireland::SEARCH_DEFAULT_LIMIT)
+            .clamp(1, island_of_ireland::SEARCH_MAX_LIMIT);
+        stations = island_of_ireland::search_stations(stations, text, limit);
+    }
+    let cache = [(header::CACHE_CONTROL, CATALOGUE_CACHE_CONTROL)];
+    if query.envelope == Some(true) {
+        let attribution = island_of_ireland_attribution(
+            network != Some(IslandOfIrelandNetwork::NorthernIreland),
+            network != Some(IslandOfIrelandNetwork::RepublicOfIreland),
+            false,
+        );
+        return Ok((
+            cache,
+            Json(IslandOfIrelandStations {
+                attribution,
+                stations,
+            }),
+        )
+            .into_response());
+    }
+    Ok((cache, Json(stations)).into_response())
 }
 
 async fn list_lines(
@@ -119,27 +195,16 @@ async fn list_lines(
     ))
 }
 
-/// `id` is a catalogue station id, answered from its `liveCode`'s board,
-/// or a live `StationCode` itself. 404 when the station has no live code,
-/// or `island_of_ireland_station_samples` has no row for the code yet --
-/// identical honesty split to `routes::departures::get_station_departures`.
-/// `200 []` is the same "row exists, board is genuinely empty right now"
-/// fact that route already draws.
-///
-/// The body stays a bare array; the board's age is in the headers:
-/// `X-Polled-At` (the sample's `polled_at`, RFC 3339) and `Last-Modified`
-/// (the same instant as an HTTP date).
-async fn get_station_departures(
-    State(app): State<App>,
-    Path(id): Path<String>,
-) -> Result<
-    (
-        [(header::HeaderName, String); 2],
-        Json<Vec<IslandOfIrelandDepartureResponse>>,
-    ),
-    (StatusCode, String),
-> {
-    let Some(code) = island_of_ireland::live_board_key(&app.database, &id)
+/// The live board sample for `id`: a catalogue station id, answered from
+/// its `liveCode`'s board, or a live `StationCode` itself. 404 when the
+/// station has no live code, or `island_of_ireland_station_samples` has no
+/// row for the code yet -- identical honesty split to
+/// `routes::departures::get_station_departures`.
+async fn live_board(
+    app: &App,
+    id: &str,
+) -> Result<IslandOfIrelandStationSample, (StatusCode, String)> {
+    let Some(code) = island_of_ireland::live_board_key(&app.database, id)
         .await
         .map_err(internal_error)?
     else {
@@ -148,24 +213,193 @@ async fn get_station_departures(
             format!("island-of-ireland station has no live departure board: {id}"),
         ));
     };
-    let Some(sample) = island_of_ireland::latest_station_sample(&app.database, &code)
+    island_of_ireland::latest_station_sample(&app.database, &code)
         .await
         .map_err(internal_error)?
-    else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("no sample data collected for island-of-ireland station: {id}"),
-        ));
-    };
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("no sample data collected for island-of-ireland station: {id}"),
+            )
+        })
+}
 
+/// The query of the two board routes.
+#[derive(Debug, Deserialize)]
+struct BoardQuery {
+    /// `true`: an object with the board's `attribution` and `polledAt`
+    /// instead of a bare array (departures only; arrivals always is).
+    envelope: Option<bool>,
+}
+
+/// `GET /public/island-of-ireland/stations/{id}/departures?envelope=` as
+/// an object.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IslandOfIrelandDepartures {
+    /// When the board was polled, RFC 3339 (the `X-Polled-At` header).
+    polled_at: String,
+    /// Iarnród Éireann's realtime credit: republish it with the data.
+    attribution: Vec<TransitAttribution>,
+    departures: Vec<IslandOfIrelandDepartureResponse>,
+}
+
+/// `id` is a catalogue station id, answered from its `liveCode`'s board,
+/// or a live `StationCode` itself. 404 when there is no board for it (see
+/// [`live_board`]); `200 []` is the same "row exists, board is genuinely
+/// empty right now" fact `routes::departures::get_station_departures`
+/// already draws.
+///
+/// The body stays a bare array; the board's age is in the headers:
+/// `X-Polled-At` (the sample's `polled_at`, RFC 3339) and `Last-Modified`
+/// (the same instant as an HTTP date). `?envelope=true` answers an
+/// [`IslandOfIrelandDepartures`] instead, with the credit.
+async fn get_station_departures(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(query): Query<BoardQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let sample = live_board(&app, &id).await?;
+    let clock = BoardClock::new(sample.network, sample.polled_at);
+    let departures: Vec<_> = sample
+        .departures
+        .iter()
+        .map(|d| departure_json(d, &clock))
+        .collect();
+    let headers = polled_at_headers(sample.polled_at);
+    if query.envelope == Some(true) {
+        let body = IslandOfIrelandDepartures {
+            polled_at: rfc3339_secs(sample.polled_at),
+            attribution: island_of_ireland_attribution(false, false, true),
+            departures,
+        };
+        return Ok((headers, Json(body)).into_response());
+    }
+    Ok((headers, Json(departures)).into_response())
+}
+
+/// One row of `GET /public/island-of-ireland/stations/{id}/arrivals`: the
+/// trains the board shows arriving, with the arrival times as the feed's
+/// `HH:MM` strings and as instants with the Irish offset. Every absent
+/// value is a present `null`.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IslandOfIrelandArrivalResponse {
+    train_code: String,
+    origin: String,
+    destination: String,
+    /// `HH:MM`, Irish local time.
+    scheduled_arrival: String,
+    expected_arrival: Option<String>,
+    /// The same times as RFC 3339 instants with the local offset
+    /// (`2026-11-29T23:58:00+00:00`). `null` when the time has no instant
+    /// that day (a time in the hour the clocks skip).
+    scheduled_arrival_at: Option<String>,
+    expected_arrival_at: Option<String>,
+    /// Minutes late (negative: early), the feed's own.
+    late_minutes: i32,
+    status: String,
+    due_in_minutes: Option<i32>,
+    /// The day the train started (`YYYY-MM-DD`): with `trainCode`, its
+    /// train page. `null` until the poller sends it.
+    #[ts(type = "string | null")]
+    train_date: Option<chrono::NaiveDate>,
+    /// When the train leaves its origin and reaches its destination,
+    /// `HH:MM`.
+    origin_time: Option<String>,
+    destination_time: Option<String>,
+    /// The feed's last report, e.g. `Departed Dundalk`; `null` when none.
+    last_location: Option<String>,
+}
+
+/// `GET /public/island-of-ireland/stations/{id}/arrivals`.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IslandOfIrelandArrivals {
+    /// When the board was polled, RFC 3339 (the `X-Polled-At` header).
+    polled_at: String,
+    /// Iarnród Éireann's realtime credit: republish it with the data.
+    attribution: Vec<TransitAttribution>,
+    /// In arrival order: expected arrival (else the booked one), then
+    /// booked arrival, then train code. A train with no arrival time is
+    /// not listed; one whose time has no instant comes last.
+    arrivals: Vec<IslandOfIrelandArrivalResponse>,
+}
+
+/// The trains the live board shows arriving at the station, from the same
+/// sample as `departures` (the feed's rows carry both a scheduled arrival
+/// and a departure; a train that starts here has no arrival, so it is not
+/// listed). Same ids, headers and `404`/`200` rules as `departures`; the
+/// body is always an [`IslandOfIrelandArrivals`].
+async fn get_station_arrivals(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<
+    (
+        [(header::HeaderName, String); 2],
+        Json<IslandOfIrelandArrivals>,
+    ),
+    (StatusCode, String),
+> {
+    let sample = live_board(&app, &id).await?;
     Ok((
         polled_at_headers(sample.polled_at),
-        Json(sample.departures.iter().map(departure_json).collect()),
+        Json(IslandOfIrelandArrivals {
+            polled_at: rfc3339_secs(sample.polled_at),
+            attribution: island_of_ireland_attribution(false, false, true),
+            arrivals: arrivals(&sample),
+        }),
     ))
+}
+
+/// The rows of `sample` that have an arrival, in arrival order.
+fn arrivals(sample: &IslandOfIrelandStationSample) -> Vec<IslandOfIrelandArrivalResponse> {
+    let clock = BoardClock::new(sample.network, sample.polled_at);
+    let mut rows: Vec<_> = sample
+        .departures
+        .iter()
+        .filter_map(|d| {
+            // The feed sends 00:00 for "no time".
+            let scheduled = train_state::board_time(d.scheduled_arrival.as_deref())?;
+            let expected = train_state::board_time(d.expected_arrival.as_deref());
+            let scheduled_at = clock.instant(Some(&scheduled));
+            let expected_at = clock.instant(expected.as_deref());
+            let order = (
+                // An arrival with no instant sorts after those with one.
+                expected_at.or(scheduled_at).is_none(),
+                expected_at.or(scheduled_at),
+                scheduled_at,
+                d.train_code.clone(),
+            );
+            let row = IslandOfIrelandArrivalResponse {
+                train_code: d.train_code.clone(),
+                origin: d.origin.clone(),
+                destination: d.destination.clone(),
+                scheduled_arrival: scheduled,
+                expected_arrival: expected,
+                scheduled_arrival_at: scheduled_at.map(|at| clock.rfc3339(at)),
+                expected_arrival_at: expected_at.map(|at| clock.rfc3339(at)),
+                late_minutes: d.late_minutes,
+                status: d.status.clone(),
+                due_in_minutes: d.due_in_minutes,
+                train_date: d.train_date,
+                origin_time: d.origin_time.clone(),
+                destination_time: d.destination_time.clone(),
+                last_location: d.last_location.clone(),
+            };
+            Some((order, row))
+        })
+        .collect();
+    rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+    rows.into_iter().map(|(_, row)| row).collect()
 }
 
 /// The header carrying a board's `polled_at` as RFC 3339.
 pub(crate) const POLLED_AT_HEADER: &str = "x-polled-at";
+
+fn rfc3339_secs(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
 
 /// `X-Polled-At` and `Last-Modified` for a board polled at `polled_at`.
 fn polled_at_headers(
@@ -174,7 +408,7 @@ fn polled_at_headers(
     [
         (
             header::HeaderName::from_static(POLLED_AT_HEADER),
-            polled_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            rfc3339_secs(polled_at),
         ),
         (
             header::LAST_MODIFIED,
@@ -186,7 +420,8 @@ fn polled_at_headers(
 /// One row of `GET /public/island-of-ireland/stations/{id}/departures`:
 /// camelCase, matching `render::station_departure_json`'s convention for a
 /// public departures endpoint, every absent value a present `null`. Times
-/// are the upstream's own `HH:MM` strings.
+/// are the upstream's own `HH:MM` strings, and also (`...At`) instants with
+/// the Irish offset.
 #[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IslandOfIrelandDepartureResponse {
@@ -210,9 +445,21 @@ pub(crate) struct IslandOfIrelandDepartureResponse {
     destination_time: Option<String>,
     /// The feed's last report, e.g. `Departed Dundalk`; `null` when none.
     last_location: Option<String>,
+    /// The four times above as RFC 3339 instants with the local offset
+    /// (`2026-11-29T23:58:00+00:00`), read against the board's poll time so
+    /// a time after midnight is the next day's. `null` where the time is
+    /// absent, the feed's `00:00` ("no time") or in the hour the clocks
+    /// skip.
+    scheduled_arrival_at: Option<String>,
+    scheduled_departure_at: Option<String>,
+    expected_arrival_at: Option<String>,
+    expected_departure_at: Option<String>,
 }
 
-fn departure_json(d: &IslandOfIrelandDeparture) -> IslandOfIrelandDepartureResponse {
+fn departure_json(
+    d: &IslandOfIrelandDeparture,
+    clock: &BoardClock,
+) -> IslandOfIrelandDepartureResponse {
     IslandOfIrelandDepartureResponse {
         train_code: d.train_code.clone(),
         origin: d.origin.clone(),
@@ -228,6 +475,10 @@ fn departure_json(d: &IslandOfIrelandDeparture) -> IslandOfIrelandDepartureRespo
         origin_time: d.origin_time.clone(),
         destination_time: d.destination_time.clone(),
         last_location: d.last_location.clone(),
+        scheduled_arrival_at: clock.instant_string(d.scheduled_arrival.as_deref()),
+        scheduled_departure_at: clock.instant_string(d.scheduled_departure.as_deref()),
+        expected_arrival_at: clock.instant_string(d.expected_arrival.as_deref()),
+        expected_departure_at: clock.instant_string(d.expected_departure.as_deref()),
     }
 }
 
@@ -551,7 +802,11 @@ mod tests {
             destination_time: Some("08:15".to_string()),
             last_location: None,
         };
-        let json = serde_json::to_value(departure_json(&departure)).unwrap();
+        let clock = BoardClock::new(
+            IslandOfIrelandNetwork::RepublicOfIreland,
+            "2026-11-05T05:55:00Z".parse().unwrap(),
+        );
+        let json = serde_json::to_value(departure_json(&departure, &clock)).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -569,8 +824,89 @@ mod tests {
                 "originTime": "06:00",
                 "destinationTime": "08:15",
                 "lastLocation": null,
+                "scheduledArrivalAt": null,
+                "scheduledDepartureAt": "2026-11-05T06:00:00+00:00",
+                "expectedArrivalAt": null,
+                "expectedDepartureAt": "2026-11-05T06:00:00+00:00",
             })
         );
+    }
+
+    fn row(code: &str, sched: Option<&str>, exp: Option<&str>) -> IslandOfIrelandDeparture {
+        IslandOfIrelandDeparture {
+            train_code: code.to_string(),
+            origin: "Cork".to_string(),
+            destination: "Dublin Heuston".to_string(),
+            scheduled_arrival: sched.map(Into::into),
+            scheduled_departure: Some("00:00".to_string()),
+            expected_arrival: exp.map(Into::into),
+            expected_departure: None,
+            late_minutes: 3,
+            status: "En Route".to_string(),
+            due_in_minutes: Some(7),
+            train_date: None,
+            origin_time: None,
+            destination_time: None,
+            last_location: None,
+        }
+    }
+
+    #[test]
+    fn arrivals_keep_only_trains_with_an_arrival_and_order_them_by_it() {
+        let sample = IslandOfIrelandStationSample {
+            station_id: "HSTON".to_string(),
+            network: IslandOfIrelandNetwork::RepublicOfIreland,
+            polled_at: "2026-11-29T23:40:00Z".parse().unwrap(),
+            departures: vec![
+                // Starts here: no arrival, not listed (the feed's 00:00).
+                row("O1", Some("00:00"), Some("00:00")),
+                row("O2", None, None),
+                // Booked 23:50 but running 20 minutes late: after midnight.
+                row("L1", Some("23:50"), Some("00:10")),
+                row("A2", Some("23:55"), Some("23:55")),
+                // No expected time: ordered by the booked one.
+                row("A1", Some("23:45"), None),
+                // Same expected instant as A2: booked time breaks the tie.
+                row("A3", Some("23:50"), Some("23:55")),
+            ],
+        };
+        let rows = arrivals(&sample);
+        let order: Vec<_> = rows.iter().map(|r| r.train_code.as_str()).collect();
+        assert_eq!(order, ["A1", "A3", "A2", "L1"]);
+        let late = &rows[3];
+        assert_eq!(late.scheduled_arrival, "23:50");
+        assert_eq!(late.expected_arrival.as_deref(), Some("00:10"));
+        assert_eq!(
+            late.scheduled_arrival_at.as_deref(),
+            Some("2026-11-29T23:50:00+00:00")
+        );
+        assert_eq!(
+            late.expected_arrival_at.as_deref(),
+            Some("2026-11-30T00:10:00+00:00")
+        );
+        assert_eq!(rows[0].expected_arrival, None);
+        assert_eq!(rows[0].expected_arrival_at, None);
+    }
+
+    #[test]
+    fn an_arrival_in_the_skipped_hour_has_no_instant_and_comes_last() {
+        let sample = IslandOfIrelandStationSample {
+            station_id: "HSTON".to_string(),
+            network: IslandOfIrelandNetwork::RepublicOfIreland,
+            polled_at: "2026-03-29T00:30:00Z".parse().unwrap(),
+            departures: vec![
+                row("G1", Some("01:30"), None),
+                row("N1", Some("02:15"), None),
+            ],
+        };
+        let rows = arrivals(&sample);
+        assert_eq!(rows[0].train_code, "N1");
+        assert_eq!(
+            rows[0].scheduled_arrival_at.as_deref(),
+            Some("2026-03-29T02:15:00+01:00")
+        );
+        assert_eq!(rows[1].train_code, "G1");
+        assert_eq!(rows[1].scheduled_arrival_at, None);
     }
 }
 
@@ -859,6 +1195,209 @@ mod db_tests {
             "DELETE FROM island_of_ireland_live_stations WHERE code LIKE 'ZQRT%'",
         ] {
             sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+    }
+
+    /// `#[sqlx::test]` tests (a throwaway database each): the search,
+    /// arrivals, instants, envelope and `Link` additions against real rows.
+    /// `scripts/db-tests.py` runs this module as the superuser only
+    /// (`SQLX_TEST_SKIPS`).
+    mod sqlx_tests {
+        use super::*;
+
+        async fn get(
+            router: &axum::Router,
+            uri: &str,
+        ) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            (status, headers, json)
+        }
+
+        const LINK: &str = "</attribution>; rel=\"license\"";
+
+        #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+        async fn station_search_ranks_and_keeps_the_whole_catalogue_without_q(pool: PgPool) {
+            sqlx::query(
+                "INSERT INTO island_of_ireland_stations (id, name, network, live_code, raw_name) VALUES \
+                 ('7020IR1', 'Dublin Connolly', 'republic-of-ireland', 'CNLLY', NULL), \
+                 ('7020IR3', 'Dún Laoghaire', 'republic-of-ireland', 'DLERY', 'DUN LAOGHAIRE'), \
+                 ('7020IR4', 'Connolly Road', 'republic-of-ireland', NULL, NULL), \
+                 ('nir-bangor', 'Bangor', 'northern-ireland', NULL, 'BANGOR RAIL HALT'), \
+                 ('nir-connolly', 'Connolly Halt', 'northern-ireland', NULL, NULL)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let router: axum::Router = Router::new().merge(router()).with_state(test_app(pool));
+
+            let (status, headers, json) = get(&router, "/island-of-ireland/stations").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers.get(header::LINK).unwrap(), LINK);
+            assert_eq!(
+                json.as_array().unwrap().len(),
+                5,
+                "no q: the whole catalogue"
+            );
+            let (_, _, json) = get(&router, "/island-of-ireland/stations?q=").await;
+            assert_eq!(json.as_array().unwrap().len(), 5, "a blank q is no search");
+
+            let ids = |json: &serde_json::Value| -> Vec<String> {
+                json.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["id"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            let (_, headers, json) = get(&router, "/island-of-ireland/stations?q=connolly").await;
+            assert_eq!(ids(&json), ["nir-connolly", "7020IR4", "7020IR1"]);
+            assert_eq!(
+                headers.get(header::CACHE_CONTROL).unwrap(),
+                CATALOGUE_CACHE_CONTROL
+            );
+            let (_, _, json) = get(&router, "/island-of-ireland/stations?search=CNLLY").await;
+            assert_eq!(ids(&json), ["7020IR1"]);
+            let (_, _, json) = get(&router, "/island-of-ireland/stations?q=DUN%20laoghaire").await;
+            assert_eq!(ids(&json), ["7020IR3"]);
+            let (_, _, json) = get(
+                &router,
+                "/island-of-ireland/stations?q=connolly&network=northern-ireland",
+            )
+            .await;
+            assert_eq!(ids(&json), ["nir-connolly"]);
+            let (_, _, json) = get(&router, "/island-of-ireland/stations?q=connolly&limit=1").await;
+            assert_eq!(ids(&json), ["nir-connolly"]);
+            let (status, _, _) = get(&router, "/island-of-ireland/stations?q=x&network=mars").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let (_, _, json) = get(
+                &router,
+                "/island-of-ireland/stations?q=bangor&envelope=true",
+            )
+            .await;
+            assert_eq!(json["stations"][0]["id"], "nir-bangor");
+            let licences: Vec<_> = json["attribution"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["licence"].as_str().unwrap())
+                .collect();
+            assert_eq!(licences, ["CC-BY-4.0", "OGL-UK-3.0"]);
+            let (_, _, json) = get(
+                &router,
+                "/island-of-ireland/stations?network=northern-ireland&envelope=true",
+            )
+            .await;
+            assert_eq!(json["attribution"].as_array().unwrap().len(), 1);
+            assert_eq!(json["attribution"][0]["licence"], "OGL-UK-3.0");
+        }
+
+        #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+        async fn arrivals_and_departures_carry_instants_and_attribution(pool: PgPool) {
+            for sql in [
+                "INSERT INTO island_of_ireland_stations (id, name, network, live_code) VALUES \
+                 ('7020IR9', 'Heuston', 'republic-of-ireland', 'HSTON'), \
+                 ('nir-none', 'No Board', 'northern-ireland', NULL)",
+                "INSERT INTO island_of_ireland_station_samples (station_id, network, polled_at, departures) \
+                 VALUES ('HSTON', 'republic-of-ireland', '2026-11-29T23:40:00Z', \
+                 '[{\"train_code\":\"L1\",\"origin\":\"Cork\",\"destination\":\"Dublin Heuston\",\
+                 \"scheduled_arrival\":\"23:50\",\"expected_arrival\":\"00:10\",\
+                 \"scheduled_departure\":\"00:00\",\"late_minutes\":20,\"status\":\"En Route\"},\
+                 {\"train_code\":\"O1\",\"origin\":\"Dublin Heuston\",\"destination\":\"Cork\",\
+                 \"scheduled_arrival\":\"00:00\",\"scheduled_departure\":\"23:59\",\
+                 \"expected_departure\":\"23:59\",\"late_minutes\":0,\"status\":\"On Time\"}]'), \
+                 ('QUIET', 'republic-of-ireland', '2026-11-29T23:40:00Z', '[]')",
+            ] {
+                sqlx::query(sql).execute(&pool).await.unwrap();
+            }
+            let router: axum::Router = Router::new().merge(router()).with_state(test_app(pool));
+
+            let (status, headers, json) =
+                get(&router, "/island-of-ireland/stations/7020IR9/arrivals").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                headers.get(POLLED_AT_HEADER).unwrap(),
+                "2026-11-29T23:40:00Z"
+            );
+            assert_eq!(
+                headers.get(header::LAST_MODIFIED).unwrap(),
+                "Sun, 29 Nov 2026 23:40:00 GMT"
+            );
+            assert_eq!(headers.get(header::LINK).unwrap(), LINK);
+            assert_eq!(json["polledAt"], "2026-11-29T23:40:00Z");
+            assert_eq!(
+                json["attribution"][0]["licence"],
+                "LicenseRef-Irish-Rail-Realtime"
+            );
+            let arrivals = json["arrivals"].as_array().unwrap();
+            assert_eq!(arrivals.len(), 1, "O1 starts here and has no arrival");
+            assert_eq!(arrivals[0]["trainCode"], "L1");
+            assert_eq!(
+                arrivals[0]["scheduledArrivalAt"],
+                "2026-11-29T23:50:00+00:00"
+            );
+            assert_eq!(
+                arrivals[0]["expectedArrivalAt"],
+                "2026-11-30T00:10:00+00:00"
+            );
+
+            // The board's own `200 []`, and the `404`s, as for departures.
+            let (status, _, json) =
+                get(&router, "/island-of-ireland/stations/QUIET/arrivals").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json["arrivals"], serde_json::json!([]));
+            for uri in [
+                "/island-of-ireland/stations/nir-none/arrivals",
+                "/island-of-ireland/stations/NOSAMPLE/arrivals",
+            ] {
+                let (status, headers, _) = get(&router, uri).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+                assert_eq!(headers.get(header::LINK).unwrap(), LINK, "{uri}");
+            }
+
+            // Departures: still a bare array, now with instants.
+            let (status, headers, json) =
+                get(&router, "/island-of-ireland/stations/HSTON/departures").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers.get(header::LINK).unwrap(), LINK);
+            let rows = json.as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["scheduledArrival"], "23:50");
+            assert_eq!(rows[0]["expectedArrivalAt"], "2026-11-30T00:10:00+00:00");
+            assert_eq!(rows[0]["scheduledDepartureAt"], serde_json::Value::Null);
+            assert_eq!(rows[1]["scheduledDeparture"], "23:59");
+            assert_eq!(rows[1]["scheduledDepartureAt"], "2026-11-29T23:59:00+00:00");
+            assert_eq!(rows[1]["scheduledArrivalAt"], serde_json::Value::Null);
+
+            // `?envelope=true`: the same rows beside the credit.
+            let (_, _, json) = get(
+                &router,
+                "/island-of-ireland/stations/HSTON/departures?envelope=true",
+            )
+            .await;
+            assert_eq!(json["polledAt"], "2026-11-29T23:40:00Z");
+            assert_eq!(
+                json["attribution"][0]["licence"],
+                "LicenseRef-Irish-Rail-Realtime"
+            );
+            assert_eq!(json["departures"].as_array().unwrap().len(), 2);
+            let (status, _, _) = get(
+                &router,
+                "/island-of-ireland/stations/nir-none/departures?envelope=true",
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
         }
     }
 }

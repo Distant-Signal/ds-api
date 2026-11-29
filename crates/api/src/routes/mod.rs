@@ -29,6 +29,7 @@ pub mod incidents;
 #[cfg(test)]
 mod irish_train_db_tests;
 pub mod island_of_ireland;
+pub mod island_of_ireland_board;
 #[cfg(test)]
 mod journey_boarding_db_tests;
 #[cfg(test)]

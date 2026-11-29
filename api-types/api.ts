@@ -1270,10 +1270,66 @@ trainCode: string,
 serviceDate: string, };
 
 /**
+ * One row of `GET /public/island-of-ireland/stations/{id}/arrivals`: the
+ * trains the board shows arriving, with the arrival times as the feed's
+ * `HH:MM` strings and as instants with the Irish offset. Every absent
+ * value is a present `null`.
+ */
+export type IslandOfIrelandArrivalResponse = { trainCode: string, origin: string, destination: string, 
+/**
+ * `HH:MM`, Irish local time.
+ */
+scheduledArrival: string, expectedArrival: string | null, 
+/**
+ * The same times as RFC 3339 instants with the local offset
+ * (`2026-11-29T23:58:00+00:00`). `null` when the time has no instant
+ * that day (a time in the hour the clocks skip).
+ */
+scheduledArrivalAt: string | null, expectedArrivalAt: string | null, 
+/**
+ * Minutes late (negative: early), the feed's own.
+ */
+lateMinutes: number, status: string, dueInMinutes: number | null, 
+/**
+ * The day the train started (`YYYY-MM-DD`): with `trainCode`, its
+ * train page. `null` until the poller sends it.
+ */
+trainDate: string | null, 
+/**
+ * When the train leaves its origin and reaches its destination,
+ * `HH:MM`.
+ */
+originTime: string | null, destinationTime: string | null, 
+/**
+ * The feed's last report, e.g. `Departed Dundalk`; `null` when none.
+ */
+lastLocation: string | null, };
+
+/**
+ * `GET /public/island-of-ireland/stations/{id}/arrivals`.
+ */
+export type IslandOfIrelandArrivals = { 
+/**
+ * When the board was polled, RFC 3339 (the `X-Polled-At` header).
+ */
+polledAt: string, 
+/**
+ * Iarnród Éireann's realtime credit: republish it with the data.
+ */
+attribution: Array<TransitAttribution>, 
+/**
+ * In arrival order: expected arrival (else the booked one), then
+ * booked arrival, then train code. A train with no arrival time is
+ * not listed; one whose time has no instant comes last.
+ */
+arrivals: Array<IslandOfIrelandArrivalResponse>, };
+
+/**
  * One row of `GET /public/island-of-ireland/stations/{id}/departures`:
  * camelCase, matching `render::station_departure_json`'s convention for a
  * public departures endpoint, every absent value a present `null`. Times
- * are the upstream's own `HH:MM` strings.
+ * are the upstream's own `HH:MM` strings, and also (`...At`) instants with
+ * the Irish offset.
  */
 export type IslandOfIrelandDepartureResponse = { trainCode: string, origin: string, destination: string, scheduledArrival: string | null, scheduledDeparture: string | null, expectedArrival: string | null, expectedDeparture: string | null, lateMinutes: number, status: string, dueInMinutes: number | null, 
 /**
@@ -1289,7 +1345,29 @@ originTime: string | null, destinationTime: string | null,
 /**
  * The feed's last report, e.g. `Departed Dundalk`; `null` when none.
  */
-lastLocation: string | null, };
+lastLocation: string | null, 
+/**
+ * The four times above as RFC 3339 instants with the local offset
+ * (`2026-11-29T23:58:00+00:00`), read against the board's poll time so
+ * a time after midnight is the next day's. `null` where the time is
+ * absent, the feed's `00:00` ("no time") or in the hour the clocks
+ * skip.
+ */
+scheduledArrivalAt: string | null, scheduledDepartureAt: string | null, expectedArrivalAt: string | null, expectedDepartureAt: string | null, };
+
+/**
+ * `GET /public/island-of-ireland/stations/{id}/departures?envelope=` as
+ * an object.
+ */
+export type IslandOfIrelandDepartures = { 
+/**
+ * When the board was polled, RFC 3339 (the `X-Polled-At` header).
+ */
+polledAt: string, 
+/**
+ * Iarnród Éireann's realtime credit: republish it with the data.
+ */
+attribution: Array<TransitAttribution>, departures: Array<IslandOfIrelandDepartureResponse>, };
 
 /**
  * One row of `GET /public/island-of-ireland/lines`.
@@ -1348,6 +1426,16 @@ liveCode: string | null,
  * (`HOLLYWOOD RAIL HALT`), else `null`.
  */
 rawName: string | null, };
+
+/**
+ * `GET /public/island-of-ireland/stations?envelope=true` as an object.
+ */
+export type IslandOfIrelandStations = { 
+/**
+ * The catalogue's credits: the NTA's timetable and Translink's data
+ * (via `OpenDataNI`), for the networks asked about.
+ */
+attribution: Array<TransitAttribution>, stations: Array<IslandOfIrelandStationResponse>, };
 
 /**
  * One station whose board showed the train, with that board's times
