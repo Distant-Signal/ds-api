@@ -16,6 +16,7 @@ use sqlx::PgPool;
 
 use crate::data::alternative_ranking::{self, Candidate, CandidateTrain, Context, Fit, Pick};
 use crate::data::journeys::{ItineraryLeg, UntrackedLeg};
+use crate::data::queries;
 use crate::data::trip_plan_live;
 use crate::data::trip_planning_itinerary::{PlannedItinerary, PlannedLeg};
 
@@ -426,24 +427,16 @@ fn planned_transfer_mode(leg: &PlannedLeg) -> Option<&'static str> {
     )
 }
 
-/// Station names for every code in `codes` (best effort).
+/// Station names for every code in `codes` (best effort): the shared
+/// [`queries::station_names_for_crs_batch`], so a platform pseudo-CRS
+/// (`RDZ`, `ALE`) reads as its station, not a bare code.
 pub async fn station_names(pool: &PgPool, codes: &[String]) -> HashMap<String, String> {
-    if codes.is_empty() {
-        return HashMap::new();
-    }
-    sqlx::query_as::<_, (String, String)>(
-        "SELECT TRIM(crs), name FROM stations WHERE crs = ANY($1::bpchar[])",
-    )
-    .bind(codes)
-    .fetch_all(pool)
-    .await
-    .map_or_else(
-        |err| {
+    queries::station_names_for_crs_batch(pool, codes)
+        .await
+        .unwrap_or_else(|err| {
             tracing::warn!(error = ?err, "could not read station names for alternatives");
             HashMap::new()
-        },
-        |rows| rows.into_iter().collect(),
-    )
+        })
 }
 
 /// Operator names by ATOC code (best effort).
@@ -1018,5 +1011,30 @@ mod tests {
         // Only the first train counts, after any walk.
         assert!(leaves_before(&[walk(), train_leg(at(1))], ready));
         assert!(!leaves_before(&[walk()], ready));
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_platform_pseudo_crs_is_named_like_its_station(pool: sqlx::PgPool) {
+        sqlx::query("INSERT INTO stations (crs, name) VALUES ('ZRG', 'Zed Reading')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+             VALUES ('ZRG4AB', 'ZRZ', 'ZED READING (PLATFORMS 4A-4B)', '99902', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let codes = ["ZRG", "ZRZ", "ZRQ"].map(String::from);
+        let names = super::station_names(&pool, &codes).await;
+        assert_eq!(names["ZRG"], "Zed Reading");
+        assert_eq!(names["ZRZ"], "Zed Reading");
+        assert!(!names.contains_key("ZRQ"), "{names:?}");
+        assert!(super::station_names(&pool, &[]).await.is_empty());
     }
 }

@@ -526,6 +526,20 @@ pub fn pick_visit<T>(
         })
 }
 
+/// Whether a CRS is a station the board may answer for when the day has no
+/// timetable rows for it: a `stations` row (primary key) or a `tiploc_crs`
+/// row (`tiploc_crs_crs_idx`). Platform pseudo-CRS and typos have neither.
+pub const KNOWN_STATION_SQL: &str = "SELECT EXISTS (SELECT 1 FROM stations WHERE crs = $1::bpchar) \
+     OR EXISTS (SELECT 1 FROM tiploc_crs WHERE UPPER(crs) = $1::text)";
+
+/// Whether `crs` is a known station ([`KNOWN_STATION_SQL`]).
+pub async fn station_is_known(pool: &PgPool, crs: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(KNOWN_STATION_SQL)
+        .bind(crs.trim().to_ascii_uppercase())
+        .fetch_one(pool)
+        .await?)
+}
+
 /// The TIPLOCs of `crs` (`tiploc_crs_crs_idx`).
 pub const TIPLOCS_SQL: &str = "SELECT tiploc FROM tiploc_crs WHERE UPPER(crs) = $1";
 
@@ -685,7 +699,7 @@ pub fn trust_inbound_platform(arrival: &PreviousWorkingArrival, crs: &str) -> Op
         - chrono::Duration::minutes(i64::from(arrival.booked_turnaround_minutes))
         - EARLY_ARRIVAL_SLACK;
     let latest = arrival.departs_at + LATE_ARRIVAL_LIMIT;
-    let same_station = arrival.arrival_crs.trim().eq_ignore_ascii_case(crs.trim());
+    let same_station = station_tiploc_aliases::same_station_crs(&arrival.arrival_crs, crs);
     let not_moved = arrival
         .latest_report_at
         .is_none_or(|at| at <= arrival.arrived_at);
@@ -1252,6 +1266,20 @@ mod tests {
             arrived_at: departs_at + chrono::Duration::minutes(arrived_min),
             latest_report_at: latest_min.map(|m| departs_at + chrono::Duration::minutes(m)),
         }
+    }
+
+    #[test]
+    fn a_trust_arrival_at_the_stanox_crs_of_the_station_is_a_source() {
+        // TRUST stamps St Pancras arrivals `SPX` (STANOX 63631), the board
+        // asks for `STP`.
+        assert_eq!(
+            trust_inbound_platform(&trust(-20, None, "SPX", "5"), "STP"),
+            Some("5".to_string())
+        );
+        assert_eq!(
+            trust_inbound_platform(&trust(-20, None, "SPX", "5"), "EUS"),
+            None
+        );
     }
 
     #[test]
