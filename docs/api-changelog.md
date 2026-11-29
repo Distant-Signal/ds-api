@@ -3,6 +3,27 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-29: station board `platformConfidence` (DS-638)
+
+Additive. `GET /public/stations/{crs}/board` rows (departures and arrivals)
+gain `platformConfidence`: `"strong"`, `"standard"` or `"weak"` when
+`platformStatus` is `likely`, else `null`; `api-types/api.ts` gains
+`StationBoardPlatformConfidence`. `platform`, `platformStatus`,
+`platformBasis` and the precedence are unchanged. No migration, no grant, no
+change to `api-types/openapi/v1.json`; still behind `STATION_BOARD_ENABLED`.
+
+- `strong`: basis `inbound` and the CIF booked platform agrees with it.
+- `weak`: basis `booked` at a station in `STATION_BOARD_WEAK_PREDICTION_CRS`
+  (default `EUS,KGX,MYB,PAD,STP,VIC`) or for an operator in
+  `STATION_BOARD_WEAK_PREDICTION_OPERATORS` (default `CH,GC,GR,GW,LM,SW,VT`).
+- `standard`: every other `likely` row.
+
+The rules and the measured hit rates behind them are in
+[station-board.md](station-board.md), "Platform confidence". A client must
+tolerate a value it does not know. Configuration: the two new lists (unset is
+the default; set and blank means none; a malformed code fails startup); the
+chart does not set them yet.
+
 ## 2026-11-28: `via` on station board rows (DS-795)
 
 Additive, behind the same `STATION_BOARD_ENABLED` switch. Every

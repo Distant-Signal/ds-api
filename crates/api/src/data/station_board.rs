@@ -40,6 +40,7 @@ use std::sync::OnceLock;
 use crate::data::platform_confirmation::{
     EARLY_ARRIVAL_SLACK, LATE_ARRIVAL_LIMIT, PreviousWorkingArrival, previous_working_arrivals,
 };
+use crate::data::station_board_confidence::ConfidenceSettings;
 use crate::data::station_tiploc_aliases;
 use anyhow::{Result, bail};
 use chrono::{NaiveDate, NaiveTime, Timelike};
@@ -61,11 +62,13 @@ pub const DEFAULT_NO_BOOKED_PLATFORM_CRS: [&str; 0] = [];
 /// How old a station's LDBWS board may be and still name a platform.
 pub const LDBWS_MAX_AGE_MINUTES: i64 = 10;
 
-/// The two settings.
+/// The settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub enabled: bool,
     pub no_booked_platform_crs: BTreeSet<String>,
+    /// What makes a `likely` platform `weak` (`platformConfidence`).
+    pub confidence: ConfidenceSettings,
 }
 
 impl Default for Settings {
@@ -76,6 +79,7 @@ impl Default for Settings {
                 .iter()
                 .map(|crs| (*crs).to_string())
                 .collect(),
+            confidence: ConfidenceSettings::default(),
         }
     }
 }
@@ -84,7 +88,8 @@ impl Settings {
     /// Reads [`ENABLED_ENV`] (default false, as the other switches) and
     /// [`NO_BOOKED_PLATFORM_CRS_ENV`] (unset is the default, none; set and
     /// blank is none too). A code that is not three letters is an error, so a
-    /// typo stops the api instead of quietly showing booked platforms.
+    /// typo stops the api instead of quietly showing booked platforms. The
+    /// confidence lists are [`ConfidenceSettings::from_env`]'s.
     pub fn from_env() -> Result<Self> {
         let enabled = crate::data::trip_plan_live::env_bool(ENABLED_ENV, false);
         let no_booked_platform_crs = match std::env::var(NO_BOOKED_PLATFORM_CRS_ENV) {
@@ -94,6 +99,7 @@ impl Settings {
         Ok(Self {
             enabled,
             no_booked_platform_crs,
+            confidence: ConfidenceSettings::from_env()?,
         })
     }
 
@@ -1415,6 +1421,7 @@ mod tests {
         let listed = Settings {
             enabled: true,
             no_booked_platform_crs: parse_crs_list("pad").unwrap(),
+            ..Settings::default()
         };
         assert!(listed.no_booked_platform(" PAD "));
         assert!(!listed.no_booked_platform("RDG"));
