@@ -71,6 +71,7 @@ pub mod station_board;
 pub mod station_groups;
 pub mod station_skip;
 pub mod station_stats;
+pub mod station_tiploc_aliases;
 pub mod stop_board;
 pub mod stop_delay;
 pub mod stop_filters;

@@ -40,6 +40,7 @@ use std::sync::OnceLock;
 use crate::data::platform_confirmation::{
     EARLY_ARRIVAL_SLACK, LATE_ARRIVAL_LIMIT, PreviousWorkingArrival, previous_working_arrivals,
 };
+use crate::data::station_tiploc_aliases;
 use anyhow::{Result, bail};
 use chrono::{NaiveDate, NaiveTime, Timelike};
 use common::StationDeparture;
@@ -555,12 +556,14 @@ FROM UNNEST($1::text[], $2::date[]) AS k(uid, service_date) \
 JOIN schedule_calling_points_full p ON p.service_date = k.service_date AND p.uid = k.uid \
 WHERE p.tiploc = ANY($3::text[])";
 
-/// The TIPLOCs of `crs`.
+/// The TIPLOCs of `crs`, with the TIPLOCs Darwin reports its calls at
+/// where they differ ([`station_tiploc_aliases`]).
 pub async fn tiplocs_for_crs(pool: &PgPool, crs: &str) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar(TIPLOCS_SQL)
+    let tiplocs: Vec<String> = sqlx::query_scalar(TIPLOCS_SQL)
         .bind(crs.trim().to_ascii_uppercase())
         .fetch_all(pool)
-        .await?)
+        .await?;
+    Ok(station_tiploc_aliases::with_darwin_aliases(crs, tiplocs))
 }
 
 /// [`DARWIN_SQL`], by train.
@@ -650,9 +653,10 @@ pub enum InboundArrival {
 /// is [`InboundArrival::Unknown`]: nothing safe to say.
 #[must_use]
 pub fn inbound_arrival(calls: &[BoardCall], origin_tiploc: &str) -> InboundArrival {
-    let mut arrivals = calls
-        .iter()
-        .filter(|c| c.call.tiploc == origin_tiploc && !c.call.wta.trim().is_empty());
+    let mut arrivals = calls.iter().filter(|c| {
+        station_tiploc_aliases::same_calls(&c.call.tiploc, origin_tiploc)
+            && !c.call.wta.trim().is_empty()
+    });
     let (Some(call), None) = (arrivals.next(), arrivals.next()) else {
         return InboundArrival::Unknown;
     };
@@ -1180,6 +1184,19 @@ mod tests {
         assert_eq!(
             inbound_arrival(&[cancelled], "EUSTON"),
             InboundArrival::Cancelled
+        );
+    }
+
+    #[test]
+    fn an_inbound_arrival_at_the_darwin_tiploc_of_the_booked_one_is_a_source() {
+        // Booked at STPADOM, reported by Darwin at STPANCI.
+        assert_eq!(
+            inbound_arrival(&[call("STPANCI", "09:40", Some("12"))], "STPADOM"),
+            InboundArrival::Platform("12".to_string())
+        );
+        assert_eq!(
+            inbound_arrival(&[call("STPX", "09:40", Some("2"))], "STPADOM"),
+            InboundArrival::Unknown
         );
     }
 
