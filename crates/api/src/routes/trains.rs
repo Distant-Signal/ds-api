@@ -1638,8 +1638,11 @@ mod tests {
                 [new] = one;
                 new.set_live(summary.cloned());
                 new.set_service_mode(mode);
+                let mut typed = serde_json::to_value(new).unwrap();
+                // Added after the legacy row was frozen.
+                typed.as_object_mut().unwrap().remove("stationLabel");
                 assert_eq!(
-                    serde_json::to_value(new).unwrap(),
+                    typed,
                     legacy_search_row(row, "RDG", &names, date, stops_at, summary, mode),
                 );
             }

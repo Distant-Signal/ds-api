@@ -1038,7 +1038,13 @@ mod tests {
             apply_arrival(&mut search_row, &fields);
             let mut new = serde_json::to_value(arrival_row(search_row, fields)).unwrap();
             // The lookups' fields, which the search's own test compares.
-            for key in ["originName", "live", "serviceMode", "liveTracking"] {
+            for key in [
+                "originName",
+                "live",
+                "serviceMode",
+                "liveTracking",
+                "stationLabel",
+            ] {
                 new.as_object_mut().unwrap().remove(key);
             }
             assert_eq!(new, legacy);

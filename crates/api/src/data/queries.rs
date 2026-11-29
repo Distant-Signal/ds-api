@@ -6694,6 +6694,7 @@ mod schedule_destination_departures_query_tests {
             page.departures[0],
             serde_json::json!({
                 "uid": "C40001",
+                "station_crs": "RDG",
                 "destination_crs": "WAT",
                 "true_origin_crs": "PAD",
                 "scheduled": "08:22:00",
@@ -10329,8 +10330,13 @@ mod group_search_sqlx_tests {
                 ("every filter a group", group, group, group),
             ] {
                 let plan = plan(&pool, &literal(sql, origins, stops, terminus)).await;
+                // A group as the terminus gives the planner the primary key's
+                // `destination_crs` prefix too; either is an index read.
                 assert!(
-                    plan.contains("schedule_destination_departures_calling_point_idx"),
+                    plan.contains("schedule_destination_departures_calling_point_idx")
+                        || (shape == "every filter a group"
+                            && plan
+                                .contains("Index Scan using schedule_destination_departures_pkey")),
                     "{name}, {shape}: {plan}"
                 );
                 assert!(

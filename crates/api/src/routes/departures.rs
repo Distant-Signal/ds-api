@@ -133,7 +133,7 @@ pub(crate) async fn get_station_departures(
     // multi-CRS lookup `routes::lines.rs` already uses), and hand the map
     // to the renderer -- see `render::station_departure_json`'s own doc
     // comment.
-    let departures: Vec<&common::StationDeparture> = sample
+    let departures: Vec<&StationDeparture> = sample
         .departures
         .iter()
         .filter(|d| {
