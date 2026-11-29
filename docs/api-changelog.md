@@ -3,6 +3,21 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-29: empty station board for a known quiet station (DS-638)
+
+No field, schema or migration change; `api-types/` is unchanged.
+
+- **`GET /public/stations/{crs}/board` is `200` with an empty list, not
+  `404`, for a known station with no timetable rows on the date** (closed
+  for engineering works, or nothing running): `departures: []` (and
+  `arrivals: []` for `board=arrivals`) in the usual envelope. A code that
+  is not a station (no `stations` or `tiploc_crs` row: a typo, a platform
+  pseudo-CRS) is still `404`. See [station-board.md](station-board.md).
+  A client that read `404` as "no board" now shows its empty-board state
+  for the closed station.
+
+DS-MCP: no change needed.
+
 ## 2026-11-29: connection hysteresis and one minute rounding rule (DS-638)
 
 No route, field, schema or migration change; `api-types/` is unchanged.

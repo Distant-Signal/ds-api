@@ -20,9 +20,17 @@ unchanged.
 | `operator` | Comma-separated ATOC codes, validated as the train search does (`400` for a malformed or unknown code). |
 | `board` | `departures` (the default, the board as it always was) or `arrivals` (any case; anything else is a `400`). |
 
-Unknown query keys are ignored, so a cache-buster works. `404` when the
-station has no timetable data for the day (for `arrivals`, as a calling point
-or as a terminus).
+Unknown query keys are ignored, so a cache-buster works.
+
+**Quiet versus unknown stations.** A station with no timetable rows for the
+day (for `arrivals`, as a calling point or as a terminus) answers `200` with
+an empty `departures` (and `arrivals`) list when it is a *known station*: it
+has a `stations` row (primary key) or a `tiploc_crs` row
+(`tiploc_crs_crs_idx`), one `EXISTS` probe of each. That is a station closed
+for engineering works, or one with nothing running on the date. Any other
+code (a typo, a platform pseudo-CRS such as `RDZ`) has no board and answers
+`404`. The timetable alone cannot tell the two apart for a day with no rows,
+and no index leads with the CRS across dates, hence the reference tables.
 
 ## Response
 

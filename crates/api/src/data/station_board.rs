@@ -526,6 +526,20 @@ pub fn pick_visit<T>(
         })
 }
 
+/// Whether a CRS is a station the board may answer for when the day has no
+/// timetable rows for it: a `stations` row (primary key) or a `tiploc_crs`
+/// row (`tiploc_crs_crs_idx`). Platform pseudo-CRS and typos have neither.
+pub const KNOWN_STATION_SQL: &str = "SELECT EXISTS (SELECT 1 FROM stations WHERE crs = $1::bpchar) \
+     OR EXISTS (SELECT 1 FROM tiploc_crs WHERE UPPER(crs) = $1::text)";
+
+/// Whether `crs` is a known station ([`KNOWN_STATION_SQL`]).
+pub async fn station_is_known(pool: &PgPool, crs: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(KNOWN_STATION_SQL)
+        .bind(crs.trim().to_ascii_uppercase())
+        .fetch_one(pool)
+        .await?)
+}
+
 /// The TIPLOCs of `crs` (`tiploc_crs_crs_idx`).
 pub const TIPLOCS_SQL: &str = "SELECT tiploc FROM tiploc_crs WHERE UPPER(crs) = $1";
 

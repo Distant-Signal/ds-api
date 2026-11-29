@@ -678,8 +678,6 @@ async fn has_arrival_timetable(
     Ok(probe.is_some())
 }
 
-/// The board for `query`, or `None` when the station has no timetable data
-/// for the day (a `404`).
 /// A loop (circular or terminating-back) working, whose destination reads
 /// oddly: on the departures board a train bound for the station itself, on
 /// the arrivals board one whose origin is its destination.
@@ -693,6 +691,9 @@ fn is_loop(row: &BoardRow, kind: BoardKind, station: &str) -> bool {
     }
 }
 
+/// The board for `query`, or `None` when the station has no timetable data
+/// for the day and is not a known station (a `404`): a known station with
+/// nothing scheduled has an empty board.
 #[expect(
     clippy::too_many_lines,
     reason = "one linear pipeline: read, match, resolve, cut, name"
@@ -708,8 +709,13 @@ async fn build_board(
         BoardKind::Departures => departure_rows(pool, query, &station).await?,
         BoardKind::Arrivals => arrival_rows(pool, query, &station).await?,
     };
-    let Some(mut rows) = rows else {
-        return Ok(None);
+    let mut rows = match rows {
+        Some(rows) => rows,
+        // No timetable rows on the date: a station that exists (closed for
+        // engineering works, say) has an empty board; anything else is
+        // not a station and has no board.
+        None if station_board::station_is_known(pool, &station).await? => Vec::new(),
+        None => return Ok(None),
     };
     rows.sort_by_key(|row| (board_total(row, query.service_date), row.working));
 
@@ -1845,6 +1851,79 @@ mod db_tests {
         );
     }
 
+    /// A known station with no trains on the date (closed for engineering
+    /// works) has an empty `200` board, either kind; a code nobody knows is
+    /// a `404`, however the date reads.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_known_station_with_nothing_scheduled_has_an_empty_board(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        // Trains on another date only.
+        timetable(&pool, "2099-11-05", "ZB0099", "11:00:00", 0, None, None).await;
+        // A station known by `stations` alone.
+        sqlx::query("INSERT INTO stations (crs, name) VALUES ('ZBK', 'Zed Known')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let router = router(pool, enabled(&[]));
+        for uri in [
+            "/stations/ZBA/board",
+            "/stations/ZBA/board?board=arrivals",
+            "/stations/ZBK/board",
+            "/stations/ZBK/board?board=arrivals",
+            "/stations/zba/board?date=2099-11-03",
+        ] {
+            let (status, _, body) = get(&router, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            let board: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(board["departures"], serde_json::json!([]), "{uri}");
+            if uri.contains("arrivals") {
+                assert_eq!(board["board"], "arrivals", "{uri}");
+                assert_eq!(board["arrivals"], serde_json::json!([]), "{uri}");
+            } else {
+                assert_eq!(board["board"], "departures", "{uri}");
+            }
+            assert!(
+                board["attribution"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            );
+        }
+        let (zbk, _) = board(&router, "/stations/ZBK/board").await;
+        assert_eq!(zbk["name"], "Zed Known");
+        // The day with trains still has them.
+        let (other, _) = board(&router, "/stations/ZBA/board?date=2099-11-05").await;
+        assert_eq!(uids(&other), ["ZB0099"]);
+        for uri in [
+            "/stations/ZQQ/board",
+            "/stations/ZQQ/board?board=arrivals",
+            "/stations/RDZ/board",
+        ] {
+            assert_eq!(get(&router, uri).await.0, StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_known_station_probe_uses_its_indexes(pool: PgPool) {
+        let literal =
+            |crs: &str| station_board::KNOWN_STATION_SQL.replace("$1", &format!("'{crs}'"));
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let lines: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {}", literal("ZBA")))
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        let plan = lines.join("\n");
+        assert!(plan.contains("stations_pkey"), "{plan}");
+        assert!(plan.contains("tiploc_crs_crs_idx"), "{plan}");
+        assert!(!plan.contains("Seq Scan"), "{plan}");
+    }
+
     #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
     #[ignore = "needs DATABASE_URL (a role that can create databases)"]
     async fn just_after_midnight_the_board_has_the_previous_days_late_trains(pool: PgPool) {
@@ -2401,7 +2480,8 @@ mod db_tests {
         let (board, _) = board(&router, "/stations/ZBT/board?board=arrivals").await;
         assert_eq!(arrivals(&board), ["ZT0001"]);
         assert_eq!(arrival(&board, "ZT0001")["terminates"], true);
-        // The departures board of the same station has nothing: a 404.
+        // The departures board of the same station has nothing, and nobody
+        // knows ZBT as a station (no `stations` or `tiploc_crs` row): a 404.
         assert_eq!(
             get(&router, "/stations/ZBT/board").await.0,
             StatusCode::NOT_FOUND
