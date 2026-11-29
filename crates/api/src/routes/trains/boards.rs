@@ -37,6 +37,7 @@ use crate::data::stop_filters;
 use crate::data::trains::LIVE_ONLY_HEADCODE_SQL;
 use crate::render::calling_point_departure_json;
 use crate::routes::schedule_rows::TrainSearchRow;
+use ds_store::station_groups::StationGroups;
 
 /// The most trains `by-headcode` returns. A headcode is reused across the
 /// network (a `2C10` in Kent and another in Scotland), but rarely more than
@@ -276,6 +277,16 @@ struct Arrival {
 }
 
 impl Arrival {
+    /// The station the arrival is at: where the call was read, or the
+    /// terminus.
+    fn station(&self) -> &str {
+        if self.terminates {
+            &self.row.destination_crs
+        } else {
+            &self.row.origin_crs
+        }
+    }
+
     fn key(&self) -> (i32, &str) {
         (
             minutes(self.time, self.day_offset),
@@ -377,10 +388,11 @@ struct ArrivalsFilter<'a> {
     /// The window, train-day minutes, inclusive.
     from_minutes: i32,
     to_minutes: Option<i32>,
-    /// Only trains starting here.
-    origin: Option<&'a str>,
-    /// Only trains terminating here.
-    terminates_at: Option<&'a str>,
+    /// Only trains starting at one of these (a station's CRS codes: a
+    /// platform group's public CRS is every member's).
+    origin: Option<&'a [String]>,
+    /// Only trains terminating at one of these.
+    terminates_at: Option<&'a [String]>,
     /// Only trains run by one of these.
     operators: Option<&'a [String]>,
     /// Only rows after this `(minute, uid)` (a cursor).
@@ -392,12 +404,16 @@ impl ArrivalsFilter<'_> {
         let key = arrival.key();
         key.0 >= self.from_minutes
             && self.to_minutes.is_none_or(|to| key.0 <= to)
-            && self
-                .origin
-                .is_none_or(|origin| arrival.row.true_origin_crs.as_deref() == Some(origin))
+            && self.origin.is_none_or(|origin| {
+                arrival
+                    .row
+                    .true_origin_crs
+                    .as_ref()
+                    .is_some_and(|crs| origin.contains(crs))
+            })
             && self
                 .terminates_at
-                .is_none_or(|terminus| arrival.row.destination_crs == terminus)
+                .is_none_or(|terminus| terminus.contains(&arrival.row.destination_crs))
             && self.operators.is_none_or(|codes| {
                 arrival
                     .row
@@ -476,12 +492,15 @@ struct ArrivalsStopFilter {
 impl ArrivalsStopFilter {
     async fn resolve(
         pool: &PgPool,
+        groups: &StationGroups,
         filters: &super::stop_filters::ParsedStopFilters,
         station: &str,
     ) -> Result<Self, (StatusCode, String)> {
         Ok(Self {
             filters: filters.resolve(pool).await?,
-            station_tiplocs: super::stop_filters::station_tiplocs(pool, &[station])
+            // Every member's TIPLOCs for a platform group's CRS: the
+            // arrivals read every member's calls.
+            station_tiplocs: super::stop_filters::station_tiplocs(pool, groups, &[station])
                 .await?
                 .pop()
                 .unwrap_or_default(),
@@ -501,34 +520,37 @@ fn finish_page(mut page: Vec<Arrival>, limit: usize) -> (Vec<Arrival>, Option<St
     (page, next_cursor)
 }
 
-/// Every arrival at `station` on `service_date`: each call there with an
-/// arrival (a train that can set down), then each train that terminates
-/// there. One read each: the calls over the calling-point index, the
-/// termini over the primary key's `(service_date, destination_crs)`
-/// prefix, one row per train (its first).
+/// Every arrival at `stations` on `service_date` (one station's CRS codes:
+/// a platform group's public CRS is every member's, `station_crs_groups`):
+/// each call there with an arrival (a train that can set down), then each
+/// train that terminates there. One read each: the calls over the
+/// calling-point index, the termini over the primary key's
+/// `(service_date, destination_crs)` prefix, one row per train (its
+/// first). Each arrival's row is at the member it was read at
+/// ([`Arrival::station`]).
 async fn station_arrivals(
     pool: &PgPool,
     service_date: chrono::NaiveDate,
-    station: &str,
+    stations: &[String],
 ) -> anyhow::Result<Vec<Arrival>> {
     let calls: Vec<BoardRow> = sqlx::query_as(&format!(
         "SELECT {BOARD_COLUMNS} FROM schedule_destination_departures \
-         WHERE service_date = $1 AND origin_crs = $2 \
+         WHERE service_date = $1 AND origin_crs = ANY($2) \
            AND can_alight IS NOT FALSE \
            AND (calling_point_arrival IS NOT NULL OR public_calling_point_arrival IS NOT NULL)"
     ))
     .bind(service_date)
-    .bind(station)
+    .bind(stations)
     .fetch_all(pool)
     .await?;
     let termini: Vec<BoardRow> = sqlx::query_as(&format!(
         "SELECT DISTINCT ON (train_uid) {BOARD_COLUMNS} FROM schedule_destination_departures \
-         WHERE service_date = $1 AND destination_crs = $2 \
+         WHERE service_date = $1 AND destination_crs = ANY($2) \
            AND (destination_arrival IS NOT NULL OR public_destination_arrival IS NOT NULL) \
          ORDER BY train_uid, day_offset, scheduled"
     ))
     .bind(service_date)
-    .bind(station)
+    .bind(stations)
     .fetch_all(pool)
     .await?;
     let mut arrivals: Vec<Arrival> = Vec::with_capacity(calls.len() + termini.len());
@@ -701,8 +723,13 @@ pub(super) async fn get_trains_arrivals(
     if let Some(codes) = &operators {
         check_known_operators(&app, codes, &[service_date]).await?;
     }
+    // A platform group's public CRS stands for every member, for the
+    // station, `origin` and `terminates_at` alike (`station_crs_groups`).
+    let groups = crate::data::crs_groups::current();
     let stop_filter = match &parsed_stop_filters {
-        Some(filters) => Some(ArrivalsStopFilter::resolve(&app.database, filters, &station).await?),
+        Some(filters) => {
+            Some(ArrivalsStopFilter::resolve(&app.database, &groups, filters, &station).await?)
+        }
         None => None,
     };
     let default_from = if service_date == today {
@@ -721,7 +748,7 @@ pub(super) async fn get_trains_arrivals(
         default_from,
     );
 
-    let arrivals = station_arrivals(&app.database, service_date, &station)
+    let arrivals = station_arrivals(&app.database, service_date, &groups.expand(&station))
         .await
         .map_err(internal_error)?;
     if arrivals.is_empty()
@@ -731,11 +758,13 @@ pub(super) async fn get_trains_arrivals(
     {
         return Err(unpublished(service_date, today));
     }
+    let origin_members = origin.as_deref().map(|crs| groups.expand(crs));
+    let terminus_members = terminates_at.as_deref().map(|crs| groups.expand(crs));
     let filter = ArrivalsFilter {
         from_minutes: window.from.minutes(),
         to_minutes: window.to.map(WindowBound::minutes),
-        origin: origin.as_deref(),
-        terminates_at: terminates_at.as_deref(),
+        origin: origin_members.as_deref(),
+        terminates_at: terminus_members.as_deref(),
         operators: operators.as_deref(),
         after: after.as_ref().map(|(minute, uid)| (*minute, uid.as_str())),
     };
@@ -750,11 +779,27 @@ pub(super) async fn get_trains_arrivals(
     let rows = page
         .into_iter()
         .map(|arrival| {
+            let at = arrival.station().to_string();
             let (raw, fields) = arrival.render_parts(service_date);
-            (raw, station.clone(), fields)
+            (raw, at, fields)
         })
         .collect();
-    let results = render_rows(&app, service_date, rows, apply_arrival).await?;
+    let mut results = render_rows(&app, service_date, rows, apply_arrival).await?;
+    // `stationCrs` is the member each arrival is at; `stationLabel` names it.
+    let labels = crate::data::crs_groups::labels_for(
+        &app.database,
+        &station,
+        results
+            .iter()
+            .map(|(row, _)| row.departure.station_crs.as_str()),
+    )
+    .await
+    .map_err(internal_error)?;
+    for (row, _) in &mut results {
+        row.departure.station_label = labels
+            .get(&row.departure.station_crs.to_uppercase())
+            .cloned();
+    }
     Ok(Json(TrainArrivalsPage {
         results: results
             .into_iter()

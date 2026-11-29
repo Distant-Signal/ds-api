@@ -19,12 +19,11 @@
 use std::collections::HashSet;
 
 use axum::http::StatusCode;
+use ds_store::station_groups::StationGroups;
 use sqlx::PgPool;
 
 use crate::data::station_groups::StationChoice;
-use crate::data::stop_filters::{
-    SearchStopFilter, StopFilters, tiplocs_for_codes, tiplocs_for_codes_in,
-};
+use crate::data::stop_filters::{SearchStopFilter, StopFilters, tiplocs_for_codes_in};
 use crate::routes::trips::{MAX_VIAS, parse_ordered_choices, parse_station_list};
 
 /// Cap on `calls_at` and on `via`: the planner's via cap. Each entry is one
@@ -324,16 +323,19 @@ impl ParsedStopFilters {
 }
 
 /// `filters` resolved, with the TIPLOCs of the searched `station` and of
-/// `stops_at`, for the calling-point search.
+/// `stops_at`, for the calling-point search. A platform group's public CRS
+/// anchors on every member's TIPLOCs, as the search reads every member's
+/// calls (`groups`; a member's own code stays its own).
 pub(super) async fn search_filter(
     pool: &PgPool,
+    groups: &StationGroups,
     filters: &ParsedStopFilters,
     station: &str,
     stops_at: Option<&str>,
 ) -> Result<SearchStopFilter, (StatusCode, String)> {
     let resolved = filters.resolve(pool).await?;
     let codes: Vec<&str> = std::iter::once(station).chain(stops_at).collect();
-    let mut anchors = station_tiplocs(pool, &codes).await?.into_iter();
+    let mut anchors = station_tiplocs(pool, groups, &codes).await?.into_iter();
     Ok(SearchStopFilter {
         filters: resolved,
         station_tiplocs: anchors.next().unwrap_or_default(),
@@ -343,13 +345,17 @@ pub(super) async fn search_filter(
 
 /// The TIPLOCs of each of `codes`, in order (empty for an unknown one: a
 /// searched station is placed on its train by time then, see
-/// `data::stop_filters::find_departure`).
+/// `data::stop_filters::find_departure`). The anchor must match the calls
+/// the search read: a group's public CRS (`groups`) is every member's
+/// TIPLOCs, because the search read every member; a member's CRS is its
+/// own, as that search read only it.
 pub(super) async fn station_tiplocs(
     pool: &PgPool,
+    groups: &StationGroups,
     codes: &[&str],
 ) -> Result<Vec<HashSet<String>>, (StatusCode, String)> {
     let owned: Vec<String> = codes.iter().map(ToString::to_string).collect();
-    let mut found = tiplocs_for_codes(pool, &owned)
+    let mut found = tiplocs_for_codes_in(pool, groups, &owned)
         .await
         .map_err(super::internal_error)?;
     Ok(owned

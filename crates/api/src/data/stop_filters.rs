@@ -364,9 +364,10 @@ pub async fn tiplocs_for_codes(
 /// [`tiplocs_for_codes`], where a platform group's public CRS (`STP`)
 /// stands for every member (`SPL`, `SPX`): its entry holds the TIPLOCs of
 /// them all, so a `calls_at=STP` matches a Thameslink or Eurostar call at
-/// St Pancras. A member's own CRS stays its own TIPLOCs, and an anchor
-/// that must name one call's station (`station_tiplocs`) uses
-/// [`tiplocs_for_codes`].
+/// St Pancras. A member's own CRS stays its own TIPLOCs. A search's own
+/// station anchor (`routes::trains::stop_filters::station_tiplocs`) uses
+/// this too: the search reads every member of a group's CRS, so its anchor
+/// is every member's TIPLOCs, and a member's search its own (DS-638).
 pub async fn tiplocs_for_codes_in(
     pool: &PgPool,
     groups: &StationGroups,

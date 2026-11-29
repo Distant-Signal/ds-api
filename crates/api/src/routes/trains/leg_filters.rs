@@ -10,6 +10,7 @@
 
 use axum::http::StatusCode;
 use chrono::NaiveDate;
+use ds_store::station_groups::StationGroups;
 
 use super::stop_filters::{self, Anchor, Board, StopFilterParams};
 use super::{check_known_operators, normalize_crs, parse_operators};
@@ -76,8 +77,18 @@ pub(crate) async fn resolve(
         Board::Search,
     )?;
     let stop_filter = match &parsed {
+        // A leg is between two stations as named: its candidates are read
+        // by exact code (`queries::search_schedule_calling_point_departures`),
+        // so the anchors are too, with no station groups.
         Some(parsed) => Some(
-            stop_filters::search_filter(&app.database, parsed, origin, Some(destination)).await?,
+            stop_filters::search_filter(
+                &app.database,
+                &StationGroups::default(),
+                parsed,
+                origin,
+                Some(destination),
+            )
+            .await?,
         ),
         None => None,
     };

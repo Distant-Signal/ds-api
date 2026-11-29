@@ -19,6 +19,8 @@ use crate::render::{
     ScheduleDepartureJson, StationDepartureJson, schedule_departure_json, station_departure_json,
 };
 use crate::routes::schedule_rows;
+use common::{StationDeparture, StationSample};
+use ds_store::station_groups::StationGroups;
 
 pub fn router() -> Router {
     Router::new()
@@ -105,9 +107,15 @@ pub(crate) async fn get_station_departures(
             ));
         }
     };
-    let Some(sample) = queries::latest_station_sample(&app.database, &crs)
+    // A platform group's public CRS (`station_crs_groups`) is every
+    // member's board too: each member's sample, where there is one,
+    // merged with the group's own (DS-638). A member's CRS is its own.
+    let groups = crate::data::crs_groups::current();
+    let members = groups.expand(&crs);
+    let mut held = queries::latest_station_samples_for_crs_batch(&app.database, &members)
         .await
-        .map_err(internal_error)?
+        .map_err(internal_error)?;
+    let Some(sample) = merge_samples(members.iter().filter_map(|member| held.remove(member)))
     else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -162,6 +170,59 @@ pub(crate) async fn get_station_departures(
                 .collect(),
         ),
     ))
+}
+
+/// The one sample the live board serves from `samples` (the group's own
+/// first, then each member's): `None` for none. A single sample is served
+/// as it is, in the order stored. Several (a platform group's members each
+/// polled) merge into one: a service seen on two boards once (by
+/// `serviceId`, the first's), in the order the next departures come, by
+/// the scheduled clock time counted from the oldest poll; `polledAt` is
+/// that oldest poll, the age of the oldest data served.
+fn merge_samples(samples: impl IntoIterator<Item = StationSample>) -> Option<StationSample> {
+    let mut samples = samples.into_iter();
+    let first = samples.next()?;
+    let rest: Vec<StationSample> = samples.collect();
+    if rest.is_empty() {
+        return Some(first);
+    }
+    let all: Vec<StationSample> = std::iter::once(first).chain(rest).collect();
+    let polled_at = all.iter().map(|sample| sample.polled_at).min()?;
+    let crs = all.first().map(|sample| sample.crs.clone())?;
+    // A row is `minutes_after` the oldest poll's London clock, an hour of
+    // slack back for the delayed ones still on the board.
+    let base = clock_minutes(
+        &common::zone::london_local(polled_at)
+            .format("%H:%M")
+            .to_string(),
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut departures: Vec<(i32, StationDeparture)> = all
+        .into_iter()
+        .flat_map(|sample| sample.departures)
+        .filter(|departure| seen.insert(departure.service_id.clone()))
+        .map(|departure| {
+            let minutes = match (clock_minutes(&departure.scheduled), base) {
+                (Some(at), Some(base)) => (at - base + 60).rem_euclid(1440),
+                _ => i32::MAX,
+            };
+            (minutes, departure)
+        })
+        .collect();
+    // Stable: equal times keep the group's, then each member's, order.
+    departures.sort_by_key(|(minutes, _)| *minutes);
+    Some(StationSample {
+        crs,
+        polled_at,
+        departures: departures.into_iter().map(|(_, d)| d).collect(),
+    })
+}
+
+/// Minutes past midnight of an `HH:MM` clock time.
+fn clock_minutes(time: &str) -> Option<i32> {
+    let (hours, minutes) = time.trim().split_once(':')?;
+    let (hours, minutes): (i32, i32) = (hours.parse().ok()?, minutes.get(..2)?.parse().ok()?);
+    ((0..24).contains(&hours) && (0..60).contains(&minutes)).then_some(hours * 60 + minutes)
 }
 
 /// See [`get_station_departures`]'s doc comment.
@@ -221,9 +282,17 @@ async fn get_station_schedule_departures(
     let now = super::london_now();
     let today = now.date_naive();
     let service_date = schedule_departures_date(params.date, today)?;
-    let Some(rows) = schedule_board(&app.database, &crs, service_date, today, now.time())
-        .await
-        .map_err(internal_error)?
+    let groups = crate::data::crs_groups::current();
+    let Some(rows) = schedule_board(
+        &app.database,
+        &groups,
+        &crs,
+        service_date,
+        today,
+        now.time(),
+    )
+    .await
+    .map_err(internal_error)?
     else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -250,10 +319,29 @@ async fn get_station_schedule_departures(
     let destination_names = queries::station_names_for_crs_batch(&app.database, &destination_crs)
         .await
         .map_err(internal_error)?;
+    // Each row is at the station it was read at: the requested one, or for
+    // a group's CRS the member (`stationLabel` says which).
+    let station = queries::normalize_code(&crs);
+    let station_of = |d: &Value| {
+        d.get("station_crs")
+            .and_then(Value::as_str)
+            .map_or_else(|| station.clone(), str::to_string)
+    };
+    let labels = crate::data::crs_groups::labels_for(
+        &app.database,
+        &station,
+        rows.iter()
+            .filter_map(|d| d.get("station_crs").and_then(Value::as_str)),
+    )
+    .await
+    .map_err(internal_error)?;
     let mut rendered: Vec<ScheduleDepartureJson> = rows
         .iter()
         .map(|d| {
             let mut row = schedule_departure_json(d, &destination_names);
+            let at = station_of(d);
+            row.station_label = labels.get(&at.to_uppercase()).cloned();
+            row.station_crs = Some(at);
             // Blanked like `/trains/search`'s `originCrs`: an X-prefixed
             // pseudo-code is not a station.
             row.origin_crs = d
@@ -333,14 +421,20 @@ pub(crate) fn board_depart_from(
 /// unfiltered.
 async fn schedule_board(
     pool: &sqlx::PgPool,
+    groups: &StationGroups,
     crs: &str,
     service_date: chrono::NaiveDate,
     today: chrono::NaiveDate,
     now: chrono::NaiveTime,
 ) -> anyhow::Result<Option<Vec<Value>>> {
     let station = queries::normalize_code(crs);
-    let page = queries::search_schedule_calling_point_departures(
+    // A platform group's public CRS is every member's departures too
+    // (`station_crs_groups`, DS-638); each row says which member it is at
+    // (`station_crs`). A member's CRS is its own.
+    let members = groups.expand(&station);
+    let page = queries::search_schedule_calling_point_departures_in(
         pool,
+        groups,
         &queries::CallingPointSearch {
             station_crs: &station,
             service_date,
@@ -363,17 +457,30 @@ async fn schedule_board(
         if !page.departures.is_empty() {
             return Ok(Some(cut_board(page.departures)));
         }
-        if queries::schedule_destination_departures_has_station(pool, &station, service_date)
-            .await?
-        {
-            return Ok(Some(Vec::new()));
+        for member in &members {
+            if queries::schedule_destination_departures_has_station(pool, member, service_date)
+                .await?
+            {
+                return Ok(Some(Vec::new()));
+            }
         }
     }
-    Ok(
-        queries::latest_schedule_network_departures(pool, &station, service_date)
-            .await?
-            .map(|stored| stored.as_array().cloned().unwrap_or_default()),
-    )
+    // The stored board of the first of the group's stations that has one;
+    // its rows say which station they are at.
+    for member in &members {
+        if let Some(stored) =
+            queries::latest_schedule_network_departures(pool, member, service_date).await?
+        {
+            let mut rows = stored.as_array().cloned().unwrap_or_default();
+            for row in &mut rows {
+                if let Some(row) = row.as_object_mut() {
+                    row.insert("station_crs".to_string(), Value::from(member.clone()));
+                }
+            }
+            return Ok(Some(rows));
+        }
+    }
+    Ok(None)
 }
 
 /// Query string of [`get_station_schedule_departures`]. Unknown keys are
@@ -478,6 +585,112 @@ mod tests {
             board_row("BEFORE", "23:58:00", None, 0),
         ]);
         assert_eq!(uids(&board), ["BEFORE", "WRAP", "NEXT"]);
+    }
+
+    fn departure(service_id: &str, scheduled: &str) -> StationDeparture {
+        StationDeparture {
+            service_id: service_id.to_string(),
+            operator: "ZQ".to_string(),
+            destination_crs: "ZZZ".to_string(),
+            scheduled: scheduled.to_string(),
+            estimated: "On time".to_string(),
+            is_cancelled: false,
+            delay_minutes: 0,
+            cancel_reason: None,
+            delay_reason: None,
+            headcode: None,
+            skipped_stations: Vec::new(),
+            platform: None,
+            planned_platform: None,
+            rsid: None,
+            calling_points: Vec::new(),
+        }
+    }
+
+    fn sample(crs: &str, polled: &str, departures: Vec<StationDeparture>) -> StationSample {
+        StationSample {
+            crs: crs.to_string(),
+            polled_at: polled.parse().unwrap(),
+            departures,
+        }
+    }
+
+    fn ids(sample: &StationSample) -> Vec<&str> {
+        sample
+            .departures
+            .iter()
+            .map(|d| d.service_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn no_sample_is_none_and_one_is_served_as_stored() {
+        assert!(merge_samples(Vec::new()).is_none());
+        // Not re-sorted: the stored order is the board's.
+        let one = sample(
+            "ZHA",
+            "2099-11-04T10:00:00Z",
+            vec![departure("b", "10:30"), departure("a", "10:10")],
+        );
+        let merged = merge_samples([one]).unwrap();
+        assert_eq!(merged.crs, "ZHA");
+        assert_eq!(ids(&merged), ["b", "a"]);
+    }
+
+    #[test]
+    fn several_samples_merge_by_the_time_each_service_is_due() {
+        // The group's board and a member's, polled seconds apart: a service
+        // on both is once (the group's), the rest in departure order.
+        let group = sample(
+            "ZHA",
+            "2099-11-04T10:00:30Z",
+            vec![departure("g1", "10:10"), departure("g2", "10:40")],
+        );
+        let member = sample(
+            "ZHB",
+            "2099-11-04T10:00:00Z",
+            vec![
+                departure("m1", "10:05"),
+                departure("g1", "10:10"),
+                departure("m2", "10:20"),
+            ],
+        );
+        let merged = merge_samples([group, member]).unwrap();
+        assert_eq!(ids(&merged), ["m1", "g1", "m2", "g2"]);
+        assert_eq!(merged.crs, "ZHA", "the group's own CRS");
+        assert_eq!(
+            merged.polled_at,
+            "2099-11-04T10:00:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap(),
+            "the oldest poll"
+        );
+    }
+
+    #[test]
+    fn merged_samples_order_across_midnight() {
+        let group = sample(
+            "ZHA",
+            "2099-11-04T23:50:00Z",
+            vec![departure("late", "23:58"), departure("after", "00:20")],
+        );
+        let member = sample(
+            "ZHB",
+            "2099-11-04T23:51:00Z",
+            vec![departure("mid", "00:05")],
+        );
+        let merged = merge_samples([group, member]).unwrap();
+        assert_eq!(ids(&merged), ["late", "mid", "after"]);
+    }
+
+    #[test]
+    fn clock_minutes_reads_a_board_time_only() {
+        assert_eq!(clock_minutes("00:00"), Some(0));
+        assert_eq!(clock_minutes("14:40"), Some(14 * 60 + 40));
+        assert_eq!(clock_minutes(" 23:59 "), Some(23 * 60 + 59));
+        assert_eq!(clock_minutes("Delayed"), None);
+        assert_eq!(clock_minutes("24:00"), None);
+        assert_eq!(clock_minutes("12:7"), None);
     }
 
     #[tokio::test]
@@ -1690,5 +1903,350 @@ mod db_tests {
         assert_eq!(json[0]["dayOffset"], 1);
 
         clear_board_fixtures(&pool).await;
+    }
+}
+
+/// `#[sqlx::test]` tests of the platform groups on the two station
+/// departure boards (DS-638): each creates its own database (so the runtime
+/// roles skip them, `scripts/db-tests.py`'s `SQLX_TEST_SKIPS`). The zed
+/// group `ZHA` (public) over `ZHB` (a high level) and `ZHC` (a Crossrail
+/// style set) is the only one in them.
+#[cfg(test)]
+mod group_sqlx_tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use chrono::{TimeZone, Utc};
+    use sqlx::PgPool;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::data::crs_groups;
+
+    const DATE: &str = "2099-11-04";
+
+    fn date() -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(DATE, "%Y-%m-%d").unwrap()
+    }
+
+    fn time(raw: &str) -> chrono::NaiveTime {
+        chrono::NaiveTime::parse_from_str(raw, "%H:%M:%S").unwrap()
+    }
+
+    fn zed_groups() -> StationGroups {
+        StationGroups::from_rows([
+            ("ZHA", "ZHA", "public"),
+            ("ZHA", "ZHB", "member"),
+            ("ZHA", "ZHC", "member"),
+        ])
+        .unwrap()
+    }
+
+    /// Holds a group set for one test and puts back the one before it.
+    struct GroupsGuard(Arc<StationGroups>);
+
+    impl GroupsGuard {
+        fn hold(groups: StationGroups) -> Self {
+            let before = crs_groups::current();
+            crs_groups::replace(groups);
+            Self(before)
+        }
+    }
+
+    impl Drop for GroupsGuard {
+        fn drop(&mut self) {
+            crs_groups::replace(self.0.as_ref().clone());
+        }
+    }
+
+    async fn stations(pool: &PgPool) {
+        for (tiploc, crs, name) in [
+            ("ZHATIP", "ZHA", "ZED HALL"),
+            ("ZHBTIP", "ZHB", "ZED HALL HIGH LEVEL"),
+            ("ZHCTIP", "ZHC", "ZED HALL CROSSRAIL"),
+        ] {
+            sqlx::query(
+                "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+                 VALUES ($1, $2, $3, '99903', 1)",
+            )
+            .bind(tiploc)
+            .bind(crs)
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    /// A departure from `crs` at `working` (public time the same) to `ZHZ`.
+    async fn departure_row(pool: &PgPool, uid: &str, crs: &str, working: &str) {
+        sqlx::query(
+            "INSERT INTO schedule_destination_departures \
+                (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                 day_offset, public_departure, operator_atoc, headcode) \
+             VALUES ($1, 'ZHZ', $2, $3, $4, 0, $2, 'ZQ', '1Z00')",
+        )
+        .bind(date())
+        .bind(time(working))
+        .bind(uid)
+        .bind(crs)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed(pool: &PgPool) {
+        stations(pool).await;
+        for (uid, crs, working) in [
+            ("ZH0001", "ZHA", "09:10:00"),
+            ("ZH0002", "ZHB", "09:05:00"),
+            ("ZH0003", "ZHC", "09:20:00"),
+            // Not in the group.
+            ("ZH0004", "ZHD", "09:07:00"),
+            // One train read at two members with one time: one row.
+            ("ZH0005", "ZHB", "09:30:00"),
+            ("ZH0005", "ZHC", "09:30:00"),
+        ] {
+            departure_row(pool, uid, crs, working).await;
+        }
+    }
+
+    fn board_rows(rows: &[Value]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|row| {
+                (
+                    row["uid"].as_str().unwrap().to_string(),
+                    row["station_crs"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn pair(uid: &str, crs: &str) -> (String, String) {
+        (uid.to_string(), crs.to_string())
+    }
+
+    async fn board(
+        pool: &PgPool,
+        groups: &StationGroups,
+        crs: &str,
+    ) -> anyhow::Result<Option<Vec<Value>>> {
+        schedule_board(pool, groups, crs, date(), date(), time("09:00:00")).await
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_groups_schedule_board_holds_every_members_departures_once(pool: PgPool) {
+        seed(&pool).await;
+        let rows = board(&pool, &zed_groups(), "zha").await.unwrap().unwrap();
+        assert_eq!(
+            board_rows(&rows),
+            [
+                pair("ZH0002", "ZHB"),
+                pair("ZH0001", "ZHA"),
+                pair("ZH0003", "ZHC"),
+                // The first member's row of the train read at two.
+                pair("ZH0005", "ZHB"),
+            ]
+        );
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_members_schedule_board_stays_its_own(pool: PgPool) {
+        seed(&pool).await;
+        let rows = board(&pool, &zed_groups(), "ZHB").await.unwrap().unwrap();
+        assert_eq!(
+            board_rows(&rows),
+            [pair("ZH0002", "ZHB"), pair("ZH0005", "ZHB")]
+        );
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn without_groups_the_schedule_board_is_the_exact_code(pool: PgPool) {
+        seed(&pool).await;
+        let rows = board(&pool, &StationGroups::default(), "ZHA")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(board_rows(&rows), [pair("ZH0001", "ZHA")]);
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_group_whose_public_code_has_no_trains_still_has_its_members(pool: PgPool) {
+        stations(&pool).await;
+        departure_row(&pool, "ZH0010", "ZHC", "09:15:00").await;
+        let rows = board(&pool, &zed_groups(), "ZHA").await.unwrap().unwrap();
+        assert_eq!(board_rows(&rows), [pair("ZH0010", "ZHC")]);
+        // Nothing left to come is an empty board, not a missing station.
+        let rows = schedule_board(
+            &pool,
+            &zed_groups(),
+            "ZHA",
+            date(),
+            date(),
+            time("23:00:00"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, Some(Vec::new()));
+        assert!(
+            board(&pool, &zed_groups(), "ZHQ").await.unwrap().is_none(),
+            "a station in no timetable stays a 404"
+        );
+    }
+
+    async fn get(pool: &PgPool, uri: &str) -> (StatusCode, HeaderMap, Value) {
+        let router: axum::Router = Router::new()
+            .merge(router())
+            .with_state(crate::test_support::inert_app(pool.clone()));
+        let response = router
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, headers, json)
+    }
+
+    fn at_nine() -> crate::routes::PinnedLondonNow {
+        crate::routes::pin_london_now_for_tests(Utc.with_ymd_and_hms(2099, 11, 4, 9, 0, 0).unwrap())
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_schedule_departures_route_says_which_member_each_row_is_at(pool: PgPool) {
+        let _now = at_nine();
+        let _groups = GroupsGuard::hold(zed_groups());
+        seed(&pool).await;
+
+        let (status, _, group) = get(&pool, "/stations/ZHA/schedule-departures").await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        let at = |uid: &str| {
+            group
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["uid"] == uid)
+                .unwrap_or_else(|| panic!("{uid} is not on the board: {group}"))
+                .clone()
+        };
+        assert_eq!(at("ZH0001")["stationCrs"], "ZHA");
+        assert!(at("ZH0001")["stationLabel"].is_null());
+        assert_eq!(at("ZH0002")["stationCrs"], "ZHB");
+        assert_eq!(at("ZH0002")["stationLabel"], "High level");
+        assert_eq!(at("ZH0003")["stationCrs"], "ZHC");
+        assert_eq!(at("ZH0003")["stationLabel"], "Crossrail platforms");
+        assert!(
+            group
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["uid"] != "ZH0004"),
+            "a station in no group is not on it: {group}"
+        );
+
+        // A member's own board: narrow, labelled by nothing.
+        let (_, _, member) = get(&pool, "/stations/ZHB/schedule-departures").await;
+        let uids: Vec<&str> = member
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["uid"].as_str().unwrap())
+            .collect();
+        assert_eq!(uids, ["ZH0002", "ZH0005"]);
+        assert_eq!(member[0]["stationCrs"], "ZHB");
+        assert!(member[0]["stationLabel"].is_null());
+
+        // A station in no group says its own code.
+        let (_, _, alone) = get(&pool, "/stations/ZHD/schedule-departures").await;
+        assert_eq!(alone[0]["uid"], "ZH0004");
+        assert_eq!(alone[0]["stationCrs"], "ZHD");
+    }
+
+    /// A stored live board, polled at 10:00 London on the fixture day: one
+    /// `serviceId` and a scheduled time each.
+    async fn sample(pool: &PgPool, crs: &str, services: &[(&str, &str)]) {
+        let departures: Vec<Value> = services
+            .iter()
+            .map(|(id, scheduled)| {
+                serde_json::json!({
+                    "service_id": id,
+                    "operator": "ZQ",
+                    "destination_crs": "ZHZ",
+                    "scheduled": scheduled,
+                    "estimated": "On time",
+                    "is_cancelled": false,
+                    "delay_minutes": 0,
+                })
+            })
+            .collect();
+        sqlx::query(
+            "INSERT INTO station_samples (crs, polled_at, departures) \
+             VALUES ($1, '2099-11-04T10:00:00Z', $2)",
+        )
+        .bind(crs)
+        .bind(Value::Array(departures))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn service_ids(board: &Value) -> Vec<&str> {
+        board
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["serviceId"].as_str().unwrap())
+            .collect()
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_groups_live_board_merges_its_members_samples(pool: PgPool) {
+        let _groups = GroupsGuard::hold(zed_groups());
+        sample(&pool, "ZHA", &[("a1", "10:10"), ("shared", "10:30")]).await;
+        sample(&pool, "ZHB", &[("b1", "10:05"), ("shared", "10:30")]).await;
+
+        let (status, headers, group) = get(&pool, "/stations/ZHA/departures").await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        assert_eq!(service_ids(&group), ["b1", "a1", "shared"]);
+        assert!(headers.contains_key(GENERATED_AT_HEADER));
+
+        // A member's board is its own sample, and `callingAt` still filters.
+        let (_, _, member) = get(&pool, "/stations/ZHB/departures").await;
+        assert_eq!(service_ids(&member), ["b1", "shared"]);
+        let (_, _, none) = get(&pool, "/stations/ZHA/departures?callingAt=ZHQ").await;
+        assert_eq!(none, serde_json::json!([]));
+
+        // A group whose own code has no sample still has its members'.
+        sqlx::query("DELETE FROM station_samples WHERE crs = 'ZHA'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, _, only_member) = get(&pool, "/stations/ZHA/departures").await;
+        assert_eq!(status, StatusCode::OK, "{only_member}");
+        assert_eq!(service_ids(&only_member), ["b1", "shared"]);
+
+        // No sample at any member is the same 404 as ever.
+        let (status, _, _) = get(&pool, "/stations/ZHC/departures").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn without_groups_the_live_board_is_the_exact_code(pool: PgPool) {
+        let _groups = GroupsGuard::hold(StationGroups::default());
+        sample(&pool, "ZHA", &[("a1", "10:10")]).await;
+        sample(&pool, "ZHB", &[("b1", "10:05")]).await;
+        let (_, _, group) = get(&pool, "/stations/ZHA/departures").await;
+        assert_eq!(service_ids(&group), ["a1"]);
     }
 }

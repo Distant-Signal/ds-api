@@ -35,6 +35,53 @@ and anything else is a startup error. The OpenAPI document and
   send only opaque ids, and DS-MCP has been told first.
 - **Rollback.** Remove the env var (or set it to `false`) and restart:
   numeric ids are accepted again.
+## 2026-11-29: platform groups on the train search, arrivals and the station departures (DS-638)
+
+Additive. No migration or grant; needs the same `station_crs_groups` as the
+entry below, and with it empty or unreadable every route is the exact-code
+read it was. `api-types/api.ts` gains `ScheduleDepartureRow.stationCrs` and
+`.stationLabel` and `stationLabel` on `TrainSearchResult`,
+`TrainArrivalResult` and `LegCandidate` (always `null` on the last); `api-types/openapi/v1.json` is unchanged.
+
+- **`GET /public/trains/search`** for a platform group's public CRS
+  (`station=STP`) now has the departures from every member (`SPL`, `SPX`),
+  merged in train-day order, a train read at two members once, across pages
+  and with `across_midnight`. A member's CRS (`station=SPL`) is its own
+  departures alone. `origin`, `terminates_at` and `stops_at` of a group's
+  public CRS match any member (`origin=STP`: a train that started at `SPL`
+  or `SPX`; `stops_at=STP`: one that calls at, or ends at, either); a
+  member's is narrow. `calls_at`, `via`, `avoid` and the other stop filters
+  already did, and the searched station's own place on each train now
+  includes every member's TIPLOCs for a group.
+- **`GET /public/trains/arrivals`** the same way: the arrivals (calls and
+  termini) at every member for a group's `station`, and `origin` and
+  `terminates_at` of a group's CRS match any member.
+- **`GET /public/stations/{crs}/schedule-departures`** for a group's CRS is
+  the next ten departures from every member. A station with no timetable
+  rows still falls back to its stored board, now trying each member in turn.
+- **`GET /public/stations/{crs}/departures`** (the live board) for a group's
+  CRS merges the polled boards of the group's own CRS and of every member
+  that has one (a member's board alone when the group's has none), a service
+  once, ordered by scheduled time; `X-Generated-At` is the oldest poll. A
+  member's CRS is its own board, and a `404` still when it has none. Its
+  rows carry no `stationCrs`: a polled board does not say which platform set
+  a row left.
+- **`stationCrs`** (every `TrainSearchResult`, `TrainArrivalResult` and
+  `ScheduleDepartureRow`): the CRS of the station the call is at; for a
+  group's CRS, the member each row was read at, so it can differ between
+  rows of one response (it was the requested CRS on the search and arrivals
+  rows, and is new on `ScheduleDepartureRow`).
+  **`stationLabel`** (string or `null`): as on the station board, "Eurostar",
+  "Crossrail platforms", "High level"; `null` for the group's own calls, for
+  a station in no group and for a member whose name tells nothing.
+- There is no `parentCrs` here: these responses are lists, not a station's
+  own page (`GET /public/stations/{crs}/board` has it).
+- Unchanged and still exact-code: `/Trips/plan` and its graph and
+  interchange, and the journey leg candidates (a leg is between the two
+  stations it names).
+
+DS-MCP: no change needed. A client that shows a search row can show
+`stationLabel` beside `stationCrs`.
 
 ## 2026-11-29: platform groups on the station board, filters and search (DS-837)
 

@@ -16,6 +16,11 @@
 //!   group's code covers every member's TIPLOCs;
 //! - the station search (`data::reference`): a member's code finds its
 //!   group's station;
+//! - the timetable searches (DS-638: `/public/trains/search`,
+//!   `/public/trains/arrivals`, `/public/stations/{crs}/schedule-departures`
+//!   and the live `/public/stations/{crs}/departures`): a group's code reads
+//!   every member's calls and matches every member's TIPLOCs, a member's
+//!   stays narrow (`queries::search_schedule_calling_point_departures_in`);
 //! - [`same_station`]: whether a TRUST arrival's CRS is a station's own.
 //!
 //! **Tolerant.** A failed read keeps the groups already held (none, at
@@ -192,6 +197,30 @@ pub async fn member_labels(
         }
     }
     Ok(out)
+}
+
+/// The labels of the group members among `stations` (the CRS codes rows
+/// were read at), for a request on `requested`: [`member_labels`] of every
+/// code but `requested` itself (a row at the requested CRS is the station's
+/// own and has none). No read at all when every row is at `requested`, as
+/// for a station in no group.
+pub async fn labels_for<'a>(
+    pool: &PgPool,
+    requested: &str,
+    stations: impl IntoIterator<Item = &'a str>,
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    let mut members: Vec<String> = stations
+        .into_iter()
+        .map(str::to_uppercase)
+        .filter(|crs| !crs.eq_ignore_ascii_case(requested))
+        .collect();
+    members.sort_unstable();
+    members.dedup();
+    if members.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let names = crate::data::queries::station_names_for_crs_batch(pool, &members).await?;
+    member_labels(pool, &members, &names).await
 }
 
 /// Whether CRS codes `a` and `b` are one station: equal, or members of one

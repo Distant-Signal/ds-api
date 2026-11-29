@@ -276,6 +276,40 @@ every five minutes (`data::crs_groups`).
   station, first; stop filters (`calls_at`, `via`, `avoid`...) of a group's
   code cover every member's TIPLOCs (docs/api-changelog.md).
 
+### The timetable searches (DS-638)
+
+The routes that read the same timetable by calling point treat a group's
+public CRS the same way (`queries::search_schedule_calling_point_departures_in`;
+the exact-code entry point is the same search with no groups):
+
+- **`/public/trains/search`** and **`/public/stations/{crs}/schedule-departures`**:
+  each member is read on its own (the same ordered range of
+  `schedule_destination_departures_calling_point_idx` as one station, per
+  member and per service date), and the streams merge in train-day order;
+  the page is cut from the merge, so the keyset cursor is unchanged. A call
+  read at two members with one `(day offset, working time, uid)` key is one
+  row (the cursor is that key). Rows carry `stationCrs` (the member) and
+  `stationLabel`, as the board's.
+- **`origin`, `terminates_at` and `stops_at`** of a group's CRS are
+  `= ANY(members)` on the train's own columns or inside the correlated
+  `EXISTS`, never on the ordered scan, so the plan is the single station's;
+  `data::queries::group_search_sqlx_tests` runs `EXPLAIN` with sequential
+  scans off over every shape and expects the calling-point index and no
+  `Seq Scan`.
+- **The stop filters' anchors**: the searched station's place on a train
+  (`routes::trains::stop_filters::station_tiplocs`) is every member's
+  TIPLOCs for a group's CRS and the member's own for a member, matching what
+  the search read.
+- **`/public/trains/arrivals`**: the calls and termini at every member
+  (`origin_crs = ANY` and `destination_crs = ANY`, merged and sorted in
+  memory as it always was), each arrival at the member it was read at.
+- **The live `/public/stations/{crs}/departures`** reads `station_samples`
+  by CRS, not the timetable: a group's CRS merges the samples of the group
+  and of every member that has one.
+- Not groups-aware on purpose: `/Trips/plan` (its graph and interchange
+  data), and the journey leg candidates, which look for the trains of a leg
+  between the two stations it names.
+
 ## Platform precedence
 
 For each row, first match wins:
