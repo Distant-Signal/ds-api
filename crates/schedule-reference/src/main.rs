@@ -3318,6 +3318,7 @@ mod poll_once_tests {
             pass_through: Vec::new(),
             crs_aliases: std::collections::BTreeMap::new(),
             trunk_for: Vec::new(),
+            opens: None,
         }
     }
 
@@ -5579,6 +5580,7 @@ mod per_product_retry_tests {
             pass_through: Vec::new(),
             crs_aliases: std::collections::BTreeMap::new(),
             trunk_for: Vec::new(),
+            opens: None,
         }]);
 
         let mut state = PublishState::default();
@@ -6211,6 +6213,7 @@ mod db_sink_tests {
             pass_through: Vec::new(),
             crs_aliases: std::collections::BTreeMap::new(),
             trunk_for: Vec::new(),
+            opens: None,
         }]);
         config
     }

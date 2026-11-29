@@ -327,7 +327,52 @@ pub async fn search_stations_cached(pool: &PgPool, q: &str, limit: i64) -> Resul
             }
         }
     };
-    Ok(match_stations(&stations, q, limit))
+    Ok(match_stations_with_groups(
+        &stations,
+        &crate::data::crs_groups::current(),
+        q,
+        limit,
+    ))
+}
+
+/// [`match_stations`], and when `q` is exactly the CRS of a member of a
+/// platform group (`SPL`, `PDX`: the Thameslink platforms, the Elizabeth
+/// line platforms, listed as no station of their own), the group's station
+/// first, as the exact code's result, so a person typing the sub-code
+/// lands on the station that has its trains (`station_crs_groups`). A
+/// group's own CRS is an ordinary exact match already.
+pub(crate) fn match_stations_with_groups(
+    stations: &[ListedStation],
+    groups: &ds_store::station_groups::StationGroups,
+    q: &str,
+    limit: i64,
+) -> Vec<Suggestion> {
+    let mut hits = match_stations(stations, q, limit);
+    let Some(parent) = groups
+        .group_of(q.trim())
+        .filter(|p| !p.eq_ignore_ascii_case(q.trim()))
+    else {
+        return hits;
+    };
+    let Some(station) = stations
+        .iter()
+        .find(|s| s.mode.is_none() && s.code.trim().eq_ignore_ascii_case(parent))
+    else {
+        return hits;
+    };
+    hits.retain(|hit| !hit.code.trim().eq_ignore_ascii_case(parent));
+    hits.insert(
+        0,
+        Suggestion {
+            code: station.code.clone(),
+            name: station.name.clone(),
+            kind: None,
+            parent_crs: None,
+            mode: None,
+        },
+    );
+    hits.truncate(usize::try_from(limit).unwrap_or(0));
+    hits
 }
 
 /// [`search_stations`]'s matching and ranking over `stations` (in name
@@ -1100,6 +1145,62 @@ mod station_match_tests {
         assert!(match_stations(&stations, "9UA\\", 20).is_empty());
         assert_eq!(codes(&match_stations(&stations, "zeta", 1)), ["9PA"]);
         assert!(match_stations(&stations, "zeta", 0).is_empty());
+    }
+
+    fn seeded_groups() -> ds_store::station_groups::StationGroups {
+        ds_store::station_groups::StationGroups::from_csv(
+            ds_store::station_groups::STATION_CRS_GROUPS_CSV,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_members_code_finds_the_groups_station_first() {
+        let stations = list(&[
+            ("PAD", "London Paddington"),
+            ("SPX", "London St Pancras (Eurostar)"),
+            ("STP", "London St Pancras International"),
+        ]);
+        let groups = seeded_groups();
+        // PDX and SPL are listed as no station of their own.
+        assert_eq!(
+            codes(&match_stations_with_groups(&stations, &groups, "pdx", 20)),
+            ["PAD"]
+        );
+        assert_eq!(
+            codes(&match_stations_with_groups(&stations, &groups, "SPL", 20)),
+            ["STP"]
+        );
+        // SPX is also a station of its own: the group's station leads.
+        assert_eq!(
+            codes(&match_stations_with_groups(&stations, &groups, "SPX", 20)),
+            ["STP", "SPX"]
+        );
+        // Respects the limit; a group's own code and a name are as before.
+        assert_eq!(
+            codes(&match_stations_with_groups(&stations, &groups, "SPX", 1)),
+            ["STP"]
+        );
+        assert_eq!(
+            codes(&match_stations_with_groups(&stations, &groups, "PAD", 20)),
+            ["PAD"]
+        );
+        assert_eq!(
+            codes(&match_stations_with_groups(
+                &stations, &groups, "pancras", 20
+            )),
+            codes(&match_stations(&stations, "pancras", 20))
+        );
+    }
+
+    #[test]
+    fn with_no_groups_a_members_code_finds_what_it_always_did() {
+        let stations = list(&[("PAD", "London Paddington")]);
+        let none = ds_store::station_groups::StationGroups::default();
+        assert!(match_stations_with_groups(&stations, &none, "PDX", 20).is_empty());
+        // A group whose station is not listed adds nothing.
+        let groups = seeded_groups();
+        assert!(match_stations_with_groups(&stations, &groups, "SPL", 20).is_empty());
     }
 }
 

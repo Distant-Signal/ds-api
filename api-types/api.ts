@@ -4808,7 +4808,13 @@ export type StationAccessibility = { stationAccessibility?: JsonValue, staffAssi
 /**
  * The body of the route.
  */
-export type StationBoard = { crs: string, name: string | null, serviceDate: string, 
+export type StationBoard = { crs: string, name: string | null, 
+/**
+ * Present when `crs` is a member of a platform group (`SPL`, `PDX`):
+ * the group's public CRS, whose board has this station's calls and the
+ * other members' (link to it). This board stays this member's alone.
+ */
+parentCrs?: string, serviceDate: string, 
 /**
  * When this board was built, RFC 3339 UTC.
  */
@@ -4855,6 +4861,14 @@ scheduled: string, dayOffset: number,
  * data.
  */
 expected: string | null, expectedDayOffset: number | null, 
+/**
+ * The station the arrival is at, as on a departure.
+ */
+stationCrs: string, 
+/**
+ * As on a departure: a member's label on its group's board, else `null`.
+ */
+stationLabel: string | null, 
 /**
  * Where the train started its journey.
  */
@@ -4908,7 +4922,21 @@ scheduled: string, dayOffset: number,
 /**
  * Darwin's actual or forecast time, `HH:MM`; `null` with no live data.
  */
-expected: string | null, expectedDayOffset: number | null, destinationCrs: string | null, destinationName: string | null, 
+expected: string | null, expectedDayOffset: number | null, 
+/**
+ * The CRS of the station the call is at: the board's own CRS, or on a
+ * platform group's board (St Pancras `STP`, Paddington `PAD`) the
+ * member the train calls at (`SPL`, `SPX`, `PDX`).
+ */
+stationCrs: string, 
+/**
+ * A short label for a member's calls on its group's board
+ * ("Eurostar", "Crossrail platforms", "High level"), read from the
+ * member's name; `null` for the group's own calls, on a board that is
+ * not a group's, and for a member whose name says nothing to tell it
+ * apart (then `stationCrs` is all there is). Show it beside the row.
+ */
+stationLabel: string | null, destinationCrs: string | null, destinationName: string | null, 
 /**
  * For a loop (circular) working, the apex of the loop, e.g. "Hounslow"
  * for a "London Waterloo" departure from London Waterloo: render

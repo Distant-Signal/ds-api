@@ -1336,6 +1336,7 @@ mod tests {
             pass_through: Vec::new(),
             crs_aliases: std::collections::BTreeMap::new(),
             trunk_for: Vec::new(),
+            opens: None,
         };
         LineCatalogue(vec![
             line("swml", "South West Main Line", &["WAT", "WOK"]),
@@ -1887,6 +1888,7 @@ mod db_tests {
             pass_through: Vec::new(),
             crs_aliases: std::collections::BTreeMap::new(),
             trunk_for: Vec::new(),
+            opens: None,
         }
     }
 

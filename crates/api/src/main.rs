@@ -1017,11 +1017,20 @@ fn spawn_background_loops(app: &App, shutdown: &api::shutdown::ShutdownSignal) -
         app.clone(),
         shutdown.triggered(),
     ));
+    // The station CRS groups (`station_crs_groups`, DS-638): read now and
+    // every five minutes, whatever API_BACKGROUND_LOOPS says (every api
+    // process reads them; an unreadable or empty table leaves the boards,
+    // filters and search as they were).
+    let crs_groups = tokio::spawn(data::crs_groups::refresh_loop(
+        app.database.clone(),
+        shutdown.triggered(),
+    ));
     let break_sweep: Vec<tokio::task::JoinHandle<()>> = break_sweep
         .into_iter()
         .chain(plan_sweep)
         .chain(bank_holidays)
         .chain(std::iter::once(prewarm))
+        .chain(std::iter::once(crs_groups))
         .collect();
     if !app.config.background_loops {
         tracing::info!(

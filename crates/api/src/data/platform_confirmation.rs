@@ -54,14 +54,15 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use ds_store::station_groups::StationGroups;
 use ds_store::trains::types::{
     JourneyStop, PlatformEvidence, PlatformEvidenceSource, PlatformStatus,
 };
 use sqlx::PgPool;
 
+use crate::data::crs_groups;
 use crate::data::journey::platforms_differ;
 use crate::data::queries::MovementEventRow;
-use crate::data::station_tiploc_aliases;
 
 /// How much earlier than the booked turnaround the previous working may
 /// arrive and still count.
@@ -123,6 +124,16 @@ pub fn previous_working_platform(
     evidence: &PreviousWorkingArrival,
     now: DateTime<Utc>,
 ) -> Option<String> {
+    previous_working_platform_in(&crs_groups::current(), origin, evidence, now)
+}
+
+/// [`previous_working_platform`] with the station groups given.
+pub fn previous_working_platform_in(
+    groups: &StationGroups,
+    origin: &JourneyStop,
+    evidence: &PreviousWorkingArrival,
+    now: DateTime<Utc>,
+) -> Option<String> {
     if origin.kind != Some(schedule_query::CallingPointKind::Origin)
         || origin.actual_departure.is_some()
         || origin.platform_evidence.is_some()
@@ -134,7 +145,7 @@ pub fn previous_working_platform(
     let same_station = origin
         .crs
         .as_deref()
-        .is_some_and(|crs| station_tiploc_aliases::same_station_crs(crs, &evidence.arrival_crs));
+        .is_some_and(|crs| crs_groups::same_station(groups, crs, &evidence.arrival_crs));
     let not_moved_since = evidence
         .latest_report_at
         .is_none_or(|latest| latest <= evidence.arrived_at);

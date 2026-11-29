@@ -1,0 +1,300 @@
+//! The api's copy of ds-core's `station_crs_groups` (DS-638, DS-837): one
+//! public CRS standing for several physical stations that each have their
+//! own CRS (St Pancras `STP` over Thameslink's `SPL` and the Eurostar
+//! platforms' `SPX`; Paddington `PAD` over the Elizabeth line's `PDX`).
+//! The semantics are [`ds_store::station_groups::StationGroups`]'s: a
+//! group's public CRS expands to every member, a member CRS stays narrow.
+//!
+//! The table is migration-owned and static between ds-core releases, so
+//! the groups are read at startup and again every [`REFRESH_EVERY`] by
+//! [`refresh_loop`], and shared as one value ([`current`]). Where each
+//! reader uses them:
+//!
+//! - the station board (`routes::station_board`): a group's board reads
+//!   every member's calls, a member's stays narrow;
+//! - the stop filters (`data::stop_filters::tiplocs_for_codes_in`): a
+//!   group's code covers every member's TIPLOCs;
+//! - the station search (`data::reference`): a member's code finds its
+//!   group's station;
+//! - [`same_station`]: whether a TRUST arrival's CRS is a station's own.
+//!
+//! **Tolerant.** A failed read keeps the groups already held (none, at
+//! startup) and logs a warning; an empty table is held as empty and logged
+//! once per change. With no groups every reader behaves as it did before
+//! the table existed, so the api deploys safely against a database that
+//! does not have it yet.
+
+use std::sync::{Arc, LazyLock, RwLock};
+use std::time::Duration;
+
+use ds_store::station_groups::StationGroups;
+use sqlx::PgPool;
+
+/// How often [`refresh_loop`] reads the table again. The table changes
+/// only with a ds-core release, so this is slow.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
+
+static CURRENT: LazyLock<RwLock<Arc<StationGroups>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(StationGroups::default())));
+
+/// The groups last loaded; none until the first successful read.
+#[must_use]
+pub fn current() -> Arc<StationGroups> {
+    match CURRENT.read() {
+        Ok(groups) => Arc::clone(&groups),
+        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+    }
+}
+
+/// Holds `groups` as the current ones.
+pub fn replace(groups: StationGroups) {
+    let groups = Arc::new(groups);
+    match CURRENT.write() {
+        Ok(mut held) => *held = groups,
+        Err(poisoned) => *poisoned.into_inner() = groups,
+    }
+}
+
+/// Whether `groups` has no group at all.
+#[must_use]
+pub fn is_empty(groups: &StationGroups) -> bool {
+    groups.groups().next().is_none()
+}
+
+/// Reads the table and holds it. A failed read (or a table that does not
+/// exist yet) keeps what is held and warns; an empty table is held as
+/// empty with a warning when that is a change.
+pub async fn refresh(pool: &PgPool) {
+    match StationGroups::load(pool).await {
+        Ok(groups) => {
+            if is_empty(&groups) {
+                if !LOGGED_EMPTY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        "station_crs_groups is empty: station boards, stop filters and search \
+                         treat every CRS on its own"
+                    );
+                }
+            } else {
+                LOGGED_EMPTY.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            replace(groups);
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "could not read station_crs_groups: keeping the groups already held"
+            );
+        }
+    }
+}
+
+static LOGGED_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`refresh`] now and every [`REFRESH_EVERY`], until `stop` completes.
+pub async fn refresh_loop(pool: PgPool, stop: impl Future<Output = ()>) {
+    let work = async {
+        let mut tick = tokio::time::interval(REFRESH_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            refresh(&pool).await;
+        }
+    };
+    tokio::select! {
+        () = work => {}
+        () = stop => {}
+    }
+}
+
+/// The label a platform group's member's calls carry on the group's board,
+/// from the member's own names (`raw`: its CORPUS name, `display`: the name
+/// the board gives it), never from a list of stations. A marker word names
+/// it (`HL`, `HIGH LEVEL`: "High level"; `LL`, `LOW LEVEL`: "Low level";
+/// `CROSSRAIL`: "Crossrail platforms"), else a bracketed word does
+/// ("London St Pancras (Eurostar)": "Eurostar"; "(PLATS 4A-4B)":
+/// "Platforms 4A-4B"). `None` when neither name says what tells the member
+/// apart (`SPL` and `SDI` are named as their group is).
+#[must_use]
+pub fn label_from_names(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| label_from_name(name))
+}
+
+fn label_from_name(name: &str) -> Option<String> {
+    let upper = name.to_uppercase();
+    let words: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let level = |first: &str, second: &str, short: &str| {
+        words.contains(&short) || words.windows(2).any(|w| w[0] == first && w[1] == second)
+    };
+    if words.contains(&"CROSSRAIL") {
+        return Some("Crossrail platforms".to_string());
+    }
+    if level("HIGH", "LEVEL", "HL") {
+        return Some("High level".to_string());
+    }
+    if level("LOW", "LEVEL", "LL") {
+        return Some("Low level".to_string());
+    }
+    let open = name.find('(')?;
+    let inner = name[open + 1..].split(')').next()?.trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let (first, rest) = inner.split_once(' ').unwrap_or((inner, ""));
+    let inner = if first.eq_ignore_ascii_case("PLATS") || first.eq_ignore_ascii_case("PLATFORMS") {
+        format!("Platforms {rest}").trim().to_string()
+    } else if inner.chars().any(|c| c.is_ascii_lowercase()) {
+        inner.to_string()
+    } else {
+        let lower = inner.to_lowercase();
+        let mut chars = lower.chars();
+        chars
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())?
+    };
+    Some(inner)
+}
+
+/// [`label_from_names`] for each of `members` (CRS codes): from the member's
+/// CORPUS name (`tiploc_crs`, `tiploc_crs_crs_idx`), else the display name
+/// in `names` (the board's name for it, which for a station with its own
+/// `stations` row carries a bracketed word, "London St Pancras (Eurostar)").
+/// One read; a member with no label is absent.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "the board's names map is a plain HashMap"
+)]
+pub async fn member_labels(
+    pool: &PgPool,
+    members: &[String],
+    names: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    let codes: Vec<String> = members.iter().map(|m| m.to_uppercase()).collect();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT UPPER(crs), station_name FROM tiploc_crs WHERE UPPER(crs) = ANY($1) \
+         ORDER BY tiploc",
+    )
+    .bind(&codes)
+    .fetch_all(pool)
+    .await?;
+    let mut out = std::collections::HashMap::new();
+    for member in &codes {
+        let corpus = rows
+            .iter()
+            .filter(|(crs, _)| crs == member)
+            .map(|(_, name)| name.as_str());
+        let display = names.get(member).map(String::as_str);
+        let candidates: Vec<&str> = corpus.chain(display).collect();
+        if let Some(label) = label_from_names(&candidates) {
+            out.insert(member.clone(), label);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether CRS codes `a` and `b` are one station: equal, or members of one
+/// group ([`StationGroups::same_station`]), or a public CRS and the CRS its
+/// STANOX resolves to ([`crate::data::station_tiploc_aliases::stanox_crs_pair`],
+/// kept so an empty table behaves as the api did before it).
+#[must_use]
+pub fn same_station(groups: &StationGroups, a: &str, b: &str) -> bool {
+    groups.same_station(a, b) || crate::data::station_tiploc_aliases::stanox_crs_pair(a, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seeded() -> StationGroups {
+        StationGroups::from_csv(ds_store::station_groups::STATION_CRS_GROUPS_CSV).unwrap()
+    }
+
+    #[test]
+    fn a_members_label_comes_from_its_names() {
+        // The production CORPUS names of the members (2026-11-29).
+        let label = |names: &[&str]| label_from_names(names);
+        assert_eq!(
+            label(&["PADDINGTON CROSSRAIL"]).as_deref(),
+            Some("Crossrail platforms")
+        );
+        assert_eq!(
+            label(&["LIVERPOOL ST CROSSRAIL"]).as_deref(),
+            Some("Crossrail platforms")
+        );
+        assert_eq!(
+            label(&["WILLESDEN JN. HIGH LEVEL"]).as_deref(),
+            Some("High level")
+        );
+        assert_eq!(
+            label(&["WILLESDEN JN LOW LEVEL"]).as_deref(),
+            Some("Low level")
+        );
+        assert_eq!(label(&["TAMWORTH HL"]).as_deref(), Some("High level"));
+        assert_eq!(
+            label(&["LIVERPOOL SOUTH PW HL"]).as_deref(),
+            Some("High level")
+        );
+        assert_eq!(
+            label(&["GLASGOW QUEEN STREET LL"]).as_deref(),
+            Some("Low level")
+        );
+        assert_eq!(
+            label(&["GLASGOW CENTRAL LOW LEVEL"]).as_deref(),
+            Some("Low level")
+        );
+        // Eurostar's CORPUS name says nothing; its station name does.
+        assert_eq!(
+            label(&["ST PANCRAS INTERNATIONAL", "London St Pancras (Eurostar)"]).as_deref(),
+            Some("Eurostar")
+        );
+        assert_eq!(
+            label(&["READING (PLATS 4A-4B)"]).as_deref(),
+            Some("Platforms 4A-4B")
+        );
+        assert_eq!(label(&["FOO (DOMESTIC)"]).as_deref(), Some("Domestic"));
+        // Named as their group is: no label.
+        assert_eq!(label(&["ST PANCRAS INTERNATIONAL"]), None);
+        assert_eq!(label(&["STRATFORD INTERNATIONAL"]), None);
+        assert_eq!(
+            label(&["HIGHBURY & ISLINGTON", "Highbury & Islington"]),
+            None
+        );
+        assert_eq!(label(&[]), None);
+    }
+
+    #[test]
+    fn an_empty_set_of_groups_is_empty() {
+        assert!(is_empty(&StationGroups::default()));
+        assert!(!is_empty(&seeded()));
+    }
+
+    #[test]
+    fn the_stanox_crs_pairs_are_the_same_station_in_every_group_set() {
+        // The STANOX behaviour the TRUST platform checks were fixed for
+        // (production `stanox_crs`: 63631 is SPX, 52215 SDI, 89530 EBF).
+        for groups in [StationGroups::default(), seeded()] {
+            assert!(same_station(&groups, "STP", "SPX"));
+            assert!(same_station(&groups, " spx", "STP"));
+            assert!(same_station(&groups, "SFA", "SDI"));
+            assert!(same_station(&groups, "EBD", "EBF"));
+            assert!(same_station(&groups, "EUS", "eus"));
+            assert!(!same_station(&groups, "STP", "SDI"));
+            assert!(!same_station(&groups, "EUS", "SPX"));
+            assert!(!same_station(&groups, "SPX", "SDI"));
+        }
+    }
+
+    #[test]
+    fn the_groups_make_every_member_one_station_and_the_empty_set_does_not() {
+        let groups = seeded();
+        assert!(same_station(&groups, "SPL", "STP"));
+        assert!(same_station(&groups, "SPL", "SPX"));
+        assert!(same_station(&groups, "PAD", "pdx"));
+        assert!(!same_station(&groups, "SPL", "PAD"));
+        let none = StationGroups::default();
+        assert!(!same_station(&none, "SPL", "STP"));
+        assert!(!same_station(&none, "PAD", "PDX"));
+    }
+}

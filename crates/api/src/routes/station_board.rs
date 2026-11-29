@@ -42,13 +42,14 @@ use crate::data::station_board::{
     LDBWS_MAX_AGE_MINUTES, LdbwsKey, Settings,
 };
 use crate::data::station_board_confidence::{self, PlatformConfidence};
-use crate::data::{journey_alternatives, queries, train_reasons};
+use crate::data::{crs_groups, journey_alternatives, queries, train_reasons};
 use crate::render::{NATIONAL_RAIL_CREDIT, RDM_LICENCE, public_else_working};
 use crate::routes::departures::board_depart_from;
 use crate::routes::trains::boards::{BOARD_COLUMNS, BoardRow as ScheduleRow};
 use crate::routes::trains::{
     check_known_operators, check_search_date, normalize_crs, parse_date, parse_operators,
 };
+use ds_store::station_groups::StationGroups;
 
 /// The rows a board has when `limit` is not given.
 const DEFAULT_LIMIT: u32 = 8;
@@ -113,6 +114,16 @@ pub(crate) struct StationBoardDepartureJson {
     /// Darwin's actual or forecast time, `HH:MM`; `null` with no live data.
     expected: Option<String>,
     expected_day_offset: Option<u32>,
+    /// The CRS of the station the call is at: the board's own CRS, or on a
+    /// platform group's board (St Pancras `STP`, Paddington `PAD`) the
+    /// member the train calls at (`SPL`, `SPX`, `PDX`).
+    station_crs: String,
+    /// A short label for a member's calls on its group's board
+    /// ("Eurostar", "Crossrail platforms", "High level"), read from the
+    /// member's name; `null` for the group's own calls, on a board that is
+    /// not a group's, and for a member whose name says nothing to tell it
+    /// apart (then `stationCrs` is all there is). Show it beside the row.
+    station_label: Option<String>,
     destination_crs: Option<String>,
     destination_name: Option<String>,
     /// For a loop (circular) working, the apex of the loop, e.g. "Hounslow"
@@ -161,6 +172,10 @@ pub(crate) struct StationBoardArrivalJson {
     /// data.
     expected: Option<String>,
     expected_day_offset: Option<u32>,
+    /// The station the arrival is at, as on a departure.
+    station_crs: String,
+    /// As on a departure: a member's label on its group's board, else `null`.
+    station_label: Option<String>,
     /// Where the train started its journey.
     origin_crs: Option<String>,
     origin_name: Option<String>,
@@ -199,6 +214,12 @@ pub(crate) struct StationBoardArrivalJson {
 pub(crate) struct StationBoardResponse {
     crs: String,
     name: Option<String>,
+    /// Present when `crs` is a member of a platform group (`SPL`, `PDX`):
+    /// the group's public CRS, whose board has this station's calls and the
+    /// other members' (link to it). This board stays this member's alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    parent_crs: Option<String>,
     service_date: String,
     /// When this board was built, RFC 3339 UTC.
     generated_at: String,
@@ -294,6 +315,7 @@ async fn get_station_board(
     if let Some(codes) = &operators {
         check_known_operators(&app, codes, &[service_date]).await?;
     }
+    let groups = crs_groups::current();
     let query = BoardQuery {
         crs: &crs,
         service_date,
@@ -302,6 +324,7 @@ async fn get_station_board(
         limit,
         operators: operators.as_deref(),
         kind,
+        groups: &groups,
     };
     let board = build_board(&app.database, &settings, &query)
         .await
@@ -329,10 +352,15 @@ struct BoardQuery<'a> {
     limit: u32,
     operators: Option<&'a [String]>,
     kind: BoardKind,
+    /// The station groups (`station_crs_groups`) this board reads with.
+    groups: &'a StationGroups,
 }
 
 /// A timetable row, parsed.
 struct BoardRow {
+    /// The CRS of the member station the call is at (`origin_crs` of the
+    /// departures row, or the terminus' destination).
+    station_crs: String,
     uid: String,
     service_date: NaiveDate,
     /// The working time of the call's visit the board shows: the departure,
@@ -353,7 +381,7 @@ struct BoardRow {
     headcode: Option<String>,
 }
 
-fn parse_row(row: &Value) -> Option<BoardRow> {
+fn parse_row(row: &Value, station_crs: &str) -> Option<BoardRow> {
     let text = |key: &str| row.get(key).and_then(Value::as_str);
     let uid = text("uid")?.to_string();
     let service_date = NaiveDate::parse_from_str(text("service_date")?, "%Y-%m-%d").ok()?;
@@ -364,6 +392,7 @@ fn parse_row(row: &Value) -> Option<BoardRow> {
     let time = NaiveTime::parse_from_str(&shown, "%H:%M").ok()?;
     let day_offset = u32::try_from(offset).ok()?;
     Some(BoardRow {
+        station_crs: station_crs.to_string(),
         uid,
         service_date,
         working,
@@ -478,46 +507,100 @@ fn board_window(query: &BoardQuery<'_>) -> (i32, i32) {
 }
 
 /// The departures board's timetable rows, or `None` when the station has no
-/// timetable data for the day.
+/// timetable data for the day. `members` are the CRS codes the board
+/// covers (a platform group's members, else the station itself): each is
+/// read on its own, an ordered range scan of
+/// `schedule_destination_departures_calling_point_idx` as ever (one
+/// `= ANY` read would need a sort of the whole day's rows to order them),
+/// and the rows are merged on one clock.
 async fn departure_rows(
     pool: &PgPool,
     query: &BoardQuery<'_>,
-    station: &str,
+    members: &[String],
 ) -> anyhow::Result<Option<Vec<BoardRow>>> {
     let (_, read_from) = board_window(query);
-    let page = queries::search_schedule_calling_point_departures(
-        pool,
-        &queries::CallingPointSearch {
-            station_crs: station,
-            service_date: query.service_date,
-            depart_from: read_from,
-            depart_to: None,
-            true_origin_crs: None,
-            terminates_at: None,
-            stops_at: None,
-            arrive_from: None,
-            arrive_to: None,
-            operators: query.operators,
-            stop_filter: None,
-            // Yesterday's trains still running after its midnight, for a
-            // board read just after London midnight.
-            across_midnight: query.service_date == query.today,
-            after: None,
-            limit: i64::from(query.limit) + EXTRA_ROWS,
-        },
-    )
-    .await?;
-    let Some(page) = page else {
-        return Ok(None);
-    };
-    let rows: Vec<BoardRow> = page.departures.iter().filter_map(parse_row).collect();
-    if rows.is_empty()
-        && !queries::schedule_destination_departures_has_station(pool, station, query.service_date)
-            .await?
-    {
+    let wanted = i64::from(query.limit) + EXTRA_ROWS;
+    let mut rows: Vec<BoardRow> = Vec::new();
+    let mut published = false;
+    for member in members {
+        let page = queries::search_schedule_calling_point_departures(
+            pool,
+            &queries::CallingPointSearch {
+                station_crs: member,
+                service_date: query.service_date,
+                depart_from: read_from,
+                depart_to: None,
+                true_origin_crs: None,
+                terminates_at: None,
+                stops_at: None,
+                arrive_from: None,
+                arrive_to: None,
+                operators: query.operators,
+                stop_filter: None,
+                // Yesterday's trains still running after its midnight, for a
+                // board read just after London midnight.
+                across_midnight: query.service_date == query.today,
+                after: None,
+                limit: wanted,
+            },
+        )
+        .await?;
+        // `None`: no timetable published for the date, whichever member.
+        let Some(page) = page else {
+            return Ok(None);
+        };
+        published = true;
+        rows.extend(
+            page.departures
+                .iter()
+                .filter_map(|row| parse_row(row, member)),
+        );
+    }
+    if !published {
         return Ok(None);
     }
+    if rows.is_empty() {
+        let mut known = false;
+        for member in members {
+            known |= queries::schedule_destination_departures_has_station(
+                pool,
+                member,
+                query.service_date,
+            )
+            .await?;
+        }
+        if !known {
+            return Ok(None);
+        }
+    }
+    sort_and_cut(&mut rows, query, wanted);
     Ok(Some(rows))
+}
+
+/// Orders `rows` on the board's clock and keeps the first `wanted`, with
+/// one row per call (a call is read once even if a member is listed twice).
+fn sort_and_cut(rows: &mut Vec<BoardRow>, query: &BoardQuery<'_>, wanted: i64) {
+    rows.sort_by(|a, b| {
+        (
+            board_total(a, query.service_date),
+            a.working,
+            &a.uid,
+            &a.station_crs,
+        )
+            .cmp(&(
+                board_total(b, query.service_date),
+                b.working,
+                &b.uid,
+                &b.station_crs,
+            ))
+    });
+    rows.dedup_by(|a, b| {
+        a.uid == b.uid
+            && a.service_date == b.service_date
+            && a.working == b.working
+            && a.station_crs == b.station_crs
+    });
+    rows.truncate(usize::try_from(wanted).unwrap_or(usize::MAX));
 }
 
 /// The calls at a station with an arrival, for one service date: the day-0
@@ -581,6 +664,11 @@ fn arrival_row(raw: &ScheduleRow, service_date: NaiveDate, terminates: bool) -> 
     };
     let day_offset = u32::try_from(offset).ok()?;
     Some(BoardRow {
+        station_crs: if terminates {
+            raw.destination_crs.clone()
+        } else {
+            raw.origin_crs.clone()
+        },
         uid: raw.train_uid.clone(),
         service_date,
         working,
@@ -603,7 +691,7 @@ fn arrival_row(raw: &ScheduleRow, service_date: NaiveDate, terminates: bool) -> 
 async fn arrival_rows(
     pool: &PgPool,
     query: &BoardQuery<'_>,
-    station: &str,
+    members: &[String],
 ) -> anyhow::Result<Option<Vec<BoardRow>>> {
     let (_, read_from) = board_window(query);
     // The earliest working departure a row on the board can have: an hour
@@ -624,18 +712,28 @@ async fn arrival_rows(
     let mut rows: Vec<BoardRow> = Vec::new();
     let mut any_read = false;
     for (date, same_day) in dates {
-        let calls: Vec<ScheduleRow> = sqlx::query_as(ARRIVAL_CALLS_SQL.as_str())
-            .bind(date)
-            .bind(station)
-            .bind(first_working)
-            .bind(same_day)
-            .fetch_all(pool)
-            .await?;
-        let termini: Vec<ScheduleRow> = sqlx::query_as(ARRIVAL_TERMINI_SQL.as_str())
-            .bind(date)
-            .bind(station)
-            .fetch_all(pool)
-            .await?;
+        // Each member on its own, as for departures: its calls (an ordered
+        // range of the calling-point index) and its termini.
+        let mut calls: Vec<ScheduleRow> = Vec::new();
+        let mut termini: Vec<ScheduleRow> = Vec::new();
+        for member in members {
+            calls.extend(
+                sqlx::query_as::<_, ScheduleRow>(ARRIVAL_CALLS_SQL.as_str())
+                    .bind(date)
+                    .bind(member)
+                    .bind(first_working)
+                    .bind(same_day)
+                    .fetch_all(pool)
+                    .await?,
+            );
+            termini.extend(
+                sqlx::query_as::<_, ScheduleRow>(ARRIVAL_TERMINI_SQL.as_str())
+                    .bind(date)
+                    .bind(member)
+                    .fetch_all(pool)
+                    .await?,
+            );
+        }
         any_read |= date == query.service_date && (!calls.is_empty() || !termini.is_empty());
         let keep = |row: &BoardRow| {
             board_total(row, query.service_date) >= i64::from(read_from)
@@ -658,11 +756,16 @@ async fn arrival_rows(
                 .filter(|row| keep(row)),
         );
     }
-    if !any_read && !has_arrival_timetable(pool, station, query.service_date).await? {
-        return Ok(None);
+    if !any_read {
+        let mut known = false;
+        for member in members {
+            known |= has_arrival_timetable(pool, member, query.service_date).await?;
+        }
+        if !known {
+            return Ok(None);
+        }
     }
-    rows.sort_by_key(|row| (board_total(row, query.service_date), row.working));
-    rows.truncate(usize::try_from(i64::from(query.limit) + EXTRA_ROWS).unwrap_or(usize::MAX));
+    sort_and_cut(&mut rows, query, i64::from(query.limit) + EXTRA_ROWS);
     Ok(Some(rows))
 }
 
@@ -690,9 +793,9 @@ async fn has_arrival_timetable(
 /// A loop (circular or terminating-back) working, whose destination reads
 /// oddly: on the departures board a train bound for the station itself, on
 /// the arrivals board one whose origin is its destination.
-fn is_loop(row: &BoardRow, kind: BoardKind, station: &str) -> bool {
+fn is_loop(row: &BoardRow, kind: BoardKind) -> bool {
     match kind {
-        BoardKind::Departures => row.destination_crs.eq_ignore_ascii_case(station),
+        BoardKind::Departures => row.destination_crs.eq_ignore_ascii_case(&row.station_crs),
         BoardKind::Arrivals => row
             .origin_crs
             .as_deref()
@@ -714,11 +817,14 @@ async fn build_board(
 ) -> anyhow::Result<Option<StationBoardResponse>> {
     let station = queries::normalize_code(query.crs);
     let kind = query.kind;
+    // A platform group's public CRS covers every member; a member's own
+    // CRS (and any station in no group) is just itself.
+    let members = query.groups.expand(&station);
     let rows = match kind {
-        BoardKind::Departures => departure_rows(pool, query, &station).await?,
-        BoardKind::Arrivals => arrival_rows(pool, query, &station).await?,
+        BoardKind::Departures => departure_rows(pool, query, &members).await?,
+        BoardKind::Arrivals => arrival_rows(pool, query, &members).await?,
     };
-    let mut rows = match rows {
+    let rows = match rows {
         Some(rows) => rows,
         // No timetable rows on the date: a station that exists (closed for
         // engineering works, say) has an empty board; anything else is
@@ -726,7 +832,6 @@ async fn build_board(
         None if station_board::station_is_known(pool, &station).await? => Vec::new(),
         None => return Ok(None),
     };
-    rows.sort_by_key(|row| (board_total(row, query.service_date), row.working));
 
     let mut trains: Vec<(String, NaiveDate)> = rows
         .iter()
@@ -737,7 +842,7 @@ async fn build_board(
     let tiplocs = if trains.is_empty() {
         Vec::new()
     } else {
-        station_board::tiplocs_for_crs(pool, &station).await?
+        station_board::tiplocs_for_crs(pool, &members).await?
     };
     let darwin = station_board::darwin_calls_at(pool, &trains, &tiplocs).await?;
     let booked = station_board::booked_calls_at(pool, &trains, &tiplocs).await?;
@@ -822,9 +927,9 @@ async fn build_board(
         BoardKind::Arrivals => Vec::new(),
     };
     let inbound =
-        station_board::inbound_platforms(pool, &station, &needs_prediction, &tiplocs).await?;
+        station_board::inbound_platforms(pool, query.groups, &station, &needs_prediction, &tiplocs)
+            .await?;
 
-    let no_booked = settings.no_booked_platform(&station);
     let mut kept: Vec<(usize, StationBoardDepartureJson)> = Vec::new();
     for index in on_board {
         let (row, live) = (&rows[index], &live[index]);
@@ -837,13 +942,15 @@ async fn build_board(
                 .get(&(row.uid.clone(), row.service_date))
                 .map(String::as_str),
             live.booked.and_then(|c| c.platform.as_deref()),
-            no_booked,
+            // By the station the call is at, so a row reads the same on its
+            // group's board and on its own member's.
+            settings.no_booked_platform(&row.station_crs),
         );
         let platform_confidence = station_board_confidence::platform_confidence(
             &resolved,
             live.booked.and_then(|c| c.platform.as_deref()),
             row.operator.as_deref(),
-            &station,
+            &row.station_crs,
             &settings.confidence,
         );
         let expected = status.expected_total.map(clock);
@@ -855,6 +962,8 @@ async fn build_board(
                 service_date: row.service_date.to_string(),
                 scheduled: row.shown.clone(),
                 day_offset: row.day_offset,
+                station_crs: row.station_crs.clone(),
+                station_label: None,
                 expected_day_offset: expected.as_ref().map(|(_, day)| *day),
                 expected: expected.map(|(text, _)| text),
                 destination_crs: Some(row.destination_crs.clone())
@@ -886,7 +995,7 @@ async fn build_board(
     let loop_trains: Vec<(String, NaiveDate, String)> = kept
         .iter()
         .map(|(i, _)| &rows[*i])
-        .filter(|row| is_loop(row, kind, &station))
+        .filter(|row| is_loop(row, kind))
         .map(|row| {
             (
                 row.uid.clone(),
@@ -900,7 +1009,26 @@ async fn build_board(
     codes.extend(kept.iter().map(|(i, _)| rows[*i].destination_crs.clone()));
     codes.extend(vias.values().cloned());
     codes.extend(kept.iter().filter_map(|(i, _)| rows[*i].origin_crs.clone()));
+    // A group's member rows are named after the member's own name
+    // ("Eurostar", "Crossrail platforms"): one read of the members' CORPUS
+    // names, only when the board has such rows.
+    let member_codes: Vec<String> = {
+        let mut seen: Vec<String> = kept
+            .iter()
+            .map(|(i, _)| rows[*i].station_crs.clone())
+            .filter(|crs| !crs.eq_ignore_ascii_case(&station))
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen
+    };
+    codes.extend(member_codes.iter().cloned());
     let names = queries::station_names_for_crs_batch(pool, &codes).await?;
+    let labels = if member_codes.is_empty() {
+        HashMap::new()
+    } else {
+        crs_groups::member_labels(pool, &member_codes, &names).await?
+    };
     let mut operators: Vec<String> = kept
         .iter()
         .filter_map(|(_, d)| d.operator.clone())
@@ -923,6 +1051,7 @@ async fn build_board(
                 .as_ref()
                 .and_then(|code| operator_names.get(code))
                 .cloned();
+            departure.station_label = labels.get(&rows[index].station_crs).cloned();
             (index, departure)
         })
         .collect();
@@ -949,6 +1078,11 @@ async fn build_board(
     Ok(Some(StationBoardResponse {
         crs: station.clone(),
         name: names.get(&station).cloned(),
+        parent_crs: query
+            .groups
+            .group_of(&station)
+            .filter(|parent| *parent != station)
+            .map(str::to_string),
         service_date: query.service_date.to_string(),
         generated_at: query
             .now
@@ -978,6 +1112,8 @@ impl StationBoardArrivalJson {
             service_date: row.service_date,
             scheduled: row.scheduled,
             day_offset: row.day_offset,
+            station_crs: row.station_crs,
+            station_label: row.station_label,
             expected: row.expected,
             expected_day_offset: row.expected_day_offset,
             origin_crs,
@@ -1025,11 +1161,11 @@ mod tests {
     #[test]
     fn rows_of_two_service_dates_order_on_one_clock() {
         let today = NaiveDate::from_ymd_opt(2099, 11, 5).unwrap();
-        let mut yesterdays = parse_row(&row(Some("00:30:00"), 0)).unwrap();
+        let mut yesterdays = parse_row(&row(Some("00:30:00"), 0), "ZBA").unwrap();
         yesterdays.day_offset = 1;
         yesterdays.shown_total = 1470;
         yesterdays.service_date = today.pred_opt().unwrap();
-        let mut todays = parse_row(&row(Some("00:40:00"), 0)).unwrap();
+        let mut todays = parse_row(&row(Some("00:40:00"), 0), "ZBA").unwrap();
         todays.shown_total = 40;
         todays.service_date = today;
         assert_eq!(board_total(&yesterdays, today), 30);
@@ -1057,14 +1193,14 @@ mod tests {
 
     #[test]
     fn a_row_is_shown_at_its_public_time_with_that_times_day() {
-        let parsed = parse_row(&row(Some("00:00:00"), 0)).unwrap();
+        let parsed = parse_row(&row(Some("00:00:00"), 0), "ZBA").unwrap();
         assert_eq!(parsed.shown, "00:00");
         assert_eq!(
             parsed.day_offset, 1,
             "23:59H working, 00:00 public: next day"
         );
         assert_eq!(parsed.shown_total, 1440);
-        let working = parse_row(&row(None, 0)).unwrap();
+        let working = parse_row(&row(None, 0), "ZBA").unwrap();
         assert_eq!(working.shown, "23:59");
         assert_eq!(working.shown_total, 23 * 60 + 59);
         assert_eq!(working.headcode.as_deref(), Some("1A23"));
@@ -1074,21 +1210,71 @@ mod tests {
     fn a_row_without_a_uid_or_time_is_skipped() {
         let mut no_uid = row(None, 0);
         no_uid.as_object_mut().unwrap().remove("uid");
-        assert!(parse_row(&no_uid).is_none());
+        assert!(parse_row(&no_uid, "ZBA").is_none());
         let mut no_time = row(None, 0);
         no_time.as_object_mut().unwrap().remove("scheduled");
-        assert!(parse_row(&no_time).is_none());
+        assert!(parse_row(&no_time, "ZBA").is_none());
     }
 
     #[test]
     fn a_board_row_is_for_today_by_its_calendar_day() {
         let today = NaiveDate::from_ymd_opt(2099, 11, 5).unwrap();
-        let mut after_midnight = parse_row(&row(Some("00:30:00"), 0)).unwrap();
+        let mut after_midnight = parse_row(&row(Some("00:30:00"), 0), "ZBA").unwrap();
         after_midnight.day_offset = 1;
         after_midnight.service_date = today.pred_opt().unwrap();
         assert!(is_today(&after_midnight, today));
         after_midnight.service_date = today;
         assert!(!is_today(&after_midnight, today), "that is tomorrow");
+    }
+
+    /// The members' rows of a group's board merge on one clock, each keeping
+    /// the station it is at, and a call is never on the board twice.
+    #[test]
+    fn the_members_rows_merge_in_order_with_no_call_twice() {
+        let day = NaiveDate::from_ymd_opt(2099, 11, 4).unwrap();
+        let groups = StationGroups::default();
+        let now = day
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::FixedOffset::east_opt(0).unwrap())
+            .unwrap();
+        let query = BoardQuery {
+            crs: "ZGA",
+            service_date: day,
+            today: day,
+            now,
+            limit: 8,
+            operators: None,
+            kind: BoardKind::Departures,
+            groups: &groups,
+        };
+        let at = |uid: &str, time: &str, station: &str| {
+            let mut value = row(Some(&format!("{time}:00")), 0);
+            value["uid"] = Value::from(uid);
+            parse_row(&value, station).unwrap()
+        };
+        let mut rows = vec![
+            at("ZG0001", "10:05", "ZGA"),
+            at("ZG0002", "10:03", "ZGB"),
+            at("ZG0001", "10:05", "ZGA"),
+            // Another call of the same train, at another member.
+            at("ZG0001", "10:05", "ZGB"),
+            at("ZG0003", "10:04", "ZGC"),
+        ];
+        sort_and_cut(&mut rows, &query, 4);
+        let order: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.uid.as_str(), r.station_crs.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("ZG0002", "ZGB"),
+                ("ZG0003", "ZGC"),
+                ("ZG0001", "ZGA"),
+                ("ZG0001", "ZGB"),
+            ]
+        );
     }
 
     fn schedule_row(
@@ -3187,7 +3373,12 @@ mod db_tests {
             "{loop_plan}"
         );
 
-        let tiploc_plan = plan(&pool, &TIPLOCS_SQL.replace("$1", "'ZBA'")).await;
+        // One station's TIPLOCs, or a platform group's members' together.
+        let tiploc_plan = plan(
+            &pool,
+            &TIPLOCS_SQL.replace("$1", "ARRAY['ZBA', 'ZBB']::text[]"),
+        )
+        .await;
         assert!(tiploc_plan.contains("tiploc_crs_crs_idx"), "{tiploc_plan}");
 
         // Planner statistics from a table shaped like the real one: many
@@ -3272,5 +3463,346 @@ mod db_tests {
         let unnamed = row(&board, "ZB0002");
         assert_eq!(unnamed["destinationCrs"], "ZRQ");
         assert!(unnamed["destinationName"].is_null(), "{unnamed}");
+    }
+    /// Holds a platform group set for one test and puts back the one before
+    /// it (the groups are shared by the process, as the app shares them).
+    struct GroupsGuard(Arc<StationGroups>);
+
+    impl GroupsGuard {
+        fn hold(groups: StationGroups) -> Self {
+            let before = crs_groups::current();
+            crs_groups::replace(groups);
+            Self(before)
+        }
+    }
+
+    impl Drop for GroupsGuard {
+        fn drop(&mut self) {
+            crs_groups::replace(self.0.as_ref().clone());
+        }
+    }
+
+    /// `ZGA` is the group's public CRS over `ZGB` (a Crossrail-style
+    /// platform set), `ZGC` (an international set with its own station
+    /// name) and `ZGD` (a member with no trains).
+    fn zed_groups() -> StationGroups {
+        StationGroups::from_rows([
+            ("ZGA", "ZGA", "public"),
+            ("ZGA", "ZGB", "member"),
+            ("ZGA", "ZGC", "member"),
+            ("ZGA", "ZGD", "member"),
+        ])
+        .unwrap()
+    }
+
+    async fn zed_group_stations(pool: &PgPool) {
+        for (tiploc, crs, name) in [
+            ("ZGATIP", "ZGA", "ZED GROUP"),
+            ("ZGBTIP", "ZGB", "ZED GROUP CROSSRAIL"),
+            ("ZGCTIP", "ZGC", "ZED GROUP INTERNATIONAL"),
+            ("ZGDTIP", "ZGD", "ZED GROUP HL"),
+        ] {
+            sqlx::query(
+                "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+                 VALUES ($1, $2, $3, '99902', 1)",
+            )
+            .bind(tiploc)
+            .bind(crs)
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO stations (crs, name) VALUES ('ZGA', 'Zed Group Central')")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO stations (crs, name) VALUES ('ZGC', 'Zed Group (Euro)')")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// A departure from `crs` (a member of the Zed group) at `tiploc`, to
+    /// `ZBB`, with its CIF call (and booked platform).
+    async fn group_departure(
+        pool: &PgPool,
+        uid: &str,
+        crs: &str,
+        tiploc: &str,
+        working: &str,
+        booked_platform: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO schedule_destination_departures \
+                (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                 day_offset, public_departure, operator_atoc, headcode) \
+             VALUES ($1, 'ZBB', $2, $3, $4, 0, $2, 'ZQ', '1Z00')",
+        )
+        .bind(date(DATE))
+        .bind(time(working))
+        .bind(uid)
+        .bind(crs)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO schedule_calling_points_full \
+                (service_date, uid, seq, tiploc, kind, booked_departure, day_offset, platform) \
+             VALUES ($1, $2, 1, $3, 'origin', $4, 0, $5)",
+        )
+        .bind(date(DATE))
+        .bind(uid)
+        .bind(tiploc)
+        .bind(time(working))
+        .bind(booked_platform)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Darwin's call for `uid` at `tiploc`.
+    async fn group_darwin(pool: &PgPool, uid: &str, tiploc: &str, wtd: &str, platform: &str) {
+        let rid = format!("{DATE}-{uid}");
+        sqlx::query(
+            "INSERT INTO darwin_services (rid, uid, ssd, message_ts) VALUES ($1, $2, $3, now())",
+        )
+        .bind(&rid)
+        .bind(uid)
+        .bind(date(DATE))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO darwin_calls \
+                (rid, tiploc, wtd, ssd, platform, platform_confirmed, departure_et) \
+             VALUES ($1, $2, $3, $4, $5, true, $3)",
+        )
+        .bind(&rid)
+        .bind(tiploc)
+        .bind(wtd)
+        .bind(date(DATE))
+        .bind(platform)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_zed_group(pool: &PgPool) {
+        zed_group_stations(pool).await;
+        group_departure(pool, "ZG0001", "ZGA", "ZGATIP", "10:05:00", Some("1")).await;
+        group_departure(pool, "ZG0002", "ZGB", "ZGBTIP", "10:03:00", Some("9")).await;
+        group_darwin(pool, "ZG0002", "ZGBTIP", "10:03", "7").await;
+        // A call Darwin does not carry (an international train).
+        group_departure(pool, "ZG0003", "ZGC", "ZGCTIP", "10:04:00", Some("A")).await;
+        group_departure(pool, "ZG0004", "ZGB", "ZGBTIP", "10:06:00", None).await;
+        // One train calling at two members: two calls, each on the board.
+        group_departure(pool, "ZG0005", "ZGA", "ZGATIP", "10:10:00", None).await;
+        sqlx::query(
+            "INSERT INTO schedule_destination_departures \
+                (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                 day_offset, public_departure, operator_atoc, headcode) \
+             VALUES ($1, 'ZBB', '10:20:00', 'ZG0005', 'ZGB', 0, '10:20:00', 'ZQ', '1Z00')",
+        )
+        .bind(date(DATE))
+        .execute(pool)
+        .await
+        .unwrap();
+        // Another station's train never shows.
+        station(pool).await;
+        timetable(pool, DATE, "ZB0001", "10:02:00", 0, None, None).await;
+    }
+
+    /// A platform group's board has every member's calls, in time order
+    /// with no train twice, each labelled by the station it is at.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_group_board_has_its_members_calls_in_order_with_their_labels(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        let _groups = GroupsGuard::hold(zed_groups());
+        seed_zed_group(&pool).await;
+        let router = router(pool, enabled(&[]));
+        let (group, _) = board(&router, "/stations/ZGA/board?limit=30").await;
+        assert_eq!(group["crs"], "ZGA");
+        assert_eq!(group["name"], "Zed Group Central");
+        assert!(group.get("parentCrs").is_none(), "{group}");
+        let rows: Vec<(&str, &str)> = group["departures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    d["uid"].as_str().unwrap(),
+                    d["stationCrs"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("ZG0002", "ZGB"),
+                ("ZG0003", "ZGC"),
+                ("ZG0001", "ZGA"),
+                ("ZG0004", "ZGB"),
+                ("ZG0005", "ZGA"),
+                ("ZG0005", "ZGB"),
+            ]
+        );
+        // The group's own calls carry no label; a member's, its name's.
+        assert_eq!(row(&group, "ZG0001")["stationLabel"], Value::Null);
+        assert_eq!(row(&group, "ZG0002")["stationLabel"], "Crossrail platforms");
+        assert_eq!(row(&group, "ZG0003")["stationLabel"], "Euro");
+        // Darwin's platform at the member's TIPLOC, and a call Darwin does
+        // not carry is `booked`, never `onTime`, and still shown.
+        assert_eq!(row(&group, "ZG0002")["platform"], "7");
+        assert_eq!(row(&group, "ZG0002")["platformStatus"], "confirmed");
+        let international = row(&group, "ZG0003");
+        assert_eq!(international["status"], "booked");
+        assert_eq!(international["expected"], Value::Null);
+        assert_eq!(international["platform"], "A");
+        assert_eq!(international["platformStatus"], "booked");
+        assert_eq!(group["hasMore"], false);
+        // The limit cuts the merged list, not each member's.
+        let (cut, _) = board(&router, "/stations/ZGA/board?limit=3").await;
+        assert_eq!(uids(&cut), ["ZG0002", "ZG0003", "ZG0001"]);
+        assert_eq!(cut["hasMore"], true);
+    }
+
+    /// A member's own board is its own calls alone, and names the group.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_member_board_stays_narrow_and_names_its_parent(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        let _groups = GroupsGuard::hold(zed_groups());
+        seed_zed_group(&pool).await;
+        let router = router(pool, enabled(&[]));
+        let (member, _) = board(&router, "/stations/zgb/board?limit=30").await;
+        assert_eq!(member["crs"], "ZGB");
+        assert_eq!(member["parentCrs"], "ZGA");
+        assert_eq!(uids(&member), ["ZG0002", "ZG0004", "ZG0005"]);
+        for departure in member["departures"].as_array().unwrap() {
+            assert_eq!(departure["stationCrs"], "ZGB");
+            assert_eq!(departure["stationLabel"], Value::Null);
+        }
+        // A member with nothing scheduled is a known station: an empty
+        // board, not a 404.
+        let (quiet, _) = board(&router, "/stations/ZGD/board").await;
+        assert_eq!(quiet["departures"], serde_json::json!([]));
+        assert_eq!(quiet["parentCrs"], "ZGA");
+        // A station in no group has no parent.
+        let (plain, _) = board(&router, "/stations/ZBA/board").await;
+        assert!(plain.get("parentCrs").is_none(), "{plain}");
+        assert_eq!(row(&plain, "ZB0001")["stationCrs"], "ZBA");
+        assert_eq!(row(&plain, "ZB0001")["stationLabel"], Value::Null);
+    }
+
+    /// The arrivals board of a group has the members' arrivals.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_group_arrivals_board_has_its_members_arrivals(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        let _groups = GroupsGuard::hold(zed_groups());
+        zed_group_stations(&pool).await;
+        for (uid, crs, arrival) in [("ZG0011", "ZGA", "10:07:00"), ("ZG0012", "ZGC", "10:05:00")] {
+            sqlx::query(
+                "INSERT INTO schedule_destination_departures \
+                    (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                     day_offset, calling_point_arrival, public_calling_point_arrival, \
+                     true_origin_crs, operator_atoc, can_alight) \
+                 VALUES ($1, 'ZBB', '10:30:00', $2, $3, 0, $4, $4, 'ZQO', 'ZQ', true)",
+            )
+            .bind(date(DATE))
+            .bind(uid)
+            .bind(crs)
+            .bind(time(arrival))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let router = router(pool, enabled(&[]));
+        let (group, _) = board(&router, "/stations/ZGA/board?board=arrivals&limit=30").await;
+        let rows: Vec<(&str, &str)> = group["arrivals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["uid"].as_str().unwrap(),
+                    a["stationCrs"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("ZG0012", "ZGC"), ("ZG0011", "ZGA")]);
+        assert_eq!(group["arrivals"][0]["stationLabel"], "Euro");
+        let (member, _) = board(&router, "/stations/ZGC/board?board=arrivals").await;
+        assert_eq!(member["parentCrs"], "ZGA");
+        assert_eq!(member["arrivals"].as_array().unwrap().len(), 1);
+    }
+
+    /// With no groups loaded (an empty or unreadable table) a board is as
+    /// it was before the table: the station's own calls, no parent.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn with_no_groups_a_board_is_as_it_was(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        let _groups = GroupsGuard::hold(StationGroups::default());
+        seed_zed_group(&pool).await;
+        let router = router(pool, enabled(&[]));
+        let (group, _) = board(&router, "/stations/ZGA/board?limit=30").await;
+        assert_eq!(uids(&group), ["ZG0001", "ZG0005"]);
+        assert!(group.get("parentCrs").is_none(), "{group}");
+        let (member, _) = board(&router, "/stations/ZGB/board?limit=30").await;
+        assert!(member.get("parentCrs").is_none(), "{member}");
+        assert_eq!(uids(&member), ["ZG0002", "ZG0004", "ZG0005"]);
+    }
+
+    /// The migrations' own table (ds-core's seed) loads, and an emptied
+    /// one loads as no groups, which `refresh` holds as such.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_seeded_table_loads_and_an_empty_one_is_no_groups(pool: PgPool) {
+        let _groups = GroupsGuard::hold(StationGroups::default());
+        crs_groups::refresh(&pool).await;
+        let loaded = crs_groups::current();
+        assert_eq!(loaded.expand("STP"), ["STP", "SPL", "SPX"]);
+        assert_eq!(loaded.expand("SPL"), ["SPL"]);
+        sqlx::query("DELETE FROM station_crs_groups")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crs_groups::refresh(&pool).await;
+        assert!(crs_groups::is_empty(&crs_groups::current()));
+        // A failed read keeps what is held.
+        crs_groups::replace(zed_groups());
+        sqlx::query("DROP TABLE station_crs_groups")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crs_groups::refresh(&pool).await;
+        assert_eq!(crs_groups::current().expand("ZGA").len(), 4);
+    }
+    /// The stop filters: a group's code covers every member's TIPLOCs, a
+    /// member's only its own, and with no groups every code is its own.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_group_code_covers_every_members_tiplocs_in_the_stop_filters(pool: PgPool) {
+        use crate::data::stop_filters::{tiplocs_for_codes, tiplocs_for_codes_in};
+        zed_group_stations(&pool).await;
+        let codes: Vec<String> = ["ZGA", "ZGB", "ZZZ"].map(String::from).to_vec();
+        let set = |tiplocs: &[&str]| -> std::collections::HashSet<String> {
+            tiplocs.iter().map(|t| (*t).to_string()).collect()
+        };
+        let grouped = tiplocs_for_codes_in(&pool, &zed_groups(), &codes)
+            .await
+            .unwrap();
+        assert_eq!(
+            grouped["ZGA"],
+            set(&["ZGATIP", "ZGBTIP", "ZGCTIP", "ZGDTIP"])
+        );
+        assert_eq!(grouped["ZGB"], set(&["ZGBTIP"]));
+        assert!(!grouped.contains_key("ZZZ"));
+        let alone = tiplocs_for_codes(&pool, &codes).await.unwrap();
+        assert_eq!(alone["ZGA"], set(&["ZGATIP"]));
+        assert_eq!(alone["ZGB"], set(&["ZGBTIP"]));
     }
 }

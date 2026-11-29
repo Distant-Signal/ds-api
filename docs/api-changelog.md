@@ -3,6 +3,41 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-29: platform groups on the station board, filters and search (DS-837)
+
+Additive. Needs ds-core v0.19.0's `station_crs_groups` (migrated and granted
+to the api); with the table empty or unreadable the api behaves as before.
+`api-types/api.ts` gains `StationBoardDeparture.stationCrs` and
+`.stationLabel`, `StationBoardArrival.stationCrs` and `.stationLabel`, and
+`StationBoard.parentCrs`; `api-types/openapi/v1.json` is unchanged.
+
+- **`GET /public/stations/{crs}/board` for a platform group's public CRS**
+  (`STP`, `SFA`, `EBD`, `PAD`, `ZFD`, `ZLW`, `LST`, `LPY`, `GLC`, `GLQ`,
+  `HHY`, `WIJ`, `RDG`, `TAM`) now has the calls at every member, both
+  boards, merged in time order with no call twice: St Pancras has
+  Thameslink (`SPL`) and Eurostar (`SPX`) as well as the domestic high-speed
+  trains, Paddington the Elizabeth line (`PDX`), and so on. A Eurostar call
+  has no Darwin data and is `booked`, as any call Darwin does not carry.
+- **`stationCrs`** (string, every row): the CRS of the station the call is
+  at. **`stationLabel`** (string or `null`): a short label for a member's
+  calls on its group's board, such as "Eurostar", "Crossrail platforms",
+  "High level", "Low level", read from the member's name; `null` for the
+  group's own calls, on any other board, and for a member whose name does
+  not tell it apart from its group (`SPL`, `SDI`, `EBF`, `HII`, `RDZ` on
+  2026-11-29): show `stationCrs` there, or nothing.
+- **`parentCrs`** (string, absent unless the requested `crs` is a member,
+  `SPL`, `PDX`...): the group's public CRS. A member's board is unchanged,
+  its own calls alone; link to the parent's for the whole station.
+- **Stop filters**: `calls_at`, `via`, `avoid`, `avoid_stop`,
+  `previously_calls_at` and `previously_stops_at` of a group's public CRS
+  cover every member's TIPLOCs (`calls_at=STP` matches a Thameslink or a
+  Eurostar call at St Pancras); a member's own CRS stays narrow.
+- **`GET /public/stations?q=`**: a member's code (`SPL`, `PDX`) finds the
+  group's station first. Groups are still not listed again.
+
+DS-MCP: no change needed; a client that shows a board can show
+`stationLabel`.
+
 ## 2026-11-29: Irish station search, arrivals, instants and attribution (DS-638)
 
 Additive. No migration or grant; `api-types/api.ts` gains
