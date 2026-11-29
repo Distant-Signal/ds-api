@@ -3,6 +3,39 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-29: `API_REJECT_NUMERIC_IDS` refuses numeric ids in requests (stage 3 of the opaque ids, off by default)
+
+No change in behaviour until the switch is turned (DS-534). The chart's
+`api.extraEnv` sets `API_REJECT_NUMERIC_IDS=true` to start stage 3 with no new
+image; unset, empty or `false` (the default) accepts numeric ids as before,
+and anything else is a startup error. The OpenAPI document and
+`api-types/api.ts` are unchanged. Independent of `API_SERVE_NUMERIC_IDS`
+(responses); both can be set. Runbook: `docs/opaque-ids-stage-3.md`.
+
+- **What changes when it is `true`.** A numeric id is no longer one of the
+  two accepted forms, for every family that has an opaque id (journey, leg,
+  tracking, device, break, regular journey, deleted-journey record, token,
+  webhook destination, time-away period): in a path, in a JSON body (a
+  number, or a string of digits) and in the `before` query. Each such request
+  is answered as a segment that is neither form always was: `400` whose
+  message names the opaque form only, for example
+  `Invalid URL: a leg id is a l_ id (numeric ids are no longer accepted)`
+  (a body id: the usual `400` for a body that does not parse, with that
+  message). The exception is `DELETE /public/account/personal-tokens/{id}`:
+  an unparsable segment is still `204` there, but a number is a `400` with
+  the same kind of message, so a client is told its revoke did nothing.
+  Opaque ids, unknown or other users' opaque ids (the usual `404`) and
+  everything else are unchanged. Nothing is stored differently.
+- **Counters.** A refused numeric id is still counted in
+  `distant_signal_legacy_id_requests_total{kind}`, so the owner can see who is
+  still calling. `distant_signal_api_reject_numeric_ids` is `1` when the
+  switch is on and `0` when off.
+- **The gate for turning it on.** The legacy-id counters (per kind, see the
+  entries above) have been flat at zero for 30 days, the website and DS-MCP
+  send only opaque ids, and DS-MCP has been told first.
+- **Rollback.** Remove the env var (or set it to `false`) and restart:
+  numeric ids are accepted again.
+
 ## 2026-11-29: platform groups on the station board, filters and search (DS-837)
 
 Additive. Needs ds-core v0.19.0's `station_crs_groups` (migrated and granted

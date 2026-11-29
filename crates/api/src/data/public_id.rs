@@ -36,10 +36,17 @@
 //! Every legacy id that is resolved is counted in
 //! `distant_signal_legacy_id_requests_total{kind}`: the evidence that no
 //! client still sends numeric ids, which gates their removal.
+//!
+//! Stage 3 (`API_REJECT_NUMERIC_IDS=true`, off by default): a numeric id is
+//! no longer one of the two forms. [`PublicRef::parse`] and the body
+//! deserializer refuse it, so every route answers as it does for a segment
+//! that is neither form (400 with [`PublicRef::expected`]'s message), and
+//! the attempt is still counted in the same counter.
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Deserializer};
 use sqlx::PgPool;
@@ -51,6 +58,54 @@ pub const NO_SUCH_ROW: i64 = 0;
 
 /// Length of a public id: the prefix and 32 hex digits.
 const PUBLIC_ID_LEN: usize = 34;
+
+/// Stage 3: whether numeric ids are refused. Set once at startup by `main`
+/// ([`set_reject_numeric`]); off unless the operator turns it on.
+static REJECT_NUMERIC: AtomicBool = AtomicBool::new(false);
+
+/// Turns stage 3 on or off (process-wide).
+pub fn set_reject_numeric(reject: bool) {
+    REJECT_NUMERIC.store(reject, Ordering::Relaxed);
+}
+
+/// Whether numeric ids are refused (stage 3).
+#[must_use]
+pub fn rejects_numeric() -> bool {
+    #[cfg(test)]
+    if let Some(reject) = TEST_REJECT.with(std::cell::Cell::get) {
+        return reject;
+    }
+    REJECT_NUMERIC.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own setting, per thread, so tests that run side by side
+    /// (and `#[tokio::test]`'s current-thread runtime) never see each
+    /// other's.
+    static TEST_REJECT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets stage 3 for this thread until dropped.
+#[cfg(test)]
+pub struct RejectNumericGuard;
+
+#[cfg(test)]
+impl RejectNumericGuard {
+    /// Turns stage 3 on or off for this thread.
+    #[must_use]
+    pub fn new(reject: bool) -> Self {
+        TEST_REJECT.with(|cell| cell.set(Some(reject)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RejectNumericGuard {
+    fn drop(&mut self) {
+        TEST_REJECT.with(|cell| cell.set(None));
+    }
+}
 
 /// The counter of requests that named an object by its numeric id.
 const LEGACY_METRIC: &str = "legacy_id_requests_total";
@@ -324,19 +379,51 @@ pub fn has_public_shape(prefix: &str, s: &str) -> bool {
 
 impl<K: Kind> PublicRef<K> {
     /// Reads a path segment or a body string: a public id of this kind,
-    /// else an integer (what `Path<i64>` accepted), else `None`.
+    /// else an integer (what `Path<i64>` accepted), else `None`. With stage
+    /// 3 on ([`rejects_numeric`]) an integer is `None` too, and counted.
     #[must_use]
     pub fn parse(segment: &str) -> Option<Self> {
         if has_public_shape(K::PREFIX, segment) {
             return Some(Self::Public(segment.to_owned(), PhantomData));
         }
-        segment.parse::<i64>().ok().map(Self::Legacy)
+        let id = segment.parse::<i64>().ok()?;
+        Self::legacy(id)
+    }
+
+    /// A numeric id as a reference: `None` (counted) under stage 3.
+    fn legacy(id: i64) -> Option<Self> {
+        if rejects_numeric() {
+            count_legacy(K::LABEL);
+            None
+        } else {
+            Some(Self::Legacy(id))
+        }
+    }
+
+    /// Whether `segment` is a numeric id that stage 3 refuses (counted when
+    /// it is). For a route that answers an unparsable segment itself.
+    #[must_use]
+    pub fn refuses_numeric(segment: &str) -> bool {
+        if segment.parse::<i64>().is_ok() && rejects_numeric() {
+            count_legacy(K::LABEL);
+            true
+        } else {
+            false
+        }
     }
 
     /// What a rejected path segment or body string is told.
     #[must_use]
     pub fn expected() -> String {
-        format!("a {} id is a number or a {} id", K::NOUN, K::PREFIX)
+        if rejects_numeric() {
+            format!(
+                "a {} id is a {} id (numeric ids are no longer accepted)",
+                K::NOUN,
+                K::PREFIX
+            )
+        } else {
+            format!("a {} id is a number or a {} id", K::NOUN, K::PREFIX)
+        }
     }
 
     /// The internal id: free for a legacy id (which is counted), one
@@ -380,7 +467,9 @@ impl<'de, K: Kind> Deserialize<'de> for PublicRef<K> {
             Text(String),
         }
         match Wire::deserialize(deserializer)? {
-            Wire::Number(id) => Ok(Self::Legacy(id)),
+            Wire::Number(id) => {
+                Self::legacy(id).ok_or_else(|| serde::de::Error::custom(Self::expected()))
+            }
             Wire::Text(text) => {
                 Self::parse(&text).ok_or_else(|| serde::de::Error::custom(Self::expected()))
             }
@@ -717,5 +806,50 @@ mod tests {
             assert!(rendered.contains(&line), "{line} missing from {rendered}");
         }
         assert!(!rendered.contains(r#"kind="tracking""#), "{rendered}");
+    }
+
+    #[test]
+    fn stage_3_refuses_numbers_in_paths_and_bodies_and_counts_them() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let _on = RejectNumericGuard::new(true);
+            assert!(rejects_numeric());
+            assert_eq!(LegRef::parse("42"), None);
+            assert_eq!(LegRef::parse("l_42"), None);
+            assert!(serde_json::from_str::<LegRef>("42").is_err());
+            assert!(serde_json::from_str::<LegRef>("\"42\"").is_err());
+            // The opaque forms are untouched.
+            assert!(LegRef::parse(LEG).is_some());
+            assert!(serde_json::from_str::<LegRef>(&format!("\"{LEG}\"")).is_ok());
+            assert!(TokenRef::refuses_numeric("13"));
+            assert!(!TokenRef::refuses_numeric(TOKEN));
+            assert!(!TokenRef::refuses_numeric("nope"));
+            assert_eq!(
+                LegRef::expected(),
+                "a leg id is a l_ id (numeric ids are no longer accepted)"
+            );
+        });
+        let rendered = handle.render();
+        // Three leg attempts (path, number body, numeric-text body); the
+        // token one is counted by `refuses_numeric`.
+        assert!(
+            rendered.contains(r#"distant_signal_legacy_id_requests_total{kind="leg"} 3"#),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(r#"distant_signal_legacy_id_requests_total{kind="token"} 1"#),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn stage_3_off_is_todays_behaviour() {
+        let _off = RejectNumericGuard::new(false);
+        assert!(!rejects_numeric());
+        assert_eq!(LegRef::parse("42"), Some(PublicRef::Legacy(42)));
+        assert!(serde_json::from_str::<LegRef>("42").is_ok());
+        assert!(!TokenRef::refuses_numeric("13"));
+        assert_eq!(LegRef::expected(), "a leg id is a number or a l_ id");
     }
 }

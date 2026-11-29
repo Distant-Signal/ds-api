@@ -546,6 +546,11 @@ async fn server_main() -> anyhow::Result<()> {
     let numeric_ids = api::numeric_ids::NumericIds::from_env()?;
     tracing::info!(mode = numeric_ids.mode(), "api numeric ids in responses");
     numeric_ids.register_metrics();
+    // Stage 3 (DS-534): API_REJECT_NUMERIC_IDS=true refuses numeric ids in
+    // requests. Off by default.
+    let reject_numeric_ids = api::numeric_ids::RejectNumericIds::from_env()?;
+    tracing::info!(reject = reject_numeric_ids.0, "api numeric ids in requests");
+    reject_numeric_ids.apply();
     if !numeric_ids.serves() {
         router = router.layer(axum::middleware::from_fn_with_state(
             numeric_ids,
