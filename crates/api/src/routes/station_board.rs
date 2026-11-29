@@ -1659,7 +1659,8 @@ mod db_tests {
             ]
         );
         assert_eq!(board["crs"], "ZBA");
-        assert_eq!(board["name"], Value::Null);
+        // No `stations` row: the CORPUS name of the station's TIPLOC.
+        assert_eq!(board["name"], "Zed Bay");
         assert_eq!(board["serviceDate"], DATE);
         assert_eq!(
             board["attribution"][0]["licence"],
