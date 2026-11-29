@@ -244,17 +244,29 @@ async fn a_new_journey_s_known_train_leg_must_call_at_its_overrides() {
     let cases = [
         (Some("ZQX"), Some("ZQG"), "doesn't stop at ZQX"),
         // A passing point is not a call.
-        (Some("ZQC"), Some("ZQG"), "doesn't stop at ZQC"),
+        (Some("ZQC"), Some("ZQG"), "doesn't stop at Zlv1c (ZQC)"),
         (Some("ZQA"), Some("ZQX"), "doesn't stop at ZQX"),
-        (Some("ZQE"), Some("ZQB"), "reaches ZQB before ZQE"),
-        (Some("ZQD"), Some("ZQG"), "can't board train ZLV001 at ZQD"),
+        (
+            Some("ZQE"),
+            Some("ZQB"),
+            "reaches Zlv1b (ZQB) before Zlv1e (ZQE)",
+        ),
+        (
+            Some("ZQD"),
+            Some("ZQG"),
+            "can't board train ZLV001 at Zlv1d (ZQD)",
+        ),
         (
             Some("ZQA"),
             Some("ZQF"),
-            "can't get off train ZLV001 at ZQF",
+            "can't get off train ZLV001 at Zlv1f (ZQF)",
         ),
         // Lowercase, untrimmed overrides are normalised first.
-        (Some(" zqg "), None, "can't board train ZLV001 at ZQG"),
+        (
+            Some(" zqg "),
+            None,
+            "can't board train ZLV001 at Zlv1g (ZQG)",
+        ),
     ];
     for (origin, destination, expected) in cases {
         let (status, body) = create(known_train(ORDINARY, origin, destination)).await;
@@ -293,7 +305,7 @@ async fn a_new_journey_s_known_train_leg_must_call_at_its_overrides() {
     let (status, body) = create(known_train(SLEEPER, Some("ZSE"), Some("ZSP"))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(
-        text(&body).contains("can't get off train ZLV002 at ZSP"),
+        text(&body).contains("can't get off train ZLV002 at Zlv2p (ZSP)"),
         "{body}"
     );
     let (status, body) = create(known_train(SLEEPER, Some("ZSS"), Some("ZSI"))).await;
@@ -367,7 +379,10 @@ async fn added_and_rebound_legs_are_checked_too() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(text(&body).contains("doesn't stop at ZQB"), "{body}");
+    assert!(
+        text(&body).contains("doesn't stop at Zlv1b (ZQB)"),
+        "{body}"
+    );
     assert_eq!(trains_rows(&pool, SLEEPER).await, 0);
     let (status, body) = post(
         &pool,

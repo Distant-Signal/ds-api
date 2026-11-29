@@ -3882,13 +3882,14 @@ mod db_tests {
         );
         assert_eq!(body["truncated"], false);
         assert!(body["running"].is_null(), "no `at`, no running list");
+        // No `stations` rows here: the CORPUS names (the fixture's TIPLOCs).
         assert_eq!(
             body["stations"],
             json!([
-                {"crs": "WAT", "name": null, "role": "terminus"},
-                {"crs": "WOK", "name": null, "role": "major"},
-                {"crs": "BSK", "name": null, "role": "major"},
-                {"crs": "WEY", "name": null, "role": "terminus"},
+                {"crs": "WAT", "name": "Tslwat", "role": "terminus"},
+                {"crs": "WOK", "name": "Tslwok", "role": "major"},
+                {"crs": "BSK", "name": "Tslbsk", "role": "major"},
+                {"crs": "WEY", "name": "Tslwey", "role": "terminus"},
             ])
         );
         let first = &body["trains"][0];

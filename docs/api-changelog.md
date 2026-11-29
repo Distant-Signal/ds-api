@@ -3,6 +3,18 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-28: platform pseudo-CRS names on boards and train lists (DS-800)
+
+Names only, no shape change. A destination or origin the timetable gives as
+a platform-level CRS with no `stations` row (`RDZ` for Reading's platforms
+4A and 4B, `ALE` for Liverpool South Parkway's high level, `GCL`, `GQL`,
+`WPH`, `TAH`, `XUP`) used to have a `null` `destinationName`, which clients
+showed as the bare code. It now carries the place's name (`Reading`,
+`Liverpool South Parkway`), from the catalogue's `crs_aliases` station or
+the CORPUS name with platform and level suffixes stripped. A code with no
+name anywhere is still `null`. Every route that resolves names through the
+shared batched lookup (boards, departures, train search, journeys) gets it.
+
 ## 2026-11-29: station board `platformConfidence` (DS-638)
 
 Additive. `GET /public/stations/{crs}/board` rows (departures and arrivals)

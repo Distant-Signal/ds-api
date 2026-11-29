@@ -128,6 +128,15 @@ gains only `board`):
   station (`destinationCrs` is then the station's own code). A station that
   only some of a train's journey passes has the train as an arrival at its
   call, with `terminates: false`.
+- A platform-level CRS the timetable emits with no `stations` row (`RDZ`,
+  Reading's platforms 4A/4B; `ALE`, Liverpool South Parkway's high level) still
+  gets a name: the catalogue's `crs_aliases` station, else the CORPUS name from
+  `tiploc_crs` with platform and level suffixes (`HL`, `LL`, `HIGH LEVEL`,
+  `(PLATS 3-4)`, `PLATFORM 2`, `ELL`, `CROSSRAIL`, `LT`/`LUL`) stripped, `JN`/`PW`/`INT`
+  expanded, and the spelling of the `stations` row of that name when there is
+  one (`data/crs_names.rs`). It is part of the one batched name lookup, at most
+  two extra queries for all codes together. A code with no name anywhere has a
+  `null` name.
 - Rows are services that arrive here: a call a passenger can get off at
   (pick-up-only calls are not) and every train that ends here. A service that
   only starts here has no arrival and is not on the board.

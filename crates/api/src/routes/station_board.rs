@@ -1659,7 +1659,8 @@ mod db_tests {
             ]
         );
         assert_eq!(board["crs"], "ZBA");
-        assert_eq!(board["name"], Value::Null);
+        // No `stations` row: the CORPUS name of the station's TIPLOC.
+        assert_eq!(board["name"], "Zed Bay");
         assert_eq!(board["serviceDate"], DATE);
         assert_eq!(
             board["attribution"][0]["licence"],
@@ -3075,5 +3076,46 @@ mod db_tests {
                 "{plan}"
             );
         }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_platform_pseudo_crs_destination_is_named_not_left_as_a_code(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        seed_board(&pool).await;
+        sqlx::query("INSERT INTO stations (crs, name) VALUES ('ZRG', 'Zed Reading')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+             VALUES ('ZRG4AB', 'ZRZ', 'ZED READING (PLATFORMS 4A-4B)', '99902', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE schedule_destination_departures SET destination_crs = 'ZRZ' \
+             WHERE train_uid = 'ZB0001'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // A code with no name anywhere stays unnamed.
+        sqlx::query(
+            "UPDATE schedule_destination_departures SET destination_crs = 'ZRQ' \
+             WHERE train_uid = 'ZB0002'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+        let named = row(&board, "ZB0001");
+        assert_eq!(named["destinationCrs"], "ZRZ");
+        assert_eq!(named["destinationName"], "Zed Reading");
+        let unnamed = row(&board, "ZB0002");
+        assert_eq!(unnamed["destinationCrs"], "ZRQ");
+        assert!(unnamed["destinationName"].is_null(), "{unnamed}");
     }
 }
