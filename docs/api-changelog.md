@@ -3,6 +3,35 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-29: station search finds stops with no `stations` row, `mode` (DS-828)
+
+Additive. No migration or grant; `api-types/api.ts` gains
+`Suggestion.mode` and `StationSearchMode`; `api-types/openapi/v1.json` is
+unchanged.
+
+- **`GET /public/stations?q=` also returns stops the timetable calls at that
+  have a `tiploc_crs` row but no `stations` row**: Tyne and Wear Metro
+  stops (`PAW` Pelaw, `SGH` South Gosforth), London Underground stops,
+  rail replacement bus stops and the like, matched by CRS or name and named
+  from their CORPUS name (`Pelaw Tyne & Wear Metro`). Before, they could not
+  be found, and `/stations/{crs}` had no page for them. A stop counts when
+  a timetabled train has its call on one of the next 7 service dates. A
+  rail platform group of a listed station (`RDZ`, the catalogue's `PDX`
+  and `SPL`) is not listed again.
+- **`mode`** on those results (and only on them): `rail`, `metro`,
+  `underground` or `bus`. A National Rail station has no `mode`; read
+  absent as `rail` (a National Rail station).
+- **Ranking is unchanged for National Rail stations**: an exact code is
+  first, then a name prefix, then the rest; within each tier a stop with no
+  `stations` row follows every station. The result cap is as before.
+- `GET /public/stations/{crs}/board` already answered for such a code (a
+  `tiploc_crs` row is enough); it is now findable. `GET
+  /public/stations/{crs}/accessibility`, `/stations/codes` and
+  `/stations/index` still list `stations` rows only.
+
+DS-MCP: no change needed; a client that shows search results can show
+`mode`.
+
 ## 2026-11-29: empty station board for a known quiet station (DS-638)
 
 No field, schema or migration change; `api-types/` is unchanged.

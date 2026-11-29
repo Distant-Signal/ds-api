@@ -78,6 +78,7 @@ SQLX_TEST_SKIPS = (
     "secret_box_backfill::tests",
     "session_events::db_tests",
     "station_index_sqlx_tests",
+    "unlisted_stop_sqlx_tests",
     "users::sliding_session_db_tests",
 )
 

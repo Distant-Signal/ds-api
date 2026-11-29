@@ -50,6 +50,8 @@ const EXPANSIONS: &[(&str, &str)] = &[
 /// London Underground tags (`UPMINSTER L.T.`, `ELEPHANT & CASTLE (LT)`,
 /// `HAMMERSMITH (DISTRICT) LUL`). Strips repeatedly, one marker at a time.
 const SUFFIXES: &[&str] = &[
+    " STN T&WM",
+    " T&WM",
     " HIGH LEVEL",
     " LOW LEVEL",
     " CROSSRAIL",
@@ -175,6 +177,11 @@ fn catalogue_aliases() -> &'static HashMap<String, String> {
             .map(|(from, to)| (from.to_uppercase(), to.to_uppercase()))
             .collect()
     })
+}
+
+/// Every CRS the catalogue aliases to another station (`PDX`, `SPL`).
+pub(crate) fn catalogue_alias_codes() -> HashSet<String> {
+    catalogue_aliases().keys().cloned().collect()
 }
 
 /// A CRS is three ASCII letters; a TIPLOC-keyed destination
@@ -324,6 +331,8 @@ mod tests {
             ("HAMMERSMITH (DISTRICT) LUL", "Hammersmith (District)"),
             ("AIRPORT (NEWCASTLE)", "Airport (Newcastle)"),
             ("MOORFIELDS", "Moorfields"),
+            ("MILLFIELD STN T&WM", "Millfield"),
+            ("STADIUM OF LIGHT STN T&WM", "Stadium of Light"),
             ("BONN HBF", "Bonn HBF"),
             ("MARNE-LA-VALLEE", "Marne-La-Vallee"),
             ("HARMAN'S CROSS (SWANAGE R)", "Harman's Cross (Swanage R)"),

@@ -32,6 +32,16 @@ pub struct Suggestion {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub parent_crs: Option<String>,
+    /// Only on a station search result that has no `stations` row: a stop
+    /// the timetable calls at (a Tyne and Wear Metro stop, an Underground
+    /// stop, a rail replacement bus stop, a rail platform group): `rail`,
+    /// `metro`, `underground` or `bus`. Absent for a National Rail station
+    /// and for an operator. `GET /public/stations/{crs}/board` serves the
+    /// stop's code.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<crate::ts_values::StationSearchMode>")]
+    pub mode: Option<String>,
 }
 
 impl Suggestion {
@@ -49,6 +59,7 @@ impl Suggestion {
                 .to_string(),
             ),
             parent_crs: location.parent_crs.clone(),
+            mode: None,
         }
     }
 }
@@ -165,11 +176,14 @@ pub(crate) struct ListedStation {
     name: String,
     code_key: String,
     name_key: String,
+    /// `Some` for a stop with no `stations` row ([`load_unlisted_stops`]).
+    mode: Option<&'static str>,
 }
 
 impl ListedStation {
     fn new(code: String, name: String) -> Self {
         Self {
+            mode: None,
             code_key: code.trim().to_lowercase(),
             name_key: name.to_lowercase(),
             code,
@@ -198,6 +212,95 @@ pub(crate) async fn load_station_list(pool: &PgPool) -> Result<Vec<ListedStation
         .collect())
 }
 
+/// How many service dates, from today, [`load_unlisted_stops`] looks across
+/// for a timetabled call (a late delivery can leave today empty).
+const UNLISTED_STOP_DAYS: u64 = 7;
+
+/// [`load_unlisted_stops`]'s read: `$1` is the dates.
+const UNLISTED_STOPS_SQL: &str = "SELECT c.crs, c.name, o.operator_atoc \
+         FROM (SELECT UPPER(t.crs) AS crs, MIN(t.station_name) AS name \
+                 FROM tiploc_crs t \
+                WHERE NOT EXISTS (SELECT 1 FROM stations s \
+                                   WHERE UPPER(s.crs::text) = UPPER(t.crs)) \
+                GROUP BY UPPER(t.crs)) c \
+         CROSS JOIN LATERAL (SELECT d.operator_atoc \
+                               FROM schedule_destination_departures d \
+                              WHERE d.service_date = ANY($1::date[]) \
+                                AND d.origin_crs = c.crs \
+                              LIMIT 1) o \
+         ORDER BY c.name, c.crs";
+
+/// The mode label of a stop with no `stations` row: its first timetabled
+/// operator's (`TW` Tyne and Wear Metro, `LT` London Underground), or the
+/// `(BUS)` its CORPUS name carries; else `rail`.
+fn stop_mode(operator: Option<&str>, corpus_name: &str) -> &'static str {
+    match operator {
+        Some("TW") => "metro",
+        Some("LT") => "underground",
+        _ if corpus_name.to_uppercase().contains("(BUS)") => "bus",
+        _ => "rail",
+    }
+}
+
+/// Every stop a timetabled train calls at (one of the next
+/// [`UNLISTED_STOP_DAYS`] days) that has a `tiploc_crs` row but no
+/// `stations` row, so a station search finds it (2026-11-29: Tyne and Wear
+/// Metro stops, Underground stops and bus stops were unfindable), named
+/// from its CORPUS name ([`crate::data::crs_names::normalise_corpus_name`])
+/// and labelled with a mode. A rail platform group of a station that is
+/// listed (`RDZ` for Reading, the catalogue's `PDX` and `SPL`) is left out:
+/// it is the same place. Costs one scan of `tiploc_crs` (about 3,200 rows)
+/// and one index-only probe per code without a station
+/// (`schedule_destination_departures_calling_point_idx`), at most once per
+/// [`STATION_LIST_TTL`].
+pub(crate) async fn load_unlisted_stops(
+    pool: &PgPool,
+    listed: &[ListedStation],
+    today: chrono::NaiveDate,
+) -> Result<Vec<ListedStation>> {
+    let dates: Vec<chrono::NaiveDate> = (0..UNLISTED_STOP_DAYS)
+        .map(|offset| today + chrono::Days::new(offset))
+        .collect();
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(UNLISTED_STOPS_SQL)
+        .bind(&dates)
+        .fetch_all(pool)
+        .await?;
+    let listed_names: std::collections::HashSet<&str> =
+        listed.iter().map(|s| s.name_key.as_str()).collect();
+    let aliased = crate::data::crs_names::catalogue_alias_codes();
+    let mut stops: Vec<ListedStation> = rows
+        .into_iter()
+        .filter(|(crs, _, _)| crs.len() == 3 && crs.bytes().all(|b| b.is_ascii_uppercase()))
+        .filter_map(|(crs, corpus_name, operator)| {
+            let name = crate::data::crs_names::normalise_corpus_name(&corpus_name)?;
+            let mode = stop_mode(operator.as_deref(), &corpus_name);
+            if mode == "rail" {
+                let key = name.to_lowercase();
+                if aliased.contains(&crs)
+                    || listed_names.contains(key.as_str())
+                    || listed_names.contains(key.replace(" and ", " & ").as_str())
+                {
+                    return None;
+                }
+            }
+            let mut stop = ListedStation::new(crs, name);
+            stop.mode = Some(mode);
+            Some(stop)
+        })
+        .collect();
+    stops.sort_by(|a, b| a.name_key.cmp(&b.name_key).then(a.code.cmp(&b.code)));
+    Ok(stops)
+}
+
+/// Every station, then every [`load_unlisted_stops`] stop: what the cached
+/// search matches.
+async fn load_search_list(pool: &PgPool) -> Result<Vec<ListedStation>> {
+    let mut list = load_station_list(pool).await?;
+    let stops = load_unlisted_stops(pool, &list, crate::routes::london_today()).await?;
+    list.extend(stops);
+    Ok(list)
+}
+
 /// [`search_stations`]'s answer, from a list of every station kept in
 /// memory and read again every [`STATION_LIST_TTL`]: what
 /// `GET /public/stations?q=` serves (2026-11-01). `stations` is about 2,600
@@ -215,7 +318,7 @@ pub async fn search_stations_cached(pool: &PgPool, q: &str, limit: i64) -> Resul
                 Arc::clone(&loaded.stations)
             }
             _ => {
-                let stations: Arc<[ListedStation]> = load_station_list(pool).await?.into();
+                let stations: Arc<[ListedStation]> = load_search_list(pool).await?.into();
                 *list = Some(StationList {
                     loaded_at: Instant::now(),
                     stations: Arc::clone(&stations),
@@ -230,10 +333,11 @@ pub async fn search_stations_cached(pool: &PgPool, q: &str, limit: i64) -> Resul
 /// [`search_stations`]'s matching and ranking over `stations` (in name
 /// order): `q` as a case-insensitive, literal substring of the code or the
 /// name; an exact code first, then a name starting with `q`, then the
-/// rest, each tier in name order; at most `limit`.
+/// rest, each tier in name order (a stop with no `stations` row after the
+/// stations of its tier); at most `limit`.
 pub(crate) fn match_stations(stations: &[ListedStation], q: &str, limit: i64) -> Vec<Suggestion> {
     let key = q.to_lowercase();
-    let mut hits: Vec<(u8, usize)> = stations
+    let mut hits: Vec<(u8, bool, usize)> = stations
         .iter()
         .enumerate()
         .filter(|(_, station)| station.code_key.contains(&key) || station.name_key.contains(&key))
@@ -245,19 +349,22 @@ pub(crate) fn match_stations(stations: &[ListedStation], q: &str, limit: i64) ->
             } else {
                 2
             };
-            (tier, position)
+            // Within a tier a stop with no `stations` row follows every
+            // station, so a station's rank never moves for one.
+            (tier, station.mode.is_some(), position)
         })
         .collect();
     hits.sort_unstable();
     hits.into_iter()
         .take(usize::try_from(limit).unwrap_or(0))
-        .map(|(_, position)| {
+        .map(|(_, _, position)| {
             let station = &stations[position];
             Suggestion {
                 code: station.code.clone(),
                 name: station.name.clone(),
                 kind: None,
                 parent_crs: None,
+                mode: station.mode.map(str::to_owned),
             }
         })
         .collect()
@@ -917,6 +1024,36 @@ pub async fn station_accessibility(pool: &PgPool, crs: &str) -> Result<Option<se
 #[cfg(test)]
 mod station_match_tests {
     use super::*;
+
+    fn stop(code: &str, name: &str, mode: &'static str) -> ListedStation {
+        let mut stop = ListedStation::new(code.to_owned(), name.to_owned());
+        stop.mode = Some(mode);
+        stop
+    }
+
+    #[test]
+    fn a_stop_follows_the_stations_of_its_tier_and_carries_its_mode() {
+        let mut stations = list(&[("NCL", "Newcastle"), ("NCE", "Newcastle Airport Road")]);
+        stations.push(stop("NCZ", "Newcastle (Metro)", "metro"));
+        stations.push(stop("SGH", "South Gosforth", "metro"));
+        let found = match_stations(&stations, "newcastle", 20);
+        assert_eq!(codes(&found), ["NCL", "NCE", "NCZ"]);
+        assert_eq!(found[0].mode, None);
+        assert_eq!(found[2].mode.as_deref(), Some("metro"));
+        // An exact code is first, stop or station.
+        assert_eq!(codes(&match_stations(&stations, "sgh", 20)), ["SGH"]);
+        // A stop is matched by name and its code.
+        assert_eq!(codes(&match_stations(&stations, "gosforth", 20)), ["SGH"]);
+    }
+
+    #[test]
+    fn a_stops_mode_comes_from_its_operator_or_its_bus_tag() {
+        assert_eq!(stop_mode(Some("TW"), "PELAW TYNE & WEAR METRO"), "metro");
+        assert_eq!(stop_mode(Some("LT"), "TOWER HILL L.T."), "underground");
+        assert_eq!(stop_mode(Some("GW"), "WATCHET (BUS)"), "bus");
+        assert_eq!(stop_mode(Some("GW"), "READING"), "rail");
+        assert_eq!(stop_mode(None, "READING"), "rail");
+    }
 
     /// In name order, as `load_station_list` reads them.
     fn list(rows: &[(&str, &str)]) -> Vec<ListedStation> {
@@ -1713,6 +1850,126 @@ mod db_tests {
                 .await
                 .expect("query");
             assert!(later.iter().any(|e| e.crs == "ZZL" && e.served));
+        }
+    }
+
+    /// `#[sqlx::test]` tests of [`load_unlisted_stops`]: `scripts/db-tests.py`
+    /// runs this module as the superuser only (`SQLX_TEST_SKIPS`).
+    mod unlisted_stop_sqlx_tests {
+        use super::*;
+
+        const TODAY: &str = "2026-11-30";
+
+        fn today() -> chrono::NaiveDate {
+            TODAY.parse().unwrap()
+        }
+
+        async fn corpus(pool: &PgPool, tiploc: &str, crs: &str, name: &str) {
+            sqlx::query(
+                "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+                 VALUES ($1, $2, $3, '99901', 1)",
+            )
+            .bind(tiploc)
+            .bind(crs)
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        async fn calls(pool: &PgPool, crs: &str, operator: &str, offset: i64) {
+            sqlx::query(
+                "INSERT INTO schedule_destination_departures \
+                 (service_date, destination_crs, scheduled, train_uid, origin_crs, operator_atoc) \
+                 VALUES ($1, 'ZZN', '08:00', 'Z00001', $2, $3)",
+            )
+            .bind(today() + chrono::TimeDelta::days(offset))
+            .bind(crs)
+            .bind(operator)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+        async fn timetabled_stops_with_no_station_row_are_found_and_labelled(pool: PgPool) {
+            sqlx::query(
+                "INSERT INTO stations (crs, name) VALUES ('RDG', 'Reading'), ('NCL', 'Newcastle')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            // A metro stop, an Underground stop, a bus stop, a platform
+            // group of a listed station, a stop nothing calls at, a stop
+            // outside the window, and a station with its own row.
+            for (tiploc, crs, name) in [
+                ("PELAWTW", "PAW", "PELAW TYNE & WEAR METRO"),
+                ("MLLF", "MIF", "MILLFIELD STN T&WM"),
+                ("TOWERHL", "ZTH", "TOWER HILL L.T."),
+                ("WATCHET", "WCT", "WATCHET (BUS)"),
+                ("RDNG4AB", "RDZ", "READING"),
+                ("NOCALLS", "NOC", "NOTHING CALLS"),
+                ("LATE", "LAT", "LATE STOP"),
+                ("NEWCSTL", "NCL", "NEWCASTLE"),
+            ] {
+                corpus(&pool, tiploc, crs, name).await;
+            }
+            calls(&pool, "PAW", "TW", 0).await;
+            calls(&pool, "MIF", "TW", 3).await;
+            calls(&pool, "ZTH", "LT", 0).await;
+            calls(&pool, "WCT", "GW", 0).await;
+            calls(&pool, "RDZ", "GW", 0).await;
+            calls(&pool, "LAT", "GW", 7).await;
+            calls(&pool, "NCL", "GR", 0).await;
+
+            let listed = load_station_list(&pool).await.unwrap();
+            let stops = load_unlisted_stops(&pool, &listed, today()).await.unwrap();
+            let got: Vec<(&str, &str, Option<&str>)> = stops
+                .iter()
+                .map(|s| (s.code.as_str(), s.name.as_str(), s.mode))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    ("MIF", "Millfield", Some("metro")),
+                    ("PAW", "Pelaw Tyne & Wear Metro", Some("metro")),
+                    ("ZTH", "Tower Hill", Some("underground")),
+                    ("WCT", "Watchet (Bus)", Some("bus")),
+                ]
+            );
+
+            // The search finds them, and NR results are as before.
+            let mut all = listed;
+            all.extend(stops);
+            let found = match_stations(&all, "paw", 20);
+            assert_eq!(found[0].code, "PAW");
+            assert_eq!(found[0].mode.as_deref(), Some("metro"));
+            assert_eq!(match_stations(&all, "ncl", 20)[0].mode, None);
+        }
+
+        #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+        async fn the_unlisted_stops_read_probes_the_timetable_by_index(pool: PgPool) {
+            let literal = UNLISTED_STOPS_SQL.replace("$1::date[]", "ARRAY['2026-11-30']::date[]");
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL enable_seqscan = off")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let lines: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {literal}"))
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+            let plan = lines.join("\n");
+            assert!(
+                plan.contains("schedule_destination_departures_calling_point_idx"),
+                "{plan}"
+            );
+            assert!(
+                !plan.contains("Seq Scan on schedule_destination_departures"),
+                "{plan}"
+            );
         }
     }
 }
