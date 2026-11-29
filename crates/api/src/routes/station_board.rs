@@ -59,6 +59,11 @@ const MAX_LIMIT: u32 = 30;
 const LOOKBACK_MINUTES: i32 = 15;
 /// Rows read beyond `limit`: the look-back's, and the ones that have left.
 const EXTRA_ROWS: i64 = 40;
+/// How long past its booked time a row with no live time stays on the board,
+/// in minutes: Darwin's silence is not a departure, so a booked-only train
+/// (Eurostar, any call Darwin does not carry) is held as long as a late one
+/// is read for.
+const BOOKED_ONLY_HOLD_MINUTES: u32 = 15;
 /// How far a call's public (GBTT) arrival may sit from its working one for
 /// the arrivals read's index range to still reach it, in minutes: the same
 /// hour `queries::PUBLIC_WORKING_SLACK_MINUTES` measured for departures.
@@ -205,6 +210,10 @@ pub(crate) struct StationBoardResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     arrivals: Option<Vec<StationBoardArrivalJson>>,
+    /// More rows are still to come after the `limit` rows served, in the
+    /// window asked for (the board's rows after the last one shown). A
+    /// larger `limit` (at most 30) shows more of them; there is no cursor.
+    has_more: bool,
     /// The credits the data needs; republish them with it.
     attribution: Vec<TransitAttribution>,
 }
@@ -766,12 +775,23 @@ async fn build_board(
 
     // The rows still on the board, cut to `limit`: only these ask for a
     // prediction.
+    let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
+    let read_cap = usize::try_from(i64::from(query.limit) + EXTRA_ROWS).unwrap_or(usize::MAX);
+    let mut has_more = false;
     let mut on_board: Vec<usize> = Vec::new();
     for (index, (row, live)) in rows.iter().zip(&live).enumerate() {
         let times = live.darwin.map(|call| call.times(kind));
         let status = station_board::live_status(times, row.shown_total);
-        // Gone: the train has left (arrived), or it is not due any more.
-        let due = status.expected_total.unwrap_or(row.shown_total);
+        // Gone: the train has left (arrived), or it is not due any more. A
+        // row with no live time (booked only, or "delayed, time unknown")
+        // is due until its look-back is over, not just to its booked minute:
+        // nothing says it left.
+        let hold = if status.expected_total.is_none() && status.status != BoardStatus::Cancelled {
+            BOOKED_ONLY_HOLD_MINUTES
+        } else {
+            0
+        };
+        let due = status.expected_total.unwrap_or(row.shown_total) + hold;
         let gone = times.is_some_and(|t| t.gone);
         // On the row's own service date's clock: a train of the day before
         // counts its minutes from that day's midnight.
@@ -780,11 +800,16 @@ async fn build_board(
         if gone || past {
             continue;
         }
-        on_board.push(index);
-        if on_board.len() >= usize::try_from(query.limit).unwrap_or(usize::MAX) {
+        if on_board.len() >= limit {
+            // One more row than `limit` is on the board.
+            has_more = true;
             break;
         }
+        on_board.push(index);
     }
+    // The read itself was cut: rows after the last one read may be on the
+    // board too.
+    has_more |= rows.len() >= read_cap;
     // Predictions from the inbound working, for the departures with no
     // platform of their own (a hidden one included). An arrival's platform
     // is where it arrives, so the arrivals board has none.
@@ -932,6 +957,7 @@ async fn build_board(
         board: kind,
         departures,
         arrivals,
+        has_more,
         attribution: vec![TransitAttribution {
             licence: RDM_LICENCE.to_string(),
             text: NATIONAL_RAIL_CREDIT.to_string(),
@@ -1826,6 +1852,45 @@ mod db_tests {
         assert_eq!(row(&stale, "ZB0005")["platformStatus"], "booked");
     }
 
+    /// A train with no live data (Eurostar, a call Darwin does not carry)
+    /// stays 15 minutes past its booked time, still `booked`; Darwin's
+    /// forecast or actual, when it has one, still decides for the rest.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_booked_only_train_stays_fifteen_minutes_past_its_booked_time(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        // Booked 14 minutes ago, 15 ago (the edge), 16 ago, and later.
+        timetable(&pool, DATE, "ZB0040", "09:46:00", 0, None, None).await;
+        timetable(&pool, DATE, "ZB0041", "09:45:00", 0, None, None).await;
+        timetable(&pool, DATE, "ZB0042", "09:44:00", 0, None, None).await;
+        timetable(&pool, DATE, "ZB0043", "10:20:00", 0, None, None).await;
+        // Booked 12 minutes ago with Darwin on time and not departed: its
+        // forecast is the minute it was due, so it is not held.
+        timetable(&pool, DATE, "ZB0044", "09:48:00", 0, None, None).await;
+        darwin(
+            &pool,
+            DATE,
+            "ZB0044",
+            "09:48",
+            Darwin {
+                forecast: Some("09:48"),
+                ..Darwin::default()
+            },
+        )
+        .await;
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+        assert_eq!(uids(&board), ["ZB0041", "ZB0040", "ZB0043"]);
+        for uid in ["ZB0040", "ZB0041"] {
+            let held = row(&board, uid);
+            assert_eq!(held["status"], "booked", "{uid}");
+            assert_eq!(held["expected"], Value::Null, "{uid}");
+            assert_eq!(held["delayMinutes"], Value::Null, "{uid}");
+        }
+        assert_eq!(board["hasMore"], false);
+    }
+
     #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
     #[ignore = "needs DATABASE_URL (a role that can create databases)"]
     async fn limit_cuts_the_board_and_bad_input_is_a_400_or_404(pool: PgPool) {
@@ -1836,6 +1901,16 @@ mod db_tests {
         assert_eq!(uids(&two), ["ZB0011", "ZB0001"]);
         let (default, _) = board(&router, "/stations/ZBA/board").await;
         assert_eq!(default["departures"].as_array().unwrap().len(), 8);
+        // Ten rows are on the board: `hasMore` says whether `limit` cut any.
+        assert_eq!(two["hasMore"], true);
+        assert_eq!(default["hasMore"], true);
+        let (nine, _) = board(&router, "/stations/ZBA/board?limit=9").await;
+        assert_eq!(nine["hasMore"], true);
+        let (ten, _) = board(&router, "/stations/ZBA/board?limit=10").await;
+        assert_eq!(ten["departures"].as_array().unwrap().len(), 10);
+        assert_eq!(ten["hasMore"], false);
+        let (all, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+        assert_eq!(all["hasMore"], false);
         for uri in [
             "/stations/ZBA/board?limit=0",
             "/stations/ZB/board",

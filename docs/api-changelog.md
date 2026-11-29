@@ -31,6 +31,27 @@ unchanged.
 
 DS-MCP: no change needed; a client that shows search results can show
 `mode`.
+## 2026-11-29: station board `hasMore`, and a booked-only train stays 15 minutes (DS-828)
+
+Additive, and a behaviour change for rows with no live data. No migration or
+grant; `api-types/api.ts` gains `StationBoard.hasMore`;
+`api-types/openapi/v1.json` is unchanged.
+
+- **`hasMore`** (boolean, always present) on `GET /public/stations/{crs}/board`,
+  either board: `true` when more rows are on the board, in the window asked
+  for, after the `limit` rows served. There is still no cursor: ask for a
+  larger `limit` (at most 30), or show "more trains" copy.
+- **A train with no live data stays on the board for 15 minutes past its
+  booked time**, instead of leaving at its booked minute: Eurostar, and any
+  call Darwin does not carry. Its row is as before (`status` `booked`,
+  `expected` and `delayMinutes` `null`; never `onTime` or a departure
+  without Darwin's word), so a `booked` row whose `scheduled` is already
+  past means "no word that it left": label it so. The same hold covers
+  Darwin's "delayed, time unknown". A row with a Darwin forecast or actual
+  is unchanged (a departed train still leaves at once; an on-time forecast
+  leaves at its minute). Applies to the arrivals board too.
+
+DS-MCP: no change needed.
 
 ## 2026-11-29: empty station board for a known quiet station (DS-638)
 
