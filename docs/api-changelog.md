@@ -3,6 +3,48 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-29: Irish station search, arrivals, instants and attribution (DS-638)
+
+Additive. No migration or grant; `api-types/api.ts` gains
+`IslandOfIrelandArrivalResponse`, `IslandOfIrelandArrivals`,
+`IslandOfIrelandDepartures`, `IslandOfIrelandStations` and four fields on
+`IslandOfIrelandDepartureResponse`; `api-types/openapi/v1.json` is
+unchanged. No existing response changes shape or loses a field. Routes and
+rules: [public-api.md](public-api.md), "Island of Ireland routes".
+
+- **`GET /public/island-of-ireland/stations?q=<text>`** (`search` is the
+  same parameter) ranks the catalogue by a case-, accent- and
+  punctuation-insensitive match: an exact code (`liveCode` or `id`), an
+  exact name, a name prefix, a live code prefix, a name containing the text,
+  the source's own name. `network` still filters; `limit` (default 50, at
+  most 200) caps the matches. Without `q` (or with a blank one) it is the
+  whole catalogue, as before.
+- **`GET /public/island-of-ireland/stations/{id}/arrivals`**: the live
+  board sample `departures` reads, as the trains that have an arrival time,
+  in arrival order. Same ids, `X-Polled-At` and `Last-Modified` headers, and
+  `404` (no `liveCode`, no board yet) and `200` (empty list) rules. The
+  body is `{polledAt, attribution, arrivals}`.
+- **Instants** `scheduledArrivalAt`, `scheduledDepartureAt`,
+  `expectedArrivalAt` and `expectedDepartureAt` on every `departures` row
+  (and the two arrival ones on every arrival): the board's
+  `HH:MM` strings as RFC 3339 with the Irish offset
+  (`2026-11-29T23:58:00+00:00`), read against the poll time (a time after
+  midnight is the next day's; the clock changes are handled). `null` for
+  an absent time, the feed's `00:00` "no time" and a time in the skipped
+  hour. The `HH:MM` fields stay.
+- **`attribution`**, `{licence, text}` as the other public routes carry:
+  `LicenseRef-Irish-Rail-Realtime` ("Live Irish Rail data from Iarnród
+  Éireann, provided "as is"."), `CC-BY-4.0` (the NTA's GTFS timetable) and
+  `OGL-UK-3.0` (Translink via OpenDataNI). On the arrivals body always; on
+  `stations` and `departures` only with `?envelope=true`, which answers
+  `{attribution, stations}` and `{polledAt, attribution, departures}`
+  instead of the bare array (the default stays a bare array).
+- **`Link: </attribution>; rel="license"`** is now sent on every
+  `/public/island-of-ireland/*` response.
+
+DS-MCP: search with `stations?q=`, read `arrivals` or `departures?envelope=true`
+for the credit, and republish the `attribution` text with the data.
+
 ## 2026-11-29: station search finds stops with no `stations` row, `mode` (DS-828)
 
 Additive. No migration or grant; `api-types/api.ts` gains

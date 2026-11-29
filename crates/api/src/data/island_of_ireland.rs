@@ -116,6 +116,105 @@ pub async fn list_stations(
         .collect()
 }
 
+/// The most a station search returns unless asked for more.
+pub const SEARCH_DEFAULT_LIMIT: usize = 50;
+/// The most a station search returns at all.
+pub const SEARCH_MAX_LIMIT: usize = 200;
+
+/// `unaccent`-style folding of one lower-case letter, for the letters
+/// station names and Irish place names use.
+fn unaccent(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'ı' => 'i',
+        'ł' => 'l',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => 'o',
+        'ř' => 'r',
+        'ś' | 'š' => 's',
+        'ť' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        other => other,
+    }
+}
+
+/// `text` for matching: lower case, accents removed, every run of other
+/// characters (spaces, hyphens, full stops, apostrophes) one space, none
+/// at the ends. `Dún Laoghaire` and `dun-laoghaire` fold alike.
+pub fn fold_for_search(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut gap = false;
+    for ch in text.chars().flat_map(char::to_lowercase).map(unaccent) {
+        if ch.is_alphanumeric() {
+            if gap && !out.is_empty() {
+                out.push(' ');
+            }
+            gap = false;
+            out.push(ch);
+        } else {
+            gap = true;
+        }
+    }
+    out
+}
+
+/// How well `station` matches the folded, non-empty `query`; lower is
+/// better, `None` is no match. An exact code (the live `StationCode` or the
+/// catalogue id) first, then an exact name, a name prefix, a live code
+/// prefix, a name containing it, and last the source's own name.
+fn search_tier(station: &IslandOfIrelandStationResponse, query: &str) -> Option<u8> {
+    let name = fold_for_search(&station.name);
+    let live_code = station.live_code.as_deref().map(fold_for_search);
+    if live_code.as_deref() == Some(query) || fold_for_search(&station.id) == query {
+        Some(0)
+    } else if name == query {
+        Some(1)
+    } else if name.starts_with(query) {
+        Some(2)
+    } else if live_code.is_some_and(|code| code.starts_with(query)) {
+        Some(3)
+    } else if name.contains(query) {
+        Some(4)
+    } else if station
+        .raw_name
+        .as_deref()
+        .is_some_and(|raw| fold_for_search(raw).contains(query))
+    {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+/// The stations matching `query` (see [`search_tier`]), best first, each
+/// tier in the order `stations` came in (by name, then id), at most
+/// `limit`. A query with no letters or digits matches nothing.
+pub fn search_stations(
+    stations: Vec<IslandOfIrelandStationResponse>,
+    query: &str,
+    limit: usize,
+) -> Vec<IslandOfIrelandStationResponse> {
+    let query = fold_for_search(query);
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u8, IslandOfIrelandStationResponse)> = stations
+        .into_iter()
+        .filter_map(|station| search_tier(&station, &query).map(|tier| (tier, station)))
+        .collect();
+    ranked.sort_by_key(|(tier, _)| *tier);
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, station)| station)
+        .collect()
+}
+
 /// `(id, name, short_name, network, agency, color, text_color, stations)`.
 type LineRow = (
     String,
@@ -812,5 +911,125 @@ mod sample_db_tests {
             .await
             .expect("query");
         assert_eq!(fetched, None);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn station(
+        id: &str,
+        name: &str,
+        live_code: Option<&str>,
+        raw_name: Option<&str>,
+    ) -> IslandOfIrelandStationResponse {
+        IslandOfIrelandStationResponse {
+            id: id.into(),
+            name: name.into(),
+            network: IslandOfIrelandNetwork::RepublicOfIreland,
+            latitude: None,
+            longitude: None,
+            live_code: live_code.map(Into::into),
+            raw_name: raw_name.map(Into::into),
+        }
+    }
+
+    fn catalogue() -> Vec<IslandOfIrelandStationResponse> {
+        // In the order `list_stations` returns: by name, then id.
+        vec![
+            station("7020IR1", "Dublin Connolly", Some("CNLLY"), None),
+            station("7020IR2", "Dublin Pearse", Some("PERSE"), None),
+            station(
+                "7020IR3",
+                "Dún Laoghaire",
+                Some("DLERY"),
+                Some("DUN LAOGHAIRE"),
+            ),
+            station("7020IR4", "Connolly Road", None, None),
+            station("nir-bangor", "Bangor", None, Some("BANGOR RAIL HALT")),
+        ]
+    }
+
+    fn ids(found: &[IslandOfIrelandStationResponse]) -> Vec<&str> {
+        found.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn folding_drops_case_accents_and_punctuation() {
+        assert_eq!(fold_for_search("  Dún  Laoghaire "), "dun laoghaire");
+        assert_eq!(fold_for_search("DUN-LAOGHAIRE"), "dun laoghaire");
+        assert_eq!(fold_for_search("St. Patrick's"), "st patrick s");
+        assert_eq!(fold_for_search("Béal Feirste"), "beal feirste");
+        assert_eq!(fold_for_search("..."), "");
+    }
+
+    #[test]
+    fn an_exact_code_comes_before_names() {
+        let found = search_stations(catalogue(), "cnlly", 50);
+        assert_eq!(ids(&found), ["7020IR1"]);
+        let found = search_stations(catalogue(), "NIR-BANGOR", 50);
+        assert_eq!(ids(&found), ["nir-bangor"]);
+    }
+
+    #[test]
+    fn tiers_rank_exact_name_prefix_code_prefix_contains_then_raw_name() {
+        let stations = vec![
+            station("a-raw", "Zed", None, Some("CONNOLLY HALT")),
+            station("b-contains", "Old Connolly Halt", None, None),
+            station("c-code", "Aaa", Some("CONN1"), None),
+            station("d-prefix", "Connolly Road", None, None),
+            station("e-exact", "Connolly", None, None),
+            station("f-live-exact", "Bbb", Some("CONNOLLY"), None),
+        ];
+        let found = search_stations(stations, "connolly", 50);
+        assert_eq!(
+            ids(&found),
+            ["f-live-exact", "e-exact", "d-prefix", "b-contains", "a-raw"]
+        );
+        // "conn" also reaches the code prefix, which beats a name that merely contains it.
+        let stations = vec![
+            station("b-contains", "Old Connolly Halt", None, None),
+            station("c-code", "Aaa", Some("CONN1"), None),
+        ];
+        assert_eq!(
+            ids(&search_stations(stations, "conn", 50)),
+            ["c-code", "b-contains"]
+        );
+    }
+
+    #[test]
+    fn matching_ignores_case_and_accents() {
+        for query in ["dun laoghaire", "DÚN", "dun-lao", "laoghaire"] {
+            assert_eq!(
+                ids(&search_stations(catalogue(), query, 50)),
+                ["7020IR3"],
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_tiers_keep_the_catalogue_order_and_the_limit_applies() {
+        let found = search_stations(catalogue(), "dublin", 50);
+        assert_eq!(ids(&found), ["7020IR1", "7020IR2"]);
+        let found = search_stations(catalogue(), "dublin", 1);
+        assert_eq!(ids(&found), ["7020IR1"]);
+    }
+
+    #[test]
+    fn a_blank_or_unmatched_query_finds_nothing() {
+        assert_eq!(
+            ids(&search_stations(catalogue(), "   ", 50)),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            ids(&search_stations(catalogue(), "!!!", 50)),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            ids(&search_stations(catalogue(), "xyzzy", 50)),
+            Vec::<&str>::new()
+        );
     }
 }

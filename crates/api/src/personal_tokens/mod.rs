@@ -143,7 +143,7 @@ pub const RSP: Source = Source {
 /// credit, distant-signal's `irish-rail-realtime`).
 pub const IRISH_RAIL_REALTIME: Source = Source {
     name: "Iarnród Éireann",
-    notice: "Live Irish Rail data from Iarnród Éireann, provided \"as is\".",
+    notice: crate::render::IRISH_RAIL_REALTIME_CREDIT,
     url: Some("https://api.irishrail.ie/realtime/"),
 };
 pub const TFL: Source = Source {
