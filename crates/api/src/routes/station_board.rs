@@ -41,6 +41,7 @@ use crate::data::station_board::{
     self, BoardCall, BoardKind, BoardPlatformBasis, BoardPlatformStatus, BoardStatus, BookedCall,
     LDBWS_MAX_AGE_MINUTES, LdbwsKey, Settings,
 };
+use crate::data::station_board_confidence::{self, PlatformConfidence};
 use crate::data::{journey_alternatives, queries, train_reasons};
 use crate::render::{NATIONAL_RAIL_CREDIT, RDM_LICENCE, public_else_working};
 use crate::routes::departures::board_depart_from;
@@ -127,6 +128,11 @@ pub(crate) struct StationBoardDepartureJson {
     /// this service arrives there; `booked`: the timetable's plan); `null`
     /// for every other status.
     platform_basis: Option<BoardPlatformBasis>,
+    /// How far to trust a `likely` platform (`strong`: the inbound working's
+    /// platform and the timetable's agree; `weak`: the timetable's alone,
+    /// where it is often wrong; `standard`: any other prediction); `null`
+    /// for every other status.
+    platform_confidence: Option<PlatformConfidence>,
     status: BoardStatus,
     delay_minutes: Option<u32>,
     is_cancelled: bool,
@@ -172,6 +178,9 @@ pub(crate) struct StationBoardArrivalJson {
     platform_status: BoardPlatformStatus,
     /// What a `likely` platform rests on; `null` for every other status.
     platform_basis: Option<BoardPlatformBasis>,
+    /// How far to trust a `likely` platform, as on a departure; `null` for
+    /// every other status.
+    platform_confidence: Option<PlatformConfidence>,
     status: BoardStatus,
     delay_minutes: Option<u32>,
     is_cancelled: bool,
@@ -799,6 +808,13 @@ async fn build_board(
             live.booked.and_then(|c| c.platform.as_deref()),
             no_booked,
         );
+        let platform_confidence = station_board_confidence::platform_confidence(
+            &resolved,
+            live.booked.and_then(|c| c.platform.as_deref()),
+            row.operator.as_deref(),
+            &station,
+            &settings.confidence,
+        );
         let expected = status.expected_total.map(clock);
         let is_cancelled = status.status == BoardStatus::Cancelled;
         kept.push((
@@ -820,6 +836,7 @@ async fn build_board(
                 platform: resolved.platform,
                 platform_status: resolved.status,
                 platform_basis: resolved.basis,
+                platform_confidence,
                 status: status.status,
                 delay_minutes: status.delay_minutes,
                 is_cancelled,
@@ -943,6 +960,7 @@ impl StationBoardArrivalJson {
             platform: row.platform,
             platform_status: row.platform_status,
             platform_basis: row.platform_basis,
+            platform_confidence: row.platform_confidence,
             status: row.status,
             delay_minutes: row.delay_minutes,
             is_cancelled: row.is_cancelled,
@@ -1302,6 +1320,7 @@ mod db_tests {
         Settings {
             enabled: true,
             no_booked_platform_crs: no_booked.iter().map(|c| (*c).to_string()).collect(),
+            ..Settings::default()
         }
     }
 
@@ -2811,6 +2830,137 @@ mod db_tests {
         assert_eq!(looped["destinationCrs"], "ZLP");
         assert_eq!(looped["terminates"], true);
         assert_eq!(looped["via"], "Zed Dee", "{body}");
+    }
+
+    /// `platformConfidence` grades only `likely` rows: `strong` when the
+    /// inbound and booked platforms agree, `standard` when they disagree or
+    /// a booked-only prediction has nothing against it, `weak` for a
+    /// booked-only prediction of a listed operator or at a listed station.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_likely_platform_carries_its_confidence(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        let hidden = || Darwin {
+            platform: Some("9Z"),
+            platform_suppressed: true,
+            ..Darwin::default()
+        };
+        // Inbound at 5, booked 5: they agree.
+        timetable(&pool, DATE, "ZB0060", "10:30:00", 0, None, Some("5")).await;
+        darwin(&pool, DATE, "ZB0060", "10:30", hidden()).await;
+        turnaround(&pool, "ZB0060", "ZB0160", "inferred").await;
+        inbound(
+            &pool,
+            "ZB0160",
+            Darwin {
+                platform: Some("5"),
+                ..Darwin::default()
+            },
+        )
+        .await;
+        // Inbound at 6, booked 5: the inbound is shown, at standard.
+        timetable(&pool, DATE, "ZB0061", "10:35:00", 0, None, Some("5")).await;
+        darwin(&pool, DATE, "ZB0061", "10:35", hidden()).await;
+        turnaround(&pool, "ZB0061", "ZB0161", "inferred").await;
+        inbound(
+            &pool,
+            "ZB0161",
+            Darwin {
+                platform: Some("6"),
+                ..Darwin::default()
+            },
+        )
+        .await;
+        // Booked only, an operator not on the list.
+        timetable(&pool, DATE, "ZB0062", "10:40:00", 0, None, Some("3")).await;
+        darwin(&pool, DATE, "ZB0062", "10:40", hidden()).await;
+        // Booked only, a listed operator.
+        timetable(&pool, DATE, "ZB0063", "10:45:00", 0, None, Some("3")).await;
+        darwin(&pool, DATE, "ZB0063", "10:45", hidden()).await;
+        sqlx::query(
+            "UPDATE schedule_destination_departures SET operator_atoc = 'VT' \
+             WHERE train_uid = 'ZB0063'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Announced: no tier.
+        timetable(&pool, DATE, "ZB0064", "10:50:00", 0, None, Some("3")).await;
+        darwin(
+            &pool,
+            DATE,
+            "ZB0064",
+            "10:50",
+            Darwin {
+                platform: Some("4"),
+                confirmed: true,
+                ..Darwin::default()
+            },
+        )
+        .await;
+        // The timetable's platform, not hidden: `booked`, no tier.
+        timetable(&pool, DATE, "ZB0065", "10:55:00", 0, None, Some("2")).await;
+
+        let mut settings = enabled(&[]);
+        settings.confidence.weak_operators = std::collections::BTreeSet::from(["VT".to_string()]);
+        settings.confidence.weak_crs = std::collections::BTreeSet::new();
+        let (first, text) = board(
+            &router(pool.clone(), settings.clone()),
+            "/stations/ZBA/board?limit=30",
+        )
+        .await;
+        assert!(!text.contains("9Z"), "a hidden platform leaked: {text}");
+        let tier = |uid: &str| {
+            let departure = row(&first, uid);
+            serde_json::json!([
+                departure["platform"],
+                departure["platformStatus"],
+                departure["platformBasis"],
+                departure["platformConfidence"],
+            ])
+        };
+        assert_eq!(
+            tier("ZB0060"),
+            serde_json::json!(["5", "likely", "inbound", "strong"])
+        );
+        assert_eq!(
+            tier("ZB0061"),
+            serde_json::json!(["6", "likely", "inbound", "standard"])
+        );
+        assert_eq!(
+            tier("ZB0062"),
+            serde_json::json!(["3", "likely", "booked", "standard"])
+        );
+        assert_eq!(
+            tier("ZB0063"),
+            serde_json::json!(["3", "likely", "booked", "weak"])
+        );
+        assert_eq!(
+            tier("ZB0064"),
+            serde_json::json!(["4", "confirmed", null, null])
+        );
+        assert_eq!(
+            tier("ZB0065"),
+            serde_json::json!(["2", "booked", null, null])
+        );
+        // The field is always there, `null` when not graded.
+        assert!(
+            row(&first, "ZB0064")
+                .as_object()
+                .unwrap()
+                .contains_key("platformConfidence")
+        );
+
+        // A listed station makes every booked-only prediction weak; the
+        // inbound tiers do not change.
+        settings.confidence.weak_crs = std::collections::BTreeSet::from([CRS.to_string()]);
+        let (second, _) = board(&router(pool, settings), "/stations/ZBA/board?limit=30").await;
+        let confidence = |uid: &str| row(&second, uid)["platformConfidence"].clone();
+        assert_eq!(confidence("ZB0060"), "strong");
+        assert_eq!(confidence("ZB0061"), "standard");
+        assert_eq!(confidence("ZB0062"), "weak");
+        assert_eq!(confidence("ZB0063"), "weak");
     }
 
     /// The reads use the indexes the module docs name: `EXPLAIN` with

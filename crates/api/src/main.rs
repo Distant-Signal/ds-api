@@ -260,6 +260,14 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
             data::station_board::NO_BOOKED_PLATFORM_CRS_ENV,
             Some(&data::station_board::DEFAULT_NO_BOOKED_PLATFORM_CRS.join(",")),
         )
+        .env(
+            data::station_board_confidence::WEAK_OPERATORS_ENV,
+            Some(&data::station_board_confidence::DEFAULT_WEAK_OPERATORS.join(",")),
+        )
+        .env(
+            data::station_board_confidence::WEAK_CRS_ENV,
+            Some(&data::station_board_confidence::DEFAULT_WEAK_CRS.join(",")),
+        )
         .env(api::auth::logout_everywhere::END_SESSION_URL_ENV, None)
         .env(
             data::recently_deleted::RETENTION_DAYS_ENV,
@@ -347,16 +355,23 @@ async fn server_main() -> anyhow::Result<()> {
         data::journey_feasibility::TIGHT_CONNECTIONS_ENV
     );
 
-    // STATION_BOARD_ENABLED (default off) and
-    // STATION_BOARD_NO_BOOKED_PLATFORM_CRS (default VIC,EUS,PAD,KGX,MYB,STP;
-    // a bad code fails startup). See `data::station_board`.
+    // STATION_BOARD_ENABLED (default off),
+    // STATION_BOARD_NO_BOOKED_PLATFORM_CRS (default none) and the
+    // `platformConfidence` lists STATION_BOARD_WEAK_PREDICTION_OPERATORS and
+    // STATION_BOARD_WEAK_PREDICTION_CRS (built-in defaults); a bad code
+    // fails startup. See `data::station_board` and
+    // `data::station_board_confidence`.
     let station_board = data::station_board::init_from_env()?;
     tracing::info!(
         enabled = station_board.enabled,
         no_booked_platform_crs = ?station_board.no_booked_platform_crs,
-        "public station board ({}, {})",
+        weak_prediction_operators = ?station_board.confidence.weak_operators,
+        weak_prediction_crs = ?station_board.confidence.weak_crs,
+        "public station board ({}, {}, {}, {})",
         data::station_board::ENABLED_ENV,
-        data::station_board::NO_BOOKED_PLATFORM_CRS_ENV
+        data::station_board::NO_BOOKED_PLATFORM_CRS_ENV,
+        data::station_board_confidence::WEAK_OPERATORS_ENV,
+        data::station_board_confidence::WEAK_CRS_ENV
     );
 
     let calendar_feed = data::calendar_feed::init_from_env();

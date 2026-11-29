@@ -49,6 +49,7 @@ or as a terminus).
       "platform": "12",
       "platformStatus": "likely",
       "platformBasis": "inbound",
+      "platformConfidence": "strong",
       "status": "delayed",
       "delayMinutes": 3,
       "isCancelled": false,
@@ -108,6 +109,8 @@ gains only `board`):
       "headcode": "1A23",
       "platform": null,
       "platformStatus": "toBeAnnounced",
+      "platformBasis": null,
+      "platformConfidence": null,
       "status": "delayed",
       "delayMinutes": 3,
       "isCancelled": false,
@@ -193,7 +196,12 @@ there and has not moved on (as the train view's `platformBasis` rule 2 reads
 it); stock normally leaves from where it arrived. `booked` is the CIF
 platform.
 
-A client must tolerate a `platformStatus` it does not know. `booked` stays for
+`platformConfidence` grades a `likely` platform (`strong`, `standard` or
+`weak`, below) and is `null` for every other status. It never changes the
+platform, the status or the precedence.
+
+A client must tolerate a `platformStatus` (or `platformConfidence`) it does
+not know. `booked` stays for
 rows where Darwin hides nothing and the station is not listed (below); it was
 shipped before `likely` and keeps its meaning.
 
@@ -251,6 +259,57 @@ The suppression is still honoured in full:
 When the real platform is announced Darwin takes precedence at once, so a
 wrong prediction flips to the announced platform on the next board (the row's
 `platformStatus` changes from `likely`; clients should label, not pin).
+
+### Platform confidence
+
+`platformConfidence` (on departures and arrivals) says how far to trust a
+`likely` platform, from data the row already has: the inbound working's
+platform, the CIF booked platform, the operator and the station. No query is
+added. First match wins:
+
+| `platformBasis` | Condition | `platformConfidence` | Measured hit rate |
+| --- | --- | --- | --- |
+| `inbound` | The CIF booked platform exists and equals the inbound platform | `strong` | 97.6% (n = 6,568) |
+| `inbound` | Booked differs from the inbound (the inbound is shown) | `standard` | inbound 84.2%, booked 6.5% (n = 1,103) |
+| `inbound` | No booked platform to compare | `standard` | |
+| `booked` | The station is in `STATION_BOARD_WEAK_PREDICTION_CRS` or the operator in `STATION_BOARD_WEAK_PREDICTION_OPERATORS` | `weak` | 81% or lower (below) |
+| `booked` | Anything else | `standard` | |
+| any other `platformStatus` | | `null` | |
+
+Platforms are compared after trimming, ignoring ASCII case and otherwise
+exactly (`4` and `4A` differ), as the study below compared them.
+
+**The evidence.** A read-only re-derivation of every public departure at ten
+London termini and three controls (MAN, BHM, LDS) over 2026-11-26 to
+2026-11-28, with the api's own rules, scored against Darwin's final platform
+(12,815 evaluable departures at the termini):
+
+- `inbound` agreeing with `booked`: 97.6% right; disagreeing: the inbound is
+  right 84.2%, booked 6.5%, so the precedence (inbound first) stands.
+- `booked` with no inbound, at the six termini that hide their platforms:
+  EUS 65.9%, STP 66.7%, PAD 71.6%, KGX 74.7%, VIC 80.0%, MYB 80.7%. These
+  are the default `STATION_BOARD_WEAK_PREDICTION_CRS`.
+- `booked` by operator at the termini: Avanti West Coast (`VT`) 61.0%, GWR
+  (`GW`) 64.4%, South Western Railway (`SW`) 73.7%, West Midlands Trains
+  (`LM`) 74.9%, LNER (`GR`) 75.9%, Chiltern (`CH`) 80.7%, Grand Central
+  (`GC`) 33.3% (n = 21). These are the default
+  `STATION_BOARD_WEAK_PREDICTION_OPERATORS`. The next lowest, Gatwick
+  Express 81.5%, East Midlands Railway 83.0% and Heathrow Express 84.0%, are
+  not listed.
+
+**The threshold**: `weak` where the measured hit rate for that basis and
+station or operator was 81% or lower, about one wrong in five or worse. The
+arrivals board has only `booked` predictions (an arrival's platform is not
+predicted from an inbound working) and uses the same lists; the study
+measured departures only.
+
+**Caveats.** The `inbound` rates use the inbound's final arrival platform, a
+best case: a live check of the board as served (one Saturday night, 32 to 45
+rows) scored `likely`/`inbound` at 72% when first shown and 84% just before
+the platform was announced, because before the stock arrives the inbound's
+Darwin platform is a forecast. So `strong` is a relative grade, not a promise:
+keep it labelled as a prediction. The window is three service dates and some
+operator samples are small.
 
 ### What is not predicted: the usual platform
 
@@ -374,9 +433,11 @@ distinct URL once per 20 s), `limit` at 30 and the cheap queries above.
 | Setting | Default | |
 | --- | --- | --- |
 | `STATION_BOARD_ENABLED` | `false` | `404` while off. |
+| `STATION_BOARD_WEAK_PREDICTION_OPERATORS` | `CH,GC,GR,GW,LM,SW,VT` | Comma-separated 2-character ATOC codes whose `booked` predictions are `platformConfidence` `weak` (above). Unset is the default; set and blank means none; a malformed code stops the api at startup. |
+| `STATION_BOARD_WEAK_PREDICTION_CRS` | `EUS,KGX,MYB,PAD,STP,VIC` | Comma-separated 3-letter CRS codes where `booked` predictions are `weak`, with the same rules. |
 | `STATION_BOARD_NO_BOOKED_PLATFORM_CRS` | empty | Comma-separated 3-letter CRS codes whose booked platform is shown only as `likely` (basis `booked`), never as `booked`; set and blank means none; a bad code stops the api at startup. It defaulted to `VIC,EUS,PAD,KGX,MYB,STP` (booked platform withheld) until the owner decision above; kept for emergency use. |
 
-Both are in `--print-config-defaults`. The chart values (ds-deploy) are a later
+All four are in `--print-config-defaults`. The chart values (ds-deploy) are a later
 change, after the image that reads them.
 
 **Rollback**: set `STATION_BOARD_ENABLED=false` (or unset it) and restart the

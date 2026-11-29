@@ -4791,7 +4791,12 @@ platform: string | null, platformStatus: StationBoardPlatformStatus,
 /**
  * What a `likely` platform rests on; `null` for every other status.
  */
-platformBasis: StationBoardPlatformBasis | null, status: StationBoardStatus, delayMinutes: number | null, isCancelled: boolean, cancelReason: string | null, };
+platformBasis: StationBoardPlatformBasis | null, 
+/**
+ * How far to trust a `likely` platform, as on a departure; `null` for
+ * every other status.
+ */
+platformConfidence: StationBoardPlatformConfidence | null, status: StationBoardStatus, delayMinutes: number | null, isCancelled: boolean, cancelReason: string | null, };
 
 /**
  * One row of the board.
@@ -4832,7 +4837,14 @@ platform: string | null, platformStatus: StationBoardPlatformStatus,
  * this service arrives there; `booked`: the timetable's plan); `null`
  * for every other status.
  */
-platformBasis: StationBoardPlatformBasis | null, status: StationBoardStatus, delayMinutes: number | null, isCancelled: boolean, cancelReason: string | null, };
+platformBasis: StationBoardPlatformBasis | null, 
+/**
+ * How far to trust a `likely` platform (`strong`: the inbound working's
+ * platform and the timetable's agree; `weak`: the timetable's alone,
+ * where it is often wrong; `standard`: any other prediction); `null`
+ * for every other status.
+ */
+platformConfidence: StationBoardPlatformConfidence | null, status: StationBoardStatus, delayMinutes: number | null, isCancelled: boolean, cancelReason: string | null, };
 
 /**
  * Which board: the services leaving the station or the ones arriving.
@@ -4843,6 +4855,11 @@ export type StationBoardKind = "departures" | "arrivals";
  * What a `likely` platform rests on.
  */
 export type StationBoardPlatformBasis = "inbound" | "booked";
+
+/**
+ * How far to trust a `likely` platform.
+ */
+export type StationBoardPlatformConfidence = "strong" | "standard" | "weak";
 
 /**
  * What a row's `platform` rests on.
