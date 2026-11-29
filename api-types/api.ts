@@ -4771,6 +4771,11 @@ originCrs: string | null, originName: string | null,
  */
 destinationCrs: string | null, destinationName: string | null, 
 /**
+ * For a loop (circular) working, whose origin is also its destination,
+ * the apex of the loop (see the departures row's `via`); else `null`.
+ */
+via: string | null, 
+/**
  * The train ends its journey at this station.
  */
 terminates: boolean, 
@@ -4805,6 +4810,13 @@ scheduled: string, dayOffset: number,
  * Darwin's actual or forecast time, `HH:MM`; `null` with no live data.
  */
 expected: string | null, expectedDayOffset: number | null, destinationCrs: string | null, destinationName: string | null, 
+/**
+ * For a loop (circular) working, the apex of the loop, e.g. "Hounslow"
+ * for a "London Waterloo" departure from London Waterloo: render
+ * "London Waterloo via Hounslow". Derived from the timetable's calling
+ * pattern; `null` for every other service (and when none can be found).
+ */
+via: string | null, 
 /**
  * ATOC code.
  */

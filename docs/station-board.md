@@ -42,6 +42,7 @@ or as a terminus).
       "expectedDayOffset": 0,
       "destinationCrs": "BRI",
       "destinationName": "Bristol Temple Meads",
+      "via": null,
       "operator": "GW",
       "operatorName": "Great Western Railway",
       "headcode": "1A23",
@@ -100,6 +101,7 @@ gains only `board`):
       "originName": "Bristol Temple Meads",
       "destinationCrs": "PAD",
       "destinationName": "London Paddington",
+      "via": null,
       "terminates": true,
       "operator": "GW",
       "operatorName": "Great Western Railway",
@@ -134,6 +136,34 @@ gains only `board`):
 - `status`, `delayMinutes`, `platform` and `platformStatus` use the values
   below, read from Darwin's arrival (`arrival_at`, `arrival_et`,
   "delayed, time unknown" for the arrival) and the booked arrival.
+
+### `via`: loop (circular) workings
+
+Every row has a `via` (`string | null`), `null` for almost every row. A loop
+working's destination is the station it left, so "London Waterloo" on
+London Waterloo's own board reads oddly; `via` names the apex of the loop
+for the client to show as "London Waterloo via Hounslow":
+
+- **Departures**: set when `destinationCrs` is the board's own station.
+- **Arrivals**: set when `originCrs` equals `destinationCrs`.
+
+It is derived from the timetable's calling pattern, not a published "via
+text" (see below): the public stop (a call a passenger can board or alight
+at; passes and the origin and end do not count, nor a stop at the loop's own
+station or with no CRS) whose booked time is nearest the middle of the
+journey between the origin's departure and the end's arrival, the earlier
+stop on a tie. `via` is the stop's station name, as `destinationName` is.
+It is `null` when the train has no such stop. Show it as the plain
+"via {name}" after the destination, and tolerate `null`.
+
+Why not Darwin's or LDBWS's via: the Push Port schedule carries no `via` on
+its locations (`darwin_calls` has none); LDBWS's `destination[].via` is
+returned by the board, but the LDBWS poller keeps only its `crs` and it
+exists only for the sampled stations (and `station_samples` keeps just the
+latest board). A published via would need ingest and schema changes
+(poller-ldbws, ds-core) and would not cover other stations, so it is not
+used. The derived apex is a stand-in that can differ from a railway-curated
+via (for example when two loops are near-equal).
 
 ### `status`
 
@@ -276,7 +306,14 @@ arrivals board's differences follow):
    latest arrival per working). At most three statements, each a key lookup
    over at most `limit` keys.
 
-A DB test runs `EXPLAIN` on the Darwin, booked-platform, turnaround and TIPLOC reads with
+6. **Loop workings' `via`**, only for the rows kept (after the cut to `limit`)
+   that are loops, and only when there are any: one statement,
+   `schedule_calling_points_full` by `(service_date, uid)` (its primary key,
+   all of each loop's calling points, ordered by `seq`) with `tiploc_crs` by its
+   primary key for each point's CRS; the names join the one names read. At most
+   `limit` keys, no per-row query.
+
+A DB test runs `EXPLAIN` on the Darwin, booked-platform, turnaround, loop-calls and TIPLOC reads with
 sequential scans disabled and asserts the indexes above (`schedule_turnarounds_pkey` for the turnaround read, and no sequential
 scan of `darwin_calls` or `darwin_services`).
 

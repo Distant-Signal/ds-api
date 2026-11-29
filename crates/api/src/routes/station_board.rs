@@ -109,6 +109,11 @@ pub(crate) struct StationBoardDepartureJson {
     expected_day_offset: Option<u32>,
     destination_crs: Option<String>,
     destination_name: Option<String>,
+    /// For a loop (circular) working, the apex of the loop, e.g. "Hounslow"
+    /// for a "London Waterloo" departure from London Waterloo: render
+    /// "London Waterloo via Hounslow". Derived from the timetable's calling
+    /// pattern; `null` for every other service (and when none can be found).
+    via: Option<String>,
     /// ATOC code.
     operator: Option<String>,
     operator_name: Option<String>,
@@ -152,6 +157,9 @@ pub(crate) struct StationBoardArrivalJson {
     /// terminates here.
     destination_crs: Option<String>,
     destination_name: Option<String>,
+    /// For a loop (circular) working, whose origin is also its destination,
+    /// the apex of the loop (see the departures row's `via`); else `null`.
+    via: Option<String>,
     /// The train ends its journey at this station.
     terminates: bool,
     /// ATOC code.
@@ -663,6 +671,19 @@ async fn has_arrival_timetable(
 
 /// The board for `query`, or `None` when the station has no timetable data
 /// for the day (a `404`).
+/// A loop (circular or terminating-back) working, whose destination reads
+/// oddly: on the departures board a train bound for the station itself, on
+/// the arrivals board one whose origin is its destination.
+fn is_loop(row: &BoardRow, kind: BoardKind, station: &str) -> bool {
+    match kind {
+        BoardKind::Departures => row.destination_crs.eq_ignore_ascii_case(station),
+        BoardKind::Arrivals => row
+            .origin_crs
+            .as_deref()
+            .is_some_and(|origin| origin.eq_ignore_ascii_case(&row.destination_crs)),
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one linear pipeline: read, match, resolve, cut, name"
@@ -792,6 +813,7 @@ async fn build_board(
                 destination_crs: Some(row.destination_crs.clone())
                     .filter(|crs| queries::is_bookable_crs(crs)),
                 destination_name: None,
+                via: None,
                 operator: row.operator.clone(),
                 operator_name: None,
                 headcode: row.headcode.clone(),
@@ -811,8 +833,24 @@ async fn build_board(
         ));
     }
 
+    // The loop (circular) workings among the rows kept: one batched read of
+    // their calling patterns.
+    let loop_trains: Vec<(String, NaiveDate, String)> = kept
+        .iter()
+        .map(|(i, _)| &rows[*i])
+        .filter(|row| is_loop(row, kind, &station))
+        .map(|row| {
+            (
+                row.uid.clone(),
+                row.service_date,
+                row.destination_crs.clone(),
+            )
+        })
+        .collect();
+    let vias = station_board::loop_vias(pool, &loop_trains).await?;
     let mut codes: Vec<String> = vec![station.clone()];
     codes.extend(kept.iter().map(|(i, _)| rows[*i].destination_crs.clone()));
+    codes.extend(vias.values().cloned());
     codes.extend(kept.iter().filter_map(|(i, _)| rows[*i].origin_crs.clone()));
     let names = queries::station_names_for_crs_batch(pool, &codes).await?;
     let mut operators: Vec<String> = kept
@@ -827,6 +865,10 @@ async fn build_board(
         .map(|(index, mut departure)| {
             departure.destination_name = names
                 .get(&rows[index].destination_crs.to_uppercase())
+                .cloned();
+            departure.via = vias
+                .get(&(rows[index].uid.clone(), rows[index].service_date))
+                .and_then(|crs| names.get(&crs.to_uppercase()))
                 .cloned();
             departure.operator_name = departure
                 .operator
@@ -893,6 +935,7 @@ impl StationBoardArrivalJson {
             origin_name,
             destination_crs: row.destination_crs,
             destination_name: row.destination_name,
+            via: row.via,
             terminates,
             operator: row.operator,
             operator_name: row.operator_name,
@@ -2637,6 +2680,139 @@ mod db_tests {
         assert_eq!(booked["platformBasis"], Value::Null);
     }
 
+    /// A loop working from `ZLP` back to `ZLP` (10:30 to 11:30), its calling
+    /// pattern in `schedule_calling_points_full` and the stations' names.
+    async fn seed_loop(pool: &PgPool) {
+        for (crs, name) in [("ZLP", "Zed Loop"), ("ZLB", "Zed Bee"), ("ZLD", "Zed Dee")] {
+            sqlx::query("INSERT INTO stations (crs, name) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                .bind(crs)
+                .bind(name)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        // (seq, tiploc, crs, kind, arrival, departure, public stop)
+        let pattern = [
+            (
+                0_i16,
+                "ZLPT",
+                "ZLP",
+                "origin",
+                None,
+                Some("10:30:00"),
+                false,
+            ),
+            (
+                1,
+                "ZLBT",
+                "ZLB",
+                "intermediate",
+                Some("10:40:00"),
+                Some("10:41:00"),
+                true,
+            ),
+            (
+                2,
+                "ZLCT",
+                "ZLC",
+                "intermediate",
+                Some("11:00:00"),
+                Some("11:00:00"),
+                false,
+            ),
+            (
+                3,
+                "ZLDT",
+                "ZLD",
+                "intermediate",
+                Some("11:05:00"),
+                Some("11:06:00"),
+                true,
+            ),
+            (
+                4,
+                "ZLET",
+                "ZLE",
+                "intermediate",
+                Some("11:20:00"),
+                Some("11:21:00"),
+                true,
+            ),
+            (5, "ZLPT", "ZLP", "terminate", Some("11:30:00"), None, false),
+        ];
+        for (seq, tiploc, crs, kind, arrival, departure, public) in pattern {
+            sqlx::query(
+                "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+                 VALUES ($1, $2, 'x', $3, 1) ON CONFLICT DO NOTHING",
+            )
+            .bind(tiploc)
+            .bind(crs)
+            .bind(format!("9{seq}{crs}"))
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO schedule_calling_points_full \
+                    (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, \
+                     day_offset, can_board, can_alight) \
+                 VALUES ($1, 'ZL0001', $2, $3, $4, $5, $6, 0, $7, $7)",
+            )
+            .bind(date(DATE))
+            .bind(seq)
+            .bind(tiploc)
+            .bind(kind)
+            .bind(arrival.map(time))
+            .bind(departure.map(time))
+            .bind(public)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        // The loop's timetable row (it starts and ends at ZLP), and an
+        // ordinary train from ZLP to ZBB.
+        sqlx::query(
+            "INSERT INTO schedule_destination_departures \
+                (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                 true_origin_crs, public_departure, operator_atoc, destination_arrival, \
+                 public_destination_arrival) \
+             VALUES ($1, 'ZLP', '10:30:00', 'ZL0001', 'ZLP', 'ZLP', '10:30:00', 'ZQ', \
+                     '11:30:00', '11:30:00'), \
+                    ($1, 'ZBB', '10:35:00', 'ZL0002', 'ZLP', 'ZLP', '10:35:00', 'ZQ', \
+                     '11:35:00', '11:35:00')",
+        )
+        .bind(date(DATE))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_loop_working_has_a_via_and_no_other_row_does(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        seed_loop(&pool).await;
+        let router = router(pool, enabled(&[]));
+
+        // Departures: bound for the station itself. The stop nearest the
+        // middle (11:00) is the pass at ZLC, which is not public, so ZLD.
+        let (departures_board, body) = board(&router, "/stations/ZLP/board").await;
+        let looped = row(&departures_board, "ZL0001");
+        assert_eq!(looped["destinationCrs"], "ZLP");
+        assert_eq!(looped["destinationName"], "Zed Loop");
+        assert_eq!(looped["via"], "Zed Dee", "{body}");
+        // Every row carries `via`; an ordinary service has none.
+        assert!(row(&departures_board, "ZL0002")["via"].is_null(), "{body}");
+        assert!(row(&departures_board, "ZL0002").get("via").is_some());
+
+        // Arrivals: origin equals destination.
+        let (arrivals_board, body) = board(&router, "/stations/ZLP/board?board=arrivals").await;
+        let looped = arrival(&arrivals_board, "ZL0001");
+        assert_eq!(looped["originCrs"], "ZLP");
+        assert_eq!(looped["destinationCrs"], "ZLP");
+        assert_eq!(looped["terminates"], true);
+        assert_eq!(looped["via"], "Zed Dee", "{body}");
+    }
+
     /// The reads use the indexes the module docs name: `EXPLAIN` with
     /// sequential scans disabled, so a predicate that could not use an index
     /// would show a `Seq Scan` on the big tables.
@@ -2689,6 +2865,20 @@ mod db_tests {
         assert!(
             turnaround_plan.contains("schedule_turnarounds_pkey"),
             "{turnaround_plan}"
+        );
+
+        let loop_sql = station_board::LOOP_CALLS_SQL
+            .replace("$1", "ARRAY['ZB0001']")
+            .replace("$2", "ARRAY['2099-11-04']");
+        let loop_plan = plan(&pool, &loop_sql).await;
+        assert!(
+            loop_plan.contains("schedule_calling_points_full_pkey"),
+            "{loop_plan}"
+        );
+        assert!(loop_plan.contains("tiploc_crs_pkey"), "{loop_plan}");
+        assert!(
+            !loop_plan.contains("Seq Scan on schedule_calling_points_full"),
+            "{loop_plan}"
         );
 
         let tiploc_plan = plan(&pool, &TIPLOCS_SQL.replace("$1", "'ZBA'")).await;

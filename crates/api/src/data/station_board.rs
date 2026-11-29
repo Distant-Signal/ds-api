@@ -743,6 +743,127 @@ pub async fn inbound_platforms(
     Ok(out)
 }
 
+/// The calling pattern of each train, in stopping order, for the loop
+/// services' `via` ([`loop_via`]): `schedule_calling_points_full`'s primary
+/// key, with each point's CRS from `tiploc_crs`' primary key. Read only for
+/// the loop rows on the board.
+pub const LOOP_CALLS_SQL: &str = "\
+SELECT p.uid, p.service_date, p.seq, p.kind, t.crs, p.booked_arrival, p.booked_departure, \
+       p.public_arrival, p.public_departure, p.day_offset, p.can_board, p.can_alight \
+FROM UNNEST($1::text[], $2::date[]) AS k(uid, service_date) \
+JOIN schedule_calling_points_full p ON p.service_date = k.service_date AND p.uid = k.uid \
+LEFT JOIN tiploc_crs t ON t.tiploc = p.tiploc \
+ORDER BY p.uid, p.service_date, p.seq";
+
+/// One calling point of a train, as [`loop_via`] reads it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct LoopCall {
+    pub uid: String,
+    pub service_date: NaiveDate,
+    pub seq: i16,
+    pub kind: String,
+    pub crs: Option<String>,
+    pub booked_arrival: Option<NaiveTime>,
+    pub booked_departure: Option<NaiveTime>,
+    pub public_arrival: Option<NaiveTime>,
+    pub public_departure: Option<NaiveTime>,
+    pub day_offset: i16,
+    pub can_board: Option<bool>,
+    pub can_alight: Option<bool>,
+}
+
+impl LoopCall {
+    /// Minutes from the service date's midnight to the call's departure,
+    /// else its arrival (the booked time; a stop's own day offset).
+    fn minute(&self, arrival_first: bool) -> Option<i32> {
+        let pick = |public: Option<NaiveTime>, booked: Option<NaiveTime>| public.or(booked);
+        let departure = pick(self.public_departure, self.booked_departure);
+        let arrival = pick(self.public_arrival, self.booked_arrival);
+        let time = if arrival_first {
+            arrival.or(departure)
+        } else {
+            departure.or(arrival)
+        }?;
+        let minutes = i32::try_from(time.hour() * 60 + time.minute()).ok()?;
+        Some(i32::from(self.day_offset) * 1440 + minutes)
+    }
+
+    /// A passenger can board or alight here. A row published before the
+    /// flags existed (both `NULL`) counts as a stop when it has a time.
+    fn is_public_stop(&self) -> bool {
+        match (self.can_board, self.can_alight) {
+            (None, None) => self.minute(false).is_some(),
+            (board, alight) => board.unwrap_or(false) || alight.unwrap_or(false),
+        }
+    }
+}
+
+/// The `via` CRS of a loop (circular) working: the public stop nearest the
+/// middle of its journey by booked time, the apex of the loop ("via
+/// Hounslow" for a Waterloo to Waterloo working round the Hounslow loop).
+///
+/// `calls` are one train's calling points in stopping order. Only public
+/// stops between the origin and the end count, never one at `exclude` (the
+/// loop's own station, whose name the row already shows) and never one with
+/// no CRS. A tie goes to the earlier stop. `None` when the train has no
+/// such stop or no usable times.
+#[must_use]
+pub fn loop_via(calls: &[LoopCall], exclude: &str) -> Option<String> {
+    let start = calls.first()?.minute(false)?;
+    let end = calls.last()?.minute(true)?;
+    if end <= start {
+        return None;
+    }
+    let middle_twice = start + end;
+    calls
+        .iter()
+        .skip(1)
+        .take(calls.len().saturating_sub(2))
+        .filter(|call| call.kind == "intermediate" && call.is_public_stop())
+        .filter_map(|call| {
+            let crs = call.crs.as_deref().filter(|crs| {
+                crate::data::queries::is_bookable_crs(crs) && !crs.eq_ignore_ascii_case(exclude)
+            })?;
+            let minute = call.minute(false)?;
+            Some(((2 * minute - middle_twice).abs(), call.seq, crs))
+        })
+        .min_by_key(|(distance, seq, _)| (*distance, *seq))
+        .map(|(_, _, crs)| crs.to_ascii_uppercase())
+}
+
+/// The `via` CRS of each loop train, one batched read ([`LOOP_CALLS_SQL`]) over
+/// at most the board's rows. `exclude` is each train's own end station.
+pub async fn loop_vias(
+    pool: &PgPool,
+    trains: &[(String, NaiveDate, String)],
+) -> Result<HashMap<(String, NaiveDate), String>> {
+    if trains.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let uids: Vec<&str> = trains.iter().map(|(uid, _, _)| uid.as_str()).collect();
+    let dates: Vec<NaiveDate> = trains.iter().map(|(_, date, _)| *date).collect();
+    let rows: Vec<LoopCall> = sqlx::query_as(LOOP_CALLS_SQL)
+        .bind(&uids)
+        .bind(&dates)
+        .fetch_all(pool)
+        .await?;
+    let mut by_train: HashMap<(String, NaiveDate), Vec<LoopCall>> = HashMap::new();
+    for row in rows {
+        by_train
+            .entry((row.uid.clone(), row.service_date))
+            .or_default()
+            .push(row);
+    }
+    let mut out = HashMap::new();
+    for (uid, date, exclude) in trains {
+        let key = (uid.clone(), *date);
+        if let Some(via) = by_train.get(&key).and_then(|c| loop_via(c, exclude)) {
+            out.insert(key, via);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +875,86 @@ mod tests {
             hidden,
             cancelled: false,
         }
+    }
+
+    fn stop(seq: i16, kind: &str, crs: &str, at: &str, public: bool) -> LoopCall {
+        let time = NaiveTime::parse_from_str(at, "%H:%M").unwrap();
+        LoopCall {
+            uid: "L00001".into(),
+            service_date: NaiveDate::from_ymd_opt(2026, 11, 28).unwrap(),
+            seq,
+            kind: kind.into(),
+            crs: (!crs.is_empty()).then(|| crs.to_string()),
+            booked_arrival: Some(time),
+            booked_departure: Some(time),
+            public_arrival: None,
+            public_departure: None,
+            day_offset: 0,
+            can_board: Some(public),
+            can_alight: Some(public),
+        }
+    }
+
+    #[test]
+    fn a_loops_via_is_the_public_stop_nearest_the_middle_of_its_journey() {
+        let calls = [
+            stop(0, "origin", "WAT", "10:00", true),
+            stop(1, "intermediate", "CLJ", "10:10", true),
+            stop(2, "intermediate", "RIC", "10:25", true),
+            stop(3, "intermediate", "HOU", "10:35", true),
+            stop(4, "intermediate", "TWI", "10:50", true),
+            stop(5, "terminate", "WAT", "11:10", true),
+        ];
+        // Middle 10:35.
+        assert_eq!(loop_via(&calls, "WAT").as_deref(), Some("HOU"));
+    }
+
+    #[test]
+    fn a_via_is_never_a_pass_the_loops_own_station_or_an_unknown_stop() {
+        let calls = [
+            stop(0, "origin", "WAT", "10:00", true),
+            stop(1, "intermediate", "AAA", "10:20", true),
+            stop(2, "intermediate", "PAS", "10:30", false),
+            stop(3, "intermediate", "WAT", "10:30", true),
+            stop(4, "intermediate", "", "10:30", true),
+            stop(5, "terminate", "WAT", "11:00", true),
+        ];
+        assert_eq!(loop_via(&calls, "WAT").as_deref(), Some("AAA"));
+    }
+
+    #[test]
+    fn a_tie_goes_to_the_earlier_stop_and_no_stop_is_no_via() {
+        let tie = [
+            stop(0, "origin", "WAT", "10:00", true),
+            stop(1, "intermediate", "AAA", "10:10", true),
+            stop(2, "intermediate", "BBB", "10:20", true),
+            stop(3, "terminate", "WAT", "10:30", true),
+        ];
+        assert_eq!(loop_via(&tie, "WAT").as_deref(), Some("AAA"));
+        let none = [
+            stop(0, "origin", "WAT", "10:00", true),
+            stop(1, "terminate", "WAT", "10:30", true),
+        ];
+        assert_eq!(loop_via(&none, "WAT"), None);
+        assert_eq!(loop_via(&[], "WAT"), None);
+        // No time passes between the ends: nothing to take a middle of.
+        let flat = [
+            stop(0, "origin", "WAT", "10:00", true),
+            stop(1, "intermediate", "AAA", "10:00", true),
+            stop(2, "terminate", "WAT", "10:00", true),
+        ];
+        assert_eq!(loop_via(&flat, "WAT"), None);
+    }
+
+    #[test]
+    fn a_row_with_no_flags_is_a_stop_when_it_has_a_time() {
+        let mut old = stop(1, "intermediate", "AAA", "10:10", true);
+        old.can_board = None;
+        old.can_alight = None;
+        assert!(old.is_public_stop());
+        old.booked_arrival = None;
+        old.booked_departure = None;
+        assert!(!old.is_public_stop());
     }
 
     use BoardPlatformBasis::{Booked as ByBooking, Inbound};
