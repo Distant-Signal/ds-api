@@ -2476,6 +2476,7 @@ mod db_tests {
             pass_through: Vec::new(),
             crs_aliases: std::collections::BTreeMap::new(),
             trunk_for: Vec::new(),
+            opens: None,
         };
 
         let router = test_router(test_app(pool.clone(), vec![catalogue_line]));
@@ -2528,6 +2529,7 @@ mod db_tests {
             pass_through: Vec::new(),
             crs_aliases: std::collections::BTreeMap::new(),
             trunk_for: Vec::new(),
+            opens: None,
         }
     }
 
