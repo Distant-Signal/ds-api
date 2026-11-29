@@ -48,7 +48,10 @@
 //! and its rows join on them.
 //!
 //! Only the response side. Numeric ids are still accepted in paths and
-//! bodies (stage 3, counted by `distant_signal_legacy_id_requests_total`).
+//! bodies (counted by `distant_signal_legacy_id_requests_total`) unless
+//! stage 3 is on: [`RejectNumericIds`] (`API_REJECT_NUMERIC_IDS`, off by
+//! default) refuses them (see `data::public_id`), still counting each
+//! attempt.
 //!
 //! The mode is visible as `distant_signal_api_serve_numeric_ids{mode}` (1 on
 //! the current mode's series, 0 on the other), the rewritten responses as
@@ -145,6 +148,46 @@ impl NumericIds {
             )
             .increment(0);
         }
+    }
+}
+
+/// The environment variable behind [`RejectNumericIds`] (chart
+/// `api.extraEnv`).
+pub const REJECT_NUMERIC_IDS_ENV: &str = "API_REJECT_NUMERIC_IDS";
+
+const REJECT_METRIC: &str = "api_reject_numeric_ids";
+
+/// Stage 3 of the opaque ids: whether a numeric id in a path, query or body
+/// is refused. Independent of [`NumericIds`] (the response side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RejectNumericIds(pub bool);
+
+impl RejectNumericIds {
+    /// [`REJECT_NUMERIC_IDS_ENV`] from the environment.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::parse(std::env::var(REJECT_NUMERIC_IDS_ENV).ok().as_deref())
+    }
+
+    /// Unset, empty or `false` (any case) is off; `true` is on. Anything
+    /// else is an error, so a typo cannot silently leave it off.
+    pub fn parse(value: Option<&str>) -> anyhow::Result<Self> {
+        match value.map(str::trim) {
+            None | Some("") => Ok(Self(false)),
+            Some(v) if v.eq_ignore_ascii_case("false") => Ok(Self(false)),
+            Some(v) if v.eq_ignore_ascii_case("true") => Ok(Self(true)),
+            Some(v) => bail!("{REJECT_NUMERIC_IDS_ENV} must be true or false, got {v:?}"),
+        }
+    }
+
+    /// Applies the setting (process-wide) and sets
+    /// `distant_signal_api_reject_numeric_ids` to 1 or 0.
+    pub fn apply(self) {
+        crate::data::public_id::set_reject_numeric(self.0);
+        metrics::gauge!(ds_runtime::metrics::metric_name(REJECT_METRIC)).set(if self.0 {
+            1.0
+        } else {
+            0.0
+        });
     }
 }
 
@@ -370,6 +413,29 @@ mod tests {
         assert_eq!(NumericIds::default(), NumericIds::Served);
         assert_eq!(NumericIds::Served.mode(), "served");
         assert_eq!(NumericIds::Withheld.mode(), "withheld");
+    }
+
+    #[test]
+    fn the_reject_flag_defaults_to_off_and_a_typo_is_an_error() {
+        assert_eq!(
+            RejectNumericIds::parse(None).unwrap(),
+            RejectNumericIds(false)
+        );
+        assert_eq!(
+            RejectNumericIds::parse(Some("")).unwrap(),
+            RejectNumericIds(false)
+        );
+        assert_eq!(
+            RejectNumericIds::parse(Some("False")).unwrap(),
+            RejectNumericIds(false)
+        );
+        assert_eq!(
+            RejectNumericIds::parse(Some(" TRUE ")).unwrap(),
+            RejectNumericIds(true)
+        );
+        assert!(RejectNumericIds::parse(Some("on")).is_err());
+        assert!(RejectNumericIds::parse(Some("1")).is_err());
+        assert_eq!(RejectNumericIds::default(), RejectNumericIds(false));
     }
 
     #[test]

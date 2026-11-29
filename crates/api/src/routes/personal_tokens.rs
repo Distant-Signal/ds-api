@@ -333,7 +333,17 @@ async fn revoke_one(
         return cross_site();
     }
     // Either form: the number or the `k_` id. Anything else names no token,
-    // which is a 204 as an unknown number is.
+    // which is a 204 as an unknown number is. With stage 3 on
+    // (`API_REJECT_NUMERIC_IDS`) a number is refused with a 400 instead, so
+    // a client that still sends one is told rather than left believing the
+    // token was revoked.
+    if TokenRef::refuses_numeric(&id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &TokenRef::expected(),
+        );
+    }
     let Some(reference) = TokenRef::parse(&id) else {
         return StatusCode::NO_CONTENT.into_response();
     };
