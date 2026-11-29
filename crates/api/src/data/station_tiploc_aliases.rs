@@ -21,6 +21,11 @@
 //! matched every call, so the list is these three rows and nothing else.
 //! `schedule-reference`'s STANOX tie-breaks record the same pairs for
 //! TRUST.
+//!
+//! This list is only for that Darwin-versus-CIF TIPLOC mismatch (and, as a
+//! fallback, the STANOX CRS pairs). Which CRS codes are one station, and
+//! which sub-stations a board covers, is `station_crs_groups`
+//! ([`crate::data::crs_groups`]).
 
 /// One station: its public CRS, the TIPLOC the timetable books it at, the
 /// TIPLOC Darwin reports the same calls at and the CRS that TIPLOC's STANOX
@@ -58,18 +63,20 @@ pub fn same_calls(a: &str, b: &str) -> bool {
         })
 }
 
-/// Whether CRS codes `a` and `b` name the same station for TRUST: equal
-/// (any case), or a public CRS and the CRS its STANOX resolves to (`STP`
-/// and `SPX`). A TRUST arrival at these stations is stamped with the
-/// STANOX's CRS, never the public one the timetable and the board use.
+/// Whether CRS codes `a` and `b` are a public CRS and the CRS its STANOX
+/// resolves to (`STP` and `SPX`), either way round, any case. This is the
+/// pre-`station_crs_groups` rule for a TRUST arrival, stamped with the
+/// STANOX's CRS and never the public one the timetable and the board use;
+/// [`crate::data::crs_groups::same_station`] ORs it with the groups' own
+/// answer, so an empty groups table behaves as the api always did. With the
+/// table loaded it adds nothing (every pair here is in one group).
 #[must_use]
-pub fn same_station_crs(a: &str, b: &str) -> bool {
+pub fn stanox_crs_pair(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim(), b.trim());
-    a.eq_ignore_ascii_case(b)
-        || ALIASES.iter().any(|&(public, _, _, stanox)| {
-            (a.eq_ignore_ascii_case(public) && b.eq_ignore_ascii_case(stanox))
-                || (a.eq_ignore_ascii_case(stanox) && b.eq_ignore_ascii_case(public))
-        })
+    ALIASES.iter().any(|&(public, _, _, stanox)| {
+        (a.eq_ignore_ascii_case(public) && b.eq_ignore_ascii_case(stanox))
+            || (a.eq_ignore_ascii_case(stanox) && b.eq_ignore_ascii_case(public))
+    })
 }
 
 #[cfg(test)]
@@ -124,14 +131,14 @@ mod tests {
     }
 
     #[test]
-    fn a_public_crs_and_its_stanox_crs_are_the_same_station() {
-        assert!(same_station_crs("STP", "SPX"));
-        assert!(same_station_crs(" spx", "STP"));
-        assert!(same_station_crs("SFA", "SDI"));
-        assert!(same_station_crs("EBD", "EBF"));
-        assert!(same_station_crs("EUS", "eus"));
-        assert!(!same_station_crs("STP", "SDI"));
-        assert!(!same_station_crs("EUS", "SPX"));
-        assert!(!same_station_crs("SPX", "SDI"));
+    fn a_public_crs_and_its_stanox_crs_are_a_pair() {
+        assert!(stanox_crs_pair("STP", "SPX"));
+        assert!(stanox_crs_pair(" spx", "STP"));
+        assert!(stanox_crs_pair("SFA", "SDI"));
+        assert!(stanox_crs_pair("EBD", "EBF"));
+        assert!(!stanox_crs_pair("EUS", "eus"));
+        assert!(!stanox_crs_pair("STP", "SDI"));
+        assert!(!stanox_crs_pair("EUS", "SPX"));
+        assert!(!stanox_crs_pair("SPX", "SDI"));
     }
 }

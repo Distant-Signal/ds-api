@@ -22,7 +22,9 @@ use axum::http::StatusCode;
 use sqlx::PgPool;
 
 use crate::data::station_groups::StationChoice;
-use crate::data::stop_filters::{SearchStopFilter, StopFilters, tiplocs_for_codes};
+use crate::data::stop_filters::{
+    SearchStopFilter, StopFilters, tiplocs_for_codes, tiplocs_for_codes_in,
+};
 use crate::routes::trips::{MAX_VIAS, parse_ordered_choices, parse_station_list};
 
 /// Cap on `calls_at` and on `via`: the planner's via cap. Each entry is one
@@ -252,7 +254,9 @@ impl ParsedStopFilters {
         .collect::<HashSet<String>>()
         .into_iter()
         .collect();
-        let found = tiplocs_for_codes(pool, &all)
+        // A platform group's code (`STP`) covers every member's TIPLOCs
+        // (`station_crs_groups`); a member's (`SPL`) only its own.
+        let found = tiplocs_for_codes_in(pool, &crate::data::crs_groups::current(), &all)
             .await
             .map_err(super::internal_error)?;
         let tiplocs = |name: &str,

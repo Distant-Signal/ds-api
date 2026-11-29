@@ -28,7 +28,7 @@ an empty `departures` (and `arrivals`) list when it is a *known station*: it
 has a `stations` row (primary key) or a `tiploc_crs` row
 (`tiploc_crs_crs_idx`), one `EXISTS` probe of each. That is a station closed
 for engineering works, or one with nothing running on the date. Any other
-code (a typo, a platform pseudo-CRS such as `RDZ`) has no board and answers
+code (a typo, a platform pseudo-CRS with no `tiploc_crs` row) has no board and answers
 `404`. The timetable alone cannot tell the two apart for a day with no rows,
 and no index leads with the CRS across dates, hence the reference tables.
 
@@ -74,6 +74,11 @@ and no index leads with the CRS across dates, hence the reference tables.
 }
 ```
 
+- `stationCrs` (every row) is the CRS of the station the call is at: the
+  board's own CRS, or on a platform group's board the member the train calls
+  at (see "Platform groups" below). `stationLabel` is `string | null`.
+- `parentCrs` (absent unless `crs` is a member of a platform group) is the
+  group's public CRS.
 - `board` echoes which board this is.
 - `hasMore` is `true` when more rows are on the board, in the window asked
   for, after the `limit` rows served (the build keeps looking for one row past
@@ -227,6 +232,49 @@ A client must tolerate a `platformStatus` (or `platformConfidence`) it does
 not know. `booked` stays for
 rows where Darwin hides nothing and the station is not listed (below); it was
 shipped before `likely` and keeps its meaning.
+
+## Platform groups (`station_crs_groups`)
+
+Some stations have platform sets with their own CRS, TIPLOCs and timetable
+rows: St Pancras `STP` over Thameslink's `SPL` and the international
+platforms' `SPX`; Paddington `PAD` over the Elizabeth line's `PDX`; Reading
+`RDG` over `RDZ`; and so on. ds-core's `station_crs_groups` table (v0.19.0)
+lists each group's public CRS and members. The api reads it at startup and
+every five minutes (`data::crs_groups`).
+
+- **A group's board** (`STP`, `PAD`...) is the calls at every member,
+  merged on one clock and cut to `limit` together, with no call twice. Each
+  member is read on its own (an ordered range of
+  `schedule_destination_departures_calling_point_idx`, as ever, then merged
+  in memory: one `origin_crs = ANY` read would have to sort the whole day's
+  rows to order them); the Darwin, booked-platform and turnaround reads take
+  all the members' TIPLOCs together (`tiploc_crs_crs_idx`) and, for `STP`,
+  `SFA` and `EBD`, still add the Darwin-side TIPLOC (`STPANCI`...) the CIF
+  and Darwin disagree on (`data::station_tiploc_aliases`, a different
+  concept from the groups). Eurostar's calls at `SPX` are on the `STP` board
+  too: with no Darwin data they are `booked`, as any call Darwin does not
+  carry.
+- **`stationCrs` and `stationLabel`** say which member a row is at. The label
+  is derived from the member's name, never from a list of stations: a marker
+  word in its CORPUS name (`HL` or `HIGH LEVEL`: "High level"; `LL` or `LOW
+  LEVEL`: "Low level"; `CROSSRAIL`: "Crossrail platforms"), else a bracketed
+  word of its station name (`London St Pancras (Eurostar)`: "Eurostar").
+  A group's own calls have `stationLabel` `null`, and so does a member whose
+  names do not tell it apart (production, 2026-11-29: `SPL`, `SDI`, `EBF`,
+  `HII`, `RDZ`): show `stationCrs`, or nothing.
+- **A member's board** (`SPL`, `PDX`...) is as it always was, that member's
+  calls alone, and carries `parentCrs`: the group's public CRS, for a link to
+  the group's board. A member must still be a known station for its board to
+  answer (it has `tiploc_crs` rows).
+- Per-row decisions (the no-booked-platform and weak-prediction lists)
+  use the member the call is at, so a row reads the same on either board.
+- **Empty table or unreadable table**: no groups; every board is as it was
+  before the table and carries no `parentCrs`. The api logs a warning.
+- Arrivals board: the members' arrivals, the same way (calls and termini,
+  per member).
+- The station search finds a member's code (`SPL`, `PDX`) as the group's
+  station, first; stop filters (`calls_at`, `via`, `avoid`...) of a group's
+  code cover every member's TIPLOCs (docs/api-changelog.md).
 
 ## Platform precedence
 

@@ -37,6 +37,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
+use crate::data::crs_groups;
 use crate::data::platform_confirmation::{
     EARLY_ARRIVAL_SLACK, LATE_ARRIVAL_LIMIT, PreviousWorkingArrival, previous_working_arrivals,
 };
@@ -46,6 +47,7 @@ use anyhow::{Result, bail};
 use chrono::{NaiveDate, NaiveTime, Timelike};
 use common::StationDeparture;
 use ds_store::darwin::DarwinCall;
+use ds_store::station_groups::StationGroups;
 use serde::Serialize;
 use sqlx::PgPool;
 
@@ -541,7 +543,7 @@ pub async fn station_is_known(pool: &PgPool, crs: &str) -> Result<bool> {
 }
 
 /// The TIPLOCs of `crs` (`tiploc_crs_crs_idx`).
-pub const TIPLOCS_SQL: &str = "SELECT tiploc FROM tiploc_crs WHERE UPPER(crs) = $1";
+pub const TIPLOCS_SQL: &str = "SELECT tiploc FROM tiploc_crs WHERE UPPER(crs) = ANY($1)";
 
 /// The Push Port locations at the station's TIPLOCs for each
 /// `(uid, ssd)`: the live service Darwin heard of last and only the
@@ -576,14 +578,22 @@ FROM UNNEST($1::text[], $2::date[]) AS k(uid, service_date) \
 JOIN schedule_calling_points_full p ON p.service_date = k.service_date AND p.uid = k.uid \
 WHERE p.tiploc = ANY($3::text[])";
 
-/// The TIPLOCs of `crs`, with the TIPLOCs Darwin reports its calls at
-/// where they differ ([`station_tiploc_aliases`]).
-pub async fn tiplocs_for_crs(pool: &PgPool, crs: &str) -> Result<Vec<String>> {
-    let tiplocs: Vec<String> = sqlx::query_scalar(TIPLOCS_SQL)
-        .bind(crs.trim().to_ascii_uppercase())
+/// The TIPLOCs of every CRS in `members` (a station's own CRS, or a
+/// group's members, `station_crs_groups`), with the TIPLOCs Darwin reports
+/// its calls at where they differ ([`station_tiploc_aliases`]), each once.
+pub async fn tiplocs_for_crs(pool: &PgPool, members: &[String]) -> Result<Vec<String>> {
+    let codes: Vec<String> = members
+        .iter()
+        .map(|crs| crs.trim().to_ascii_uppercase())
+        .collect();
+    let mut tiplocs: Vec<String> = sqlx::query_scalar(TIPLOCS_SQL)
+        .bind(&codes)
         .fetch_all(pool)
         .await?;
-    Ok(station_tiploc_aliases::with_darwin_aliases(crs, tiplocs))
+    for crs in &codes {
+        tiplocs = station_tiploc_aliases::with_darwin_aliases(crs, tiplocs);
+    }
+    Ok(tiplocs)
 }
 
 /// [`DARWIN_SQL`], by train.
@@ -694,12 +704,16 @@ pub fn inbound_arrival(calls: &[BoardCall], origin_tiploc: &str) -> InboundArriv
 /// booked turnaround (as `platform_confirmation` allows) and has not been
 /// reported anywhere since.
 #[must_use]
-pub fn trust_inbound_platform(arrival: &PreviousWorkingArrival, crs: &str) -> Option<String> {
+pub fn trust_inbound_platform(
+    groups: &StationGroups,
+    arrival: &PreviousWorkingArrival,
+    crs: &str,
+) -> Option<String> {
     let earliest = arrival.departs_at
         - chrono::Duration::minutes(i64::from(arrival.booked_turnaround_minutes))
         - EARLY_ARRIVAL_SLACK;
     let latest = arrival.departs_at + LATE_ARRIVAL_LIMIT;
-    let same_station = station_tiploc_aliases::same_station_crs(&arrival.arrival_crs, crs);
+    let same_station = crs_groups::same_station(groups, &arrival.arrival_crs, crs);
     let not_moved = arrival
         .latest_report_at
         .is_none_or(|at| at <= arrival.arrived_at);
@@ -718,6 +732,7 @@ pub fn trust_inbound_platform(arrival: &PreviousWorkingArrival, crs: &str) -> Op
 /// only when there is something to ask.
 pub async fn inbound_platforms(
     pool: &PgPool,
+    groups: &StationGroups,
     crs: &str,
     trains: &[(String, NaiveDate)],
     tiplocs: &[String],
@@ -759,7 +774,7 @@ pub async fn inbound_platforms(
     }
     if !ask_trust.is_empty() {
         for (key, arrival) in previous_working_arrivals(pool, &ask_trust).await? {
-            if let Some(platform) = trust_inbound_platform(&arrival, crs) {
+            if let Some(platform) = trust_inbound_platform(groups, &arrival, crs) {
                 out.insert(key, platform);
             }
         }
@@ -1250,6 +1265,10 @@ mod tests {
         );
     }
 
+    fn seeded() -> StationGroups {
+        StationGroups::from_csv(ds_store::station_groups::STATION_CRS_GROUPS_CSV).unwrap()
+    }
+
     fn trust(
         arrived_min: i64,
         latest_min: Option<i64>,
@@ -1273,36 +1292,55 @@ mod tests {
         // TRUST stamps St Pancras arrivals `SPX` (STANOX 63631), the board
         // asks for `STP`.
         assert_eq!(
-            trust_inbound_platform(&trust(-20, None, "SPX", "5"), "STP"),
+            trust_inbound_platform(&seeded(), &trust(-20, None, "SPX", "5"), "STP"),
             Some("5".to_string())
         );
         assert_eq!(
-            trust_inbound_platform(&trust(-20, None, "SPX", "5"), "EUS"),
+            trust_inbound_platform(&seeded(), &trust(-20, None, "SPX", "5"), "EUS"),
             None
+        );
+    }
+
+    #[test]
+    fn a_trust_arrival_at_any_member_of_the_stations_group_is_a_source() {
+        // Thameslink's SPL is St Pancras, and so is the board of any member.
+        assert_eq!(
+            trust_inbound_platform(&seeded(), &trust(-20, None, "SPL", "2"), "STP"),
+            Some("2".to_string())
+        );
+        // With no groups loaded only the STANOX pairs are one station.
+        let none = StationGroups::default();
+        assert_eq!(
+            trust_inbound_platform(&none, &trust(-20, None, "SPL", "2"), "STP"),
+            None
+        );
+        assert_eq!(
+            trust_inbound_platform(&none, &trust(-20, None, "SPX", "5"), "STP"),
+            Some("5".to_string())
         );
     }
 
     #[test]
     fn a_trust_arrival_here_in_the_window_and_not_moved_on_is_a_source() {
         assert_eq!(
-            trust_inbound_platform(&trust(-20, Some(-20), "eus", " 5 "), "EUS"),
+            trust_inbound_platform(&seeded(), &trust(-20, Some(-20), "eus", " 5 "), "EUS"),
             Some("5".to_string())
         );
         // Elsewhere, moved on since, or out of the window: nothing.
         assert_eq!(
-            trust_inbound_platform(&trust(-20, None, "WFJ", "5"), "EUS"),
+            trust_inbound_platform(&seeded(), &trust(-20, None, "WFJ", "5"), "EUS"),
             None
         );
         assert_eq!(
-            trust_inbound_platform(&trust(-20, Some(-10), "EUS", "5"), "EUS"),
+            trust_inbound_platform(&seeded(), &trust(-20, Some(-10), "EUS", "5"), "EUS"),
             None
         );
         assert_eq!(
-            trust_inbound_platform(&trust(-90, None, "EUS", "5"), "EUS"),
+            trust_inbound_platform(&seeded(), &trust(-90, None, "EUS", "5"), "EUS"),
             None
         );
         assert_eq!(
-            trust_inbound_platform(&trust(45, None, "EUS", "5"), "EUS"),
+            trust_inbound_platform(&seeded(), &trust(45, None, "EUS", "5"), "EUS"),
             None
         );
     }

@@ -8,6 +8,7 @@ pub mod config;
 pub mod corpus;
 pub mod corpus_comparison;
 pub mod corpus_crosswalk;
+pub mod crs_groups;
 pub mod crs_names;
 pub mod custom_lines;
 pub mod day_overrides;

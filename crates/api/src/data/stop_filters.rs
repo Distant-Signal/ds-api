@@ -44,6 +44,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
+use ds_store::station_groups::StationGroups;
 use sqlx::PgPool;
 
 /// The filters, as TIPLOC sets (normalized).
@@ -351,19 +352,41 @@ pub async fn fetch_calls(
 /// codes as `common::location_naming::normalize_location_code` writes
 /// them): a CRS's from `tiploc_crs` and `stanox_crs`, a `tiploc:` code's
 /// own TIPLOC when `tiploc_locations` knows it. A code with none is absent
-/// from the map. Two small indexed reads.
+/// from the map. Two small indexed reads. Each CRS is on its own; see
+/// [`tiplocs_for_codes_in`] for a platform group's.
 pub async fn tiplocs_for_codes(
     pool: &PgPool,
     codes: &[String],
 ) -> Result<HashMap<String, HashSet<String>>> {
+    tiplocs_for_codes_in(pool, &StationGroups::default(), codes).await
+}
+
+/// [`tiplocs_for_codes`], where a platform group's public CRS (`STP`)
+/// stands for every member (`SPL`, `SPX`): its entry holds the TIPLOCs of
+/// them all, so a `calls_at=STP` matches a Thameslink or Eurostar call at
+/// St Pancras. A member's own CRS stays its own TIPLOCs, and an anchor
+/// that must name one call's station (`station_tiplocs`) uses
+/// [`tiplocs_for_codes`].
+pub async fn tiplocs_for_codes_in(
+    pool: &PgPool,
+    groups: &StationGroups,
+    codes: &[String],
+) -> Result<HashMap<String, HashSet<String>>> {
     let mut crs_codes: Vec<String> = Vec::new();
     let mut tiploc_codes: Vec<(String, String)> = Vec::new();
+    // Each CRS code asked, and the CRS codes whose TIPLOCs it gathers.
+    let mut covers: Vec<(String, Vec<String>)> = Vec::new();
     for code in codes {
-        match common::location_naming::tiploc_from_code(code) {
-            Some(tiploc) => tiploc_codes.push((code.clone(), tiploc)),
-            None => crs_codes.push(code.to_ascii_uppercase()),
+        if let Some(tiploc) = common::location_naming::tiploc_from_code(code) {
+            tiploc_codes.push((code.clone(), tiploc));
+        } else {
+            let members = groups.expand(code);
+            crs_codes.extend(members.iter().cloned());
+            covers.push((code.clone(), members));
         }
     }
+    crs_codes.sort_unstable();
+    crs_codes.dedup();
     let mut found: HashMap<String, HashSet<String>> = HashMap::new();
     if !crs_codes.is_empty() {
         let rows: Vec<(String, String)> = sqlx::query_as(
@@ -374,11 +397,23 @@ pub async fn tiplocs_for_codes(
         .bind(&crs_codes)
         .fetch_all(pool)
         .await?;
+        let mut by_crs: HashMap<String, HashSet<String>> = HashMap::new();
         for (crs, tiploc) in rows {
-            found
+            by_crs
                 .entry(crs)
                 .or_default()
                 .insert(schedule_query::normalize_tiploc(&tiploc).to_string());
+        }
+        for (code, members) in covers {
+            let all: HashSet<String> = members
+                .iter()
+                .filter_map(|member| by_crs.get(member))
+                .flatten()
+                .cloned()
+                .collect();
+            if !all.is_empty() {
+                found.insert(code, all);
+            }
         }
     }
     if !tiploc_codes.is_empty() {
