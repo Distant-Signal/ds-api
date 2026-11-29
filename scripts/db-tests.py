@@ -64,6 +64,7 @@ ARCHIVE_FEATURES = ("common/postgres", "ds-runtime/postgres")
 # the superuser only.
 SQLX_TEST_SKIPS = (
     "routes::change_time_db_tests",
+    "routes::journey_tight_db_tests",
     "corpus::db_tests",
     "crosswalk::db_tests",
     "crs_names::db_tests",

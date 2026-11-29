@@ -2516,13 +2516,20 @@ async fn build_journey_detail_response(
     } else {
         0
     };
-    let timings = journey_feasibility::journey_timings(
+    let mut timings = journey_feasibility::journey_timings(
         &app.database,
         &leg_inputs(&leg_rows, &leg_states, &timetables),
         now,
         extra,
     )
     .await;
+    // The hysteresis rule (DS-638), before `connection` is served and the
+    // break logic reads it, as the sweep applies it.
+    if let Some(timings) = timings.as_mut() {
+        let leg_ids: Vec<i64> = leg_rows.iter().map(|leg| leg.id).collect();
+        crate::data::journey_breaks::apply_hysteresis(&app.database, journey_id, &leg_ids, timings)
+            .await;
+    }
     let connections: Vec<Option<Option<journey_feasibility::LegConnection>>> = match &timings {
         Some(timings) => timings.connections.iter().cloned().map(Some).collect(),
         None => leg_rows.iter().map(|_| None).collect(),

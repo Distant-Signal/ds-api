@@ -51,6 +51,8 @@ pub mod journey_replan;
 pub mod journey_templates;
 pub mod journey_tickets;
 #[cfg(test)]
+mod journey_tight_db_tests;
+#[cfg(test)]
 mod journey_timetable_db_tests;
 pub mod journeys;
 #[cfg(test)]

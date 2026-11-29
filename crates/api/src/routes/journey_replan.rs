@@ -298,7 +298,8 @@ pub(crate) fn ready_for_with(
 /// Whether the traveller can still catch leg `index`'s own train: it is
 /// served, not cancelled, has not left, and leaves at or after `ready`
 /// (when they are ready to board it, live arrival plus the change time:
-/// the connection rule's own bound).
+/// the connection rule's own bound), in whole minutes floored
+/// ([`journey_feasibility::floor_minute`]) as that rule compares them.
 pub(crate) fn original_catchable(
     timing: Option<&TrainLegTiming>,
     cancelled: bool,
@@ -306,7 +307,13 @@ pub(crate) fn original_catchable(
     now: DateTime<Utc>,
 ) -> bool {
     timing.is_some_and(|t| {
-        t.served && !cancelled && t.live_dep > now && ready.is_none_or(|ready| t.live_dep >= ready)
+        t.served
+            && !cancelled
+            && t.live_dep > now
+            && ready.is_none_or(|ready| {
+                journey_feasibility::floor_minute(t.live_dep)
+                    >= journey_feasibility::floor_minute(ready)
+            })
     })
 }
 
@@ -370,8 +377,14 @@ pub(crate) async fn analyse(
         tracing::warn!(error = ?err, journey_id, "could not read the owner's change time setting");
         0
     });
-    let timings = journey_feasibility::journey_timings(&app.database, &inputs, now, extra).await;
+    let mut timings =
+        journey_feasibility::journey_timings(&app.database, &inputs, now, extra).await;
     let leg_ids: Vec<i64> = legs.iter().map(|leg| leg.id).collect();
+    // A change a `connection_missed` break holds stays missed near the
+    // minimum (DS-638 hysteresis), for the sweep and every caller alike.
+    if let Some(timings) = timings.as_mut() {
+        journey_breaks::apply_hysteresis(&app.database, journey_id, &leg_ids, timings).await;
+    }
     let mut conn = app.database.acquire().await?;
     let arrivals = journey_breaks::leg_arrivals(&mut conn, &leg_ids, now).await?;
     drop(conn);
@@ -1336,6 +1349,10 @@ const MISSED_STATES: [&str; 3] = ["before_departure", "departed", "arrived"];
 /// Registers [`MISSED_METRIC`] at 0 at startup, so an alert's `increase()`
 /// sees the first one after a restart.
 pub fn register_metrics() {
+    metrics::counter!(ds_runtime::metrics::metric_name(
+        "api_journey_connection_held_total"
+    ))
+    .increment(0);
     for state in MISSED_STATES {
         metrics::counter!(ds_runtime::metrics::metric_name(MISSED_METRIC), "state" => state)
             .increment(0);

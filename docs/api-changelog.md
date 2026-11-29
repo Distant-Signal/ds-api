@@ -3,6 +3,31 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-11-29: connection hysteresis and one minute rounding rule (DS-638)
+
+No route, field, schema or migration change; `api-types/` is unchanged.
+
+- **Hysteresis, behind `JOURNEY_TIGHT_CONNECTIONS` only.** On `GET
+  /Journeys/{id}` (`legs[].connection.state`), in the break sweep and in
+  the alternatives and replace requests, a change a `connection_missed`
+  break holds (open, or dismissed and not yet seen recovered) stays
+  `missed` while it has less than one minute to spare after what it needs,
+  once the onward train has left. So a one minute wobble of a live estimate
+  no longer ends that break as `recovered` and opens a new one (with a new
+  push) a minute later: **fewer suggestion pushes**, never more, and a
+  break may stay open a little longer. With the switch off nothing changes.
+  See [journey-breaks.md](journey-breaks.md), "Tight connections".
+  `api_journey_connection_held_total` counts the changes held.
+- **Rounding.** Every instant a journey's judgement compares is floored to
+  its whole minute first (`journey_feasibility::floor_minute`), the rule
+  the live overlay and the trip planner already work in. Times on whole
+  minutes, as every train time is, read exactly as before; a walk or Tube
+  leg's planned time with seconds is floored instead of its duration being
+  truncated toward zero. `delayMinutes` on a suggestion follows the same
+  rule.
+
+DS-MCP: no change needed.
+
 ## 2026-11-29: `GET /Trips/plan?extraChangeMinutes=` and `appliedExtraChangeMinutes` (DS-798)
 
 Additive, and only while `JOURNEY_TIGHT_CONNECTIONS` is on (off, the plan is
