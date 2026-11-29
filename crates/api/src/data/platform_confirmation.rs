@@ -61,6 +61,7 @@ use sqlx::PgPool;
 
 use crate::data::journey::platforms_differ;
 use crate::data::queries::MovementEventRow;
+use crate::data::station_tiploc_aliases;
 
 /// How much earlier than the booked turnaround the previous working may
 /// arrive and still count.
@@ -133,7 +134,7 @@ pub fn previous_working_platform(
     let same_station = origin
         .crs
         .as_deref()
-        .is_some_and(|crs| crs.eq_ignore_ascii_case(evidence.arrival_crs.trim()));
+        .is_some_and(|crs| station_tiploc_aliases::same_station_crs(crs, &evidence.arrival_crs));
     let not_moved_since = evidence
         .latest_report_at
         .is_none_or(|latest| latest <= evidence.arrived_at);

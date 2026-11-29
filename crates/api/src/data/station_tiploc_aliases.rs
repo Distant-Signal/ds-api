@@ -22,12 +22,14 @@
 //! `schedule-reference`'s STANOX tie-breaks record the same pairs for
 //! TRUST.
 
-/// One station: its public CRS, the TIPLOC the timetable books it at and
-/// the TIPLOC Darwin reports the same calls at. Sorted by CRS.
-const ALIASES: &[(&str, &str, &str)] = &[
-    ("EBD", "EBSFDOM", "EBSFLTI"),
-    ("SFA", "STFODOM", "STFORDI"),
-    ("STP", "STPADOM", "STPANCI"),
+/// One station: its public CRS, the TIPLOC the timetable books it at, the
+/// TIPLOC Darwin reports the same calls at and the CRS that TIPLOC's STANOX
+/// resolves to (what a TRUST movement's `loc_crs` carries: production
+/// `stanox_crs` 63631 is `SPX`, 52215 `SDI`, 89530 `EBF`). Sorted by CRS.
+const ALIASES: &[(&str, &str, &str, &str)] = &[
+    ("EBD", "EBSFDOM", "EBSFLTI", "EBF"),
+    ("SFA", "STFODOM", "STFORDI", "SDI"),
+    ("STP", "STPADOM", "STPANCI", "SPX"),
 ];
 
 /// `tiplocs` (the station's `tiploc_crs` TIPLOCs) with the Darwin TIPLOCs
@@ -35,9 +37,9 @@ const ALIASES: &[(&str, &str, &str)] = &[
 #[must_use]
 pub fn with_darwin_aliases(crs: &str, mut tiplocs: Vec<String>) -> Vec<String> {
     let crs = crs.trim();
-    for &(_, _, darwin) in ALIASES
+    for &(_, _, darwin, _) in ALIASES
         .iter()
-        .filter(|(station, _, _)| station.eq_ignore_ascii_case(crs))
+        .filter(|(station, _, _, _)| station.eq_ignore_ascii_case(crs))
     {
         if !tiplocs.iter().any(|t| t == darwin) {
             tiplocs.push(darwin.to_string());
@@ -51,8 +53,22 @@ pub fn with_darwin_aliases(crs: &str, mut tiplocs: Vec<String>) -> Vec<String> {
 #[must_use]
 pub fn same_calls(a: &str, b: &str) -> bool {
     a == b
-        || ALIASES.iter().any(|&(_, booked, darwin)| {
+        || ALIASES.iter().any(|&(_, booked, darwin, _)| {
             (a == booked && b == darwin) || (a == darwin && b == booked)
+        })
+}
+
+/// Whether CRS codes `a` and `b` name the same station for TRUST: equal
+/// (any case), or a public CRS and the CRS its STANOX resolves to (`STP`
+/// and `SPX`). A TRUST arrival at these stations is stamped with the
+/// STANOX's CRS, never the public one the timetable and the board use.
+#[must_use]
+pub fn same_station_crs(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    a.eq_ignore_ascii_case(b)
+        || ALIASES.iter().any(|&(public, _, _, stanox)| {
+            (a.eq_ignore_ascii_case(public) && b.eq_ignore_ascii_case(stanox))
+                || (a.eq_ignore_ascii_case(stanox) && b.eq_ignore_ascii_case(public))
         })
 }
 
@@ -105,5 +121,17 @@ mod tests {
         assert!(same_calls("STFODOM", "STFORDI"));
         assert!(!same_calls("STPX", "STPANCI"));
         assert!(!same_calls("STPADOM", "STFORDI"));
+    }
+
+    #[test]
+    fn a_public_crs_and_its_stanox_crs_are_the_same_station() {
+        assert!(same_station_crs("STP", "SPX"));
+        assert!(same_station_crs(" spx", "STP"));
+        assert!(same_station_crs("SFA", "SDI"));
+        assert!(same_station_crs("EBD", "EBF"));
+        assert!(same_station_crs("EUS", "eus"));
+        assert!(!same_station_crs("STP", "SDI"));
+        assert!(!same_station_crs("EUS", "SPX"));
+        assert!(!same_station_crs("SPX", "SDI"));
     }
 }
