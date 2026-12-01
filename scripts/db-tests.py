@@ -79,6 +79,7 @@ SQLX_TEST_SKIPS = (
     "routes::trains::group_sqlx_tests",
     "queries::group_search_sqlx_tests",
     "crs_groups::sqlx_tests",
+    "trip_planning::station_groups_sqlx_tests",
     "auth::sliding_session_tests",
     "reads::db_tests",
     "secret_box_backfill::tests",

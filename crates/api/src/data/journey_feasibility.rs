@@ -417,10 +417,14 @@ fn required_change(
     interchange: &InterchangeData,
     rules: ConnectionRules,
 ) -> Option<u32> {
-    let same_station = ready
-        .crs
-        .as_deref()
-        .is_some_and(|crs| crs.eq_ignore_ascii_case(&next.board_crs));
+    // One station: the same CRS, or (with `TRIP_PLAN_STATION_GROUPS` on,
+    // when the interchange data carries the groups) two members of one
+    // station group, which the planner changes between at the boarded
+    // TIPLOC's change time. A train is the same only at the same CRS.
+    let same_station = ready.crs.as_deref().is_some_and(|crs| {
+        crs.eq_ignore_ascii_case(&next.board_crs)
+            || trip_planning::same_station_group(interchange, crs, &next.board_crs)
+    });
     if same_station && ready.train.as_ref() == Some(&(next.uid.clone(), next.date)) {
         // Staying on the same train.
         return Some(0);

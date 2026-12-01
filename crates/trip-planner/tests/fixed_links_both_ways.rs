@@ -121,6 +121,7 @@ fn interchange(fixed_links_from_crs: HashMap<String, Vec<FixedLink>>) -> Interch
         ("EUSTON", "EUS"),
     ];
     InterchangeData {
+        station_of_crs: HashMap::new(),
         modal_change: ModalChangeBuffer::default(),
         change_time_by_tiploc: HashMap::new(),
         tiploc_to_crs: tiplocs

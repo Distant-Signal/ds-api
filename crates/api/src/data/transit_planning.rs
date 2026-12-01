@@ -2092,6 +2092,7 @@ mod tests {
 
     fn rail() -> InterchangeData {
         InterchangeData {
+            station_of_crs: HashMap::new(),
             tiploc_to_crs: HashMap::from([
                 ("MNCRPIC".to_owned(), "MAN".to_owned()),
                 ("MNCRVIC".to_owned(), "MCV".to_owned()),

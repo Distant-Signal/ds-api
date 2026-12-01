@@ -62,6 +62,7 @@ fn network() -> Vec<Connection> {
 fn base() -> InterchangeData {
     let tiplocs = [("HROW", "HOH"), ("WRUISLP", "WRU"), ("MRYLBNE", "MYB")];
     InterchangeData {
+        station_of_crs: HashMap::new(),
         modal_change: ModalChangeBuffer::default(),
         // Every station's minimum change time is the default 5.
         change_time_by_tiploc: HashMap::new(),

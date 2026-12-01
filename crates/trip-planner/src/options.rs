@@ -626,6 +626,7 @@ mod tests {
     /// times as given (5 elsewhere).
     fn interchange(tiplocs: &[&str], change_times: &[(&str, i32)]) -> InterchangeData {
         InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: change_times
                 .iter()

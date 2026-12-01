@@ -56,6 +56,7 @@ fn network() -> Vec<Connection> {
 
 fn interchange(buffer_minutes: u32) -> InterchangeData {
     InterchangeData {
+        station_of_crs: std::collections::HashMap::new(),
         modal_change: ModalChangeBuffer {
             road_or_water_uids: HashSet::from(["BUS1".to_string(), "BUS2".to_string()]),
             minutes: buffer_minutes,

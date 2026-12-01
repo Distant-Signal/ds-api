@@ -128,6 +128,7 @@ mod tests {
 
     fn base() -> InterchangeData {
         InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: HashMap::new(),
             tiploc_to_crs: HashMap::from([("HROW".to_owned(), "HOH".to_owned())]),

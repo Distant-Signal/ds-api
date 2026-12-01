@@ -51,6 +51,14 @@ pub fn current() -> Arc<StationGroups> {
     }
 }
 
+/// Whether a read of the table has finished (or [`replace`] held groups):
+/// what [`wait_first_load`] waits for.
+static LOADED: LazyLock<tokio::sync::watch::Sender<bool>> =
+    LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// How long [`wait_first_load`] waits for the first read.
+const FIRST_LOAD_WAIT: Duration = Duration::from_secs(15);
+
 /// Holds `groups` as the current ones.
 pub fn replace(groups: StationGroups) {
     let groups = Arc::new(groups);
@@ -58,6 +66,16 @@ pub fn replace(groups: StationGroups) {
         Ok(mut held) => *held = groups,
         Err(poisoned) => *poisoned.into_inner() = groups,
     }
+    LOADED.send_replace(true);
+}
+
+/// Waits (at most [`FIRST_LOAD_WAIT`]) until the first read of the table has
+/// finished, so a graph built right after startup sees the groups. A read
+/// that failed (or never ran: a process with no [`refresh_loop`]) counts as
+/// finished once the wait ends, and [`current`] is then empty.
+pub async fn wait_first_load() {
+    let mut loaded = LOADED.subscribe();
+    let _ = tokio::time::timeout(FIRST_LOAD_WAIT, loaded.wait_for(|loaded| *loaded)).await;
 }
 
 /// Whether `groups` has no group at all.
@@ -89,6 +107,9 @@ pub async fn refresh(pool: &PgPool) {
                 %error,
                 "could not read station_crs_groups: keeping the groups already held"
             );
+            // A failed first read still ends the wait: the graph is built
+            // without groups (and warns) rather than not at all.
+            LOADED.send_replace(true);
         }
     }
 }

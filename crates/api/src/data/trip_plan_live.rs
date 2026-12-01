@@ -2209,6 +2209,7 @@ mod tests {
             conn("U2", "B", "C", 500, 520),
         ];
         let mut interchange = InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: HashMap::new(),
             tiploc_to_crs: HashMap::new(),
@@ -2308,6 +2309,7 @@ mod tests {
         };
         let connections = vec![conn("U1", "A", "B", 480, 490)];
         let mut interchange = InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: HashMap::new(),
             tiploc_to_crs: HashMap::new(),
@@ -2576,6 +2578,7 @@ mod tests {
         ];
         let snapshot = snapshot_of(&connections, &[("U1", en_route(12, None))]);
         let mut interchange = InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: HashMap::new(),
             tiploc_to_crs: HashMap::new(),
@@ -2692,6 +2695,7 @@ mod tests {
         ];
         let snapshot = snapshot_of(&connections, &[("U2", en_route(u2_delay, None))]);
         let mut interchange = InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: HashMap::new(),
             tiploc_to_crs: HashMap::new(),
@@ -2844,6 +2848,7 @@ mod tests {
             conn("U3", "C", "D", 530, 550),
         ];
         let mut interchange = InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: HashMap::new(),
             tiploc_to_crs: HashMap::new(),
