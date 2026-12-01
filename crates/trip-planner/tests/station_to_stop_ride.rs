@@ -67,6 +67,7 @@ fn base() -> InterchangeData {
         fixed_links_from_crs.entry(from).or_default().push(link);
     }
     let mut data = InterchangeData {
+        station_of_crs: HashMap::new(),
         modal_change: ModalChangeBuffer::default(),
         change_time_by_tiploc: HashMap::new(),
         tiploc_to_crs: tiplocs

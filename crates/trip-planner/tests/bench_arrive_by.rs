@@ -97,6 +97,7 @@ fn network() -> (Vec<Connection>, InterchangeData) {
         (a.departure_min, &a.uid, &a.from_tiploc).cmp(&(b.departure_min, &b.uid, &b.from_tiploc))
     });
     let mut interchange = InterchangeData {
+        station_of_crs: HashMap::new(),
         modal_change: schedule_query::ModalChangeBuffer::default(),
         change_time_by_tiploc: HashMap::new(),
         tiploc_to_crs: HashMap::new(),

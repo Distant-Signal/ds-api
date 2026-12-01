@@ -81,11 +81,31 @@ pub fn check_calls(
     origin: Option<&str>,
     destination: Option<&str>,
 ) -> Result<(), LegCallError> {
+    check_calls_in(calls, origin, destination, None)
+}
+
+/// [`check_calls`] with station groups (`TRIP_PLAN_STATION_GROUPS`, DS-638):
+/// a group's public CRS (`STP`) is also a call at any member's CRS (`SPL`),
+/// as the planner's `from`/`to` covers it; a member's CRS stays narrow.
+/// `None` matches by CRS equality only.
+pub fn check_calls_in(
+    calls: &[Call],
+    origin: Option<&str>,
+    destination: Option<&str>,
+    groups: Option<&ds_store::station_groups::StationGroups>,
+) -> Result<(), LegCallError> {
     let at = |crs: &str| -> Vec<usize> {
+        let wanted: Vec<String> = groups.map_or_else(|| vec![crs.to_string()], |g| g.expand(crs));
         calls
             .iter()
             .enumerate()
-            .filter(|(_, call)| call.calls && call.crs.as_deref() == Some(crs))
+            .filter(|(_, call)| {
+                call.calls
+                    && call
+                        .crs
+                        .as_deref()
+                        .is_some_and(|have| wanted.iter().any(|w| w == have))
+            })
             .map(|(index, _)| index)
             .collect()
     };
@@ -205,7 +225,9 @@ pub async fn validate_train_leg(
             can_alight: row.can_alight.unwrap_or(true),
         })
         .collect();
-    let Err(error) = check_calls(&calls, origin_crs, destination_crs) else {
+    let groups =
+        crate::data::trip_planning::station_groups_enabled().then(crate::data::crs_groups::current);
+    let Err(error) = check_calls_in(&calls, origin_crs, destination_crs, groups.as_deref()) else {
         return Ok(None);
     };
 

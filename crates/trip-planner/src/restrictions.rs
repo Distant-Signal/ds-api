@@ -648,6 +648,7 @@ mod tests {
     fn both(connections: &[Connection], restrictions: &Restrictions) -> (Vec<String>, Vec<String>) {
         use crate::{JourneyLeg, RaptorOptions, ScanOptions};
         let interchange = schedule_query::InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: HashMap::new(),
             tiploc_to_crs: HashMap::new(),
@@ -779,6 +780,7 @@ mod tests {
             )]),
         );
         let interchange = schedule_query::InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: HashMap::new(),
             tiploc_to_crs: HashMap::new(),

@@ -308,6 +308,7 @@ mod tests {
             conn("U3", "B", "C", 560, 620),
         ];
         let interchange = InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: HashMap::from([("B".to_string(), 5)]),
             tiploc_to_crs: HashMap::new(),

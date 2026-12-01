@@ -4609,6 +4609,7 @@ LTWVRMPTN 2211 22113     TF";
             to: &str,
         ) -> Option<trip_planner::Journey> {
             let interchange = schedule_query::InterchangeData {
+                station_of_crs: std::collections::HashMap::new(),
                 modal_change: schedule_query::ModalChangeBuffer::default(),
                 change_time_by_tiploc: std::collections::HashMap::new(),
                 tiploc_to_crs: std::collections::HashMap::new(),

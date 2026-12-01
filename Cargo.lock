@@ -524,8 +524,8 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "common"
-version = "0.20.1"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.20.1#d563576accf212ec4b95174186f696bb34b35eaf"
+version = "0.21.0"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.21.0#421c6afa8493fdfa53fb0fc2fcf502da54eeb4a8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -894,8 +894,8 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "ds-lines"
-version = "0.20.1"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.20.1#d563576accf212ec4b95174186f696bb34b35eaf"
+version = "0.21.0"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.21.0#421c6afa8493fdfa53fb0fc2fcf502da54eeb4a8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -904,8 +904,8 @@ dependencies = [
 
 [[package]]
 name = "ds-runtime"
-version = "0.20.1"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.20.1#d563576accf212ec4b95174186f696bb34b35eaf"
+version = "0.21.0"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.21.0#421c6afa8493fdfa53fb0fc2fcf502da54eeb4a8"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -928,8 +928,8 @@ dependencies = [
 
 [[package]]
 name = "ds-store"
-version = "0.20.1"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.20.1#d563576accf212ec4b95174186f696bb34b35eaf"
+version = "0.21.0"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.21.0#421c6afa8493fdfa53fb0fc2fcf502da54eeb4a8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1058,7 +1058,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1448,8 +1448,8 @@ dependencies = [
 
 [[package]]
 name = "health-http"
-version = "0.20.1"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.20.1#d563576accf212ec4b95174186f696bb34b35eaf"
+version = "0.21.0"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.21.0#421c6afa8493fdfa53fb0fc2fcf502da54eeb4a8"
 dependencies = [
  "axum",
  "ds-runtime",
@@ -2649,7 +2649,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2998,7 +2998,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3093,8 +3093,8 @@ dependencies = [
 
 [[package]]
 name = "schedule-query"
-version = "0.20.1"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.20.1#d563576accf212ec4b95174186f696bb34b35eaf"
+version = "0.21.0"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.21.0#421c6afa8493fdfa53fb0fc2fcf502da54eeb4a8"
 dependencies = [
  "chrono",
  "compact_str",
@@ -3817,10 +3817,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4191,8 +4191,8 @@ dependencies = [
 
 [[package]]
 name = "trust-schema"
-version = "0.20.1"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.20.1#d563576accf212ec4b95174186f696bb34b35eaf"
+version = "0.21.0"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.21.0#421c6afa8493fdfa53fb0fc2fcf502da54eeb4a8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4477,7 +4477,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

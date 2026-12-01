@@ -200,6 +200,28 @@ struct FixedLinkRow {
 /// now also populates every one of these maps, which it could not before
 /// this plan (see `journey.rs`'s `tiploc_key` doc comment).
 pub async fn fetch_interchange_data(pool: &PgPool) -> Result<InterchangeData> {
+    // Station groups (DS-638), behind `TRIP_PLAN_STATION_GROUPS`: the
+    // process-wide snapshot, once its first read has finished.
+    if station_groups_enabled() {
+        crate::data::crs_groups::wait_first_load().await;
+        let groups = crate::data::crs_groups::current();
+        if crate::data::crs_groups::is_empty(&groups) {
+            tracing::warn!(
+                "{STATION_GROUPS_ENV} is on but the station groups are empty or unavailable: \
+                 the trip planner treats every CRS on its own"
+            );
+        }
+        return fetch_interchange_data_with(pool, Some(&groups)).await;
+    }
+    fetch_interchange_data_with(pool, None).await
+}
+
+/// [`fetch_interchange_data`] with `groups` applied ([`apply_station_groups`])
+/// when given; `None` is the data as it was before station groups.
+pub async fn fetch_interchange_data_with(
+    pool: &PgPool,
+    groups: Option<&ds_store::station_groups::StationGroups>,
+) -> Result<InterchangeData> {
     let stanox_rows = crate::data::queries::list_stanox_crs(pool).await?;
     let mut change_time_by_tiploc = HashMap::new();
     let mut tiploc_to_crs = HashMap::new();
@@ -272,6 +294,7 @@ pub async fn fetch_interchange_data(pool: &PgPool) -> Result<InterchangeData> {
     );
 
     let mut data = InterchangeData {
+        station_of_crs: HashMap::new(),
         modal_change: schedule_query::ModalChangeBuffer::default(),
         change_time_by_tiploc,
         tiploc_to_crs,
@@ -286,10 +309,106 @@ pub async fn fetch_interchange_data(pool: &PgPool) -> Result<InterchangeData> {
         &parent_links,
         &common::tiploc_parents::curated_parents(),
     );
+    if let Some(groups) = groups {
+        apply_station_groups(&mut data, groups);
+    }
     // Back into lookup order after the walks were appended, so the
     // planner's link lookups never sort per call.
     data.sort_fixed_links();
     Ok(data)
+}
+
+/// `TRIP_PLAN_STATION_GROUPS` (chart `api.tripPlanStationGroups`), default
+/// false: plan changes inside a station group (`station_crs_groups`: St
+/// Pancras `STP` over Thameslink's `SPL`, Paddington `PAD` over `PDX`) as
+/// changes inside one station. See [`apply_station_groups`].
+pub const STATION_GROUPS_ENV: &str = "TRIP_PLAN_STATION_GROUPS";
+
+/// The flag, read once.
+pub fn station_groups_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        parse_station_groups(std::env::var(STATION_GROUPS_ENV).ok().as_deref())
+    });
+    *ENABLED
+}
+
+fn parse_station_groups(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => false,
+        Some(raw) if raw.eq_ignore_ascii_case("true") => true,
+        Some(raw) if raw.eq_ignore_ascii_case("false") => false,
+        Some(raw) => {
+            tracing::warn!(
+                raw,
+                "invalid {STATION_GROUPS_ENV}; using the default (false)"
+            );
+            false
+        }
+    }
+}
+
+/// Whether CRS codes `a` and `b` are two members of one station group in
+/// `data` (its `station_of_crs`, filled by [`apply_station_groups`] under
+/// `TRIP_PLAN_STATION_GROUPS`; always false when the map is empty). Equal
+/// codes are not "two members": callers test equality themselves.
+#[must_use]
+pub fn same_station_group(data: &InterchangeData, a: &str, b: &str) -> bool {
+    if data.station_of_crs.is_empty() {
+        return false;
+    }
+    match (
+        data.station_of_crs.get(&a.to_ascii_uppercase()),
+        data.station_of_crs.get(&b.to_ascii_uppercase()),
+    ) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Makes the planner treat each station group in `groups` as one station
+/// (DS-638, ds-core's `docs/trip-planner-station-groups.md`):
+///
+/// - `data.station_of_crs` is filled, so a change between two members is
+///   the boarded TIPLOC's own change time (`STPXBOX` to `STPX` 15,
+///   `STPANCI` 35) and the group's fixed links are one set;
+/// - the public CRS's `crs_to_tiplocs` gains every member's TIPLOCs, so a
+///   `from`, `to`, via or avoid of `STP` covers `SPL` and `SPX` too, while a
+///   member's own (`SPL`) stays narrow;
+/// - a fixed link between two members of one group is dropped (the change
+///   time covers the walk).
+///
+/// Empty `groups` leaves `data` untouched. Call it before
+/// `InterchangeData::sort_fixed_links`; run it again on data it has already
+/// changed and nothing more changes.
+pub fn apply_station_groups(
+    data: &mut InterchangeData,
+    groups: &ds_store::station_groups::StationGroups,
+) {
+    let station_of_crs = ds_store::station_groups::station_of_crs_from_groups(groups);
+    if station_of_crs.is_empty() {
+        return;
+    }
+    for (member, station) in &station_of_crs {
+        if member == station {
+            continue;
+        }
+        let Some(member_tiplocs) = data.crs_to_tiplocs.get(member).cloned() else {
+            continue;
+        };
+        let public = data.crs_to_tiplocs.entry(station.clone()).or_default();
+        for tiploc in member_tiplocs {
+            if !public.contains(&tiploc) {
+                public.push(tiploc);
+            }
+        }
+    }
+    for (from_crs, links) in &mut data.fixed_links_from_crs {
+        let Some(station) = station_of_crs.get(from_crs) else {
+            continue;
+        };
+        links.retain(|link| station_of_crs.get(&link.to_crs) != Some(station));
+    }
+    data.station_of_crs = station_of_crs;
 }
 
 /// The curated links (`crates/common/reference-data/supplementary-fixed-links.csv`) as
@@ -1303,6 +1422,7 @@ mod parent_walk_tests {
             &[stop("HTRBUS3"), stop("KESWICK"), stop("BANSBUS")],
         );
         InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer {
                 road_or_water_uids: ["BUS1", "BUS2", "BUS3", "BUSK"]
                     .into_iter()
@@ -1592,6 +1712,7 @@ mod supplementary_link_tests {
         );
         let curated = common::supplementary_links::supplementary_links();
         let data = InterchangeData {
+            station_of_crs: HashMap::new(),
             fixed_links_from_crs: schedule_query::index_fixed_links_both_ways(
                 std::iter::once(alf).chain(supplementary_link_rows(&curated)),
             ),
@@ -1656,6 +1777,7 @@ mod supplementary_link_tests {
             ("VAUXHLM", "VXH"),
         ];
         let data = InterchangeData {
+            station_of_crs: HashMap::new(),
             tiploc_to_crs: tiplocs
                 .iter()
                 .map(|(t, c)| ((*t).to_string(), (*c).to_string()))
@@ -1984,5 +2106,613 @@ mod interned_codes_tests {
             let value: f64 = line.rsplit(' ').next().unwrap().parse().unwrap();
             assert!(value >= 1.0, "{line}");
         }
+    }
+}
+
+/// Station groups in the planner (DS-638, `TRIP_PLAN_STATION_GROUPS`): the
+/// groups applied to a St Pancras, Paddington and Reading network, and what
+/// each search then does. The flag-off world is the same network without
+/// [`apply_station_groups`].
+#[cfg(test)]
+mod station_group_tests {
+    use ds_store::station_groups::StationGroups;
+    use trip_planner::{
+        ArriveByOptions, JourneyLeg, RaptorOptions, Restrictions, ScanOptions,
+        raptor_search_restricted, scan_connections_arrive_by, scan_connections_restricted,
+    };
+
+    use super::*;
+
+    fn date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+    }
+
+    fn conn(uid: &str, from: &str, to: &str, dep: u32, arr: u32) -> Connection {
+        Connection {
+            operator: schedule_query::OperatorId::UNKNOWN,
+            uid: uid.to_string().into(),
+            from_tiploc: from.to_string().into(),
+            to_tiploc: to.to_string().into(),
+            departure_min: dep,
+            arrival_min: arr,
+            working_departure_min: dep,
+            working_arrival_min: arr,
+            can_board: true,
+            can_alight: true,
+        }
+    }
+
+    fn link(to_crs: &str, minutes: i32) -> FixedLink {
+        FixedLink {
+            only_without: schedule_query::OperatorId::UNKNOWN,
+            operator: schedule_query::OperatorId::UNKNOWN,
+            mode: "WALK".to_string(),
+            to_crs: to_crs.to_string(),
+            minutes,
+            valid_from: "0000".to_string(),
+            valid_to: "2359".to_string(),
+            days_mask: "1111111".to_string(),
+        }
+    }
+
+    fn groups() -> StationGroups {
+        StationGroups::from_rows([
+            ("STP", "STP", "public"),
+            ("STP", "SPL", "member"),
+            ("STP", "SPX", "member"),
+            ("PAD", "PAD", "public"),
+            ("PAD", "PDX", "member"),
+            ("RDG", "RDG", "public"),
+            ("RDG", "RDZ", "member"),
+        ])
+        .unwrap()
+    }
+
+    /// The flag-off interchange data: St Pancras' `STPX` (STP) and
+    /// `STPXBOX` (SPL) change in 15 and `STPANCI` (SPX) in 35 (MSN),
+    /// Paddington's `PADTON` and `PADTLL` in 15, Reading's 4A and 4B in 7;
+    /// `SPL` has a 8 minute walk to Euston and `SPX` a 1 minute walk to
+    /// `STP` (inside the group).
+    fn base() -> InterchangeData {
+        let stations = [
+            ("STPX", "STP", 15),
+            ("STPXBOX", "SPL", 15),
+            ("STPANCI", "SPX", 35),
+            ("BEDFCMD", "BDM", 5),
+            ("LEICSTR", "LEI", 5),
+            ("GATWICK", "GTW", 5),
+            ("PARIS", "PAR", 5),
+            ("EUSTON", "EUS", 5),
+            ("PADTON", "PAD", 15),
+            ("PADTLL", "PDX", 15),
+            ("ABWDXR", "ABW", 5),
+            ("SWANSEA", "SWA", 5),
+            ("READIN4A", "RDG", 7),
+            ("READIN4B", "RDZ", 7),
+            ("SLOUGH", "SLO", 5),
+            ("OXFD", "OXF", 5),
+        ];
+        let mut crs_to_tiplocs: HashMap<String, Vec<String>> = HashMap::new();
+        for (tiploc, crs, _) in stations {
+            crs_to_tiplocs
+                .entry(crs.to_string())
+                .or_default()
+                .push(tiploc.to_string());
+        }
+        InterchangeData {
+            station_of_crs: HashMap::new(),
+            modal_change: schedule_query::ModalChangeBuffer::default(),
+            change_time_by_tiploc: stations
+                .iter()
+                .map(|(t, _, minutes)| ((*t).to_string(), *minutes))
+                .collect(),
+            tiploc_to_crs: stations
+                .iter()
+                .map(|(t, c, _)| ((*t).to_string(), (*c).to_string()))
+                .collect(),
+            crs_to_tiplocs,
+            fixed_links_from_crs: HashMap::from([
+                ("SPL".to_string(), vec![link("EUS", 8)]),
+                ("SPX".to_string(), vec![link("STP", 1)]),
+            ]),
+        }
+    }
+
+    fn grouped() -> InterchangeData {
+        let mut data = base();
+        apply_station_groups(&mut data, &groups());
+        data.sort_fixed_links();
+        data
+    }
+
+    fn network() -> Vec<Connection> {
+        let mut connections = vec![
+            // Thameslink in, then main-line trains out of STPX: 14 minutes
+            // is too few, 15 is enough.
+            conn("TL1", "BEDFCMD", "STPXBOX", 480, 540),
+            conn("EM0", "STPX", "LEICSTR", 554, 619),
+            conn("EM1", "STPX", "LEICSTR", 555, 620),
+            conn("EM3", "STPX", "LEICSTR", 560, 625),
+            // Out of the international platforms: 35 needed.
+            conn("EU1", "STPANCI", "PARIS", 574, 690),
+            conn("EU2", "STPANCI", "PARIS", 575, 700),
+            // Out of the Thameslink platforms, for `from=STP`.
+            conn("TL2", "STPXBOX", "GATWICK", 600, 650),
+            // A train in to STPX, then the SPL walk to Euston.
+            conn("N1", "LEICSTR", "STPX", 560, 600),
+            // Elizabeth line in, GWR out, at Paddington.
+            conn("EL1", "ABWDXR", "PADTLL", 480, 540),
+            conn("GW0", "PADTON", "SWANSEA", 554, 650),
+            conn("GW1", "PADTON", "SWANSEA", 555, 651),
+            // Reading 4A in, 4B out.
+            conn("R1", "SLOUGH", "READIN4A", 480, 540),
+            conn("R2A", "READIN4B", "OXFD", 546, 570),
+            conn("R2B", "READIN4B", "OXFD", 547, 571),
+        ];
+        connections.sort_by_key(|c| c.departure_min);
+        connections
+    }
+
+    fn tiplocs(data: &InterchangeData, crs: &str) -> Vec<String> {
+        data.crs_to_tiplocs.get(crs).cloned().unwrap_or_default()
+    }
+
+    fn describe(legs: &[JourneyLeg]) -> Vec<String> {
+        legs.iter()
+            .map(|leg| match leg {
+                JourneyLeg::Train(train) => train.uid.clone(),
+                JourneyLeg::Transfer(transfer) => format!("{} {}", transfer.mode, transfer.minutes),
+            })
+            .collect()
+    }
+
+    /// `(legs, arrival)`, or `None`.
+    type Plan = Option<(Vec<String>, u32)>;
+
+    fn forward(
+        data: &InterchangeData,
+        from: &[String],
+        to: &[String],
+        extra: u32,
+        restrictions: Option<Restrictions>,
+    ) -> (Plan, Plan) {
+        let connections = network();
+        let restrictions = restrictions
+            .unwrap_or_default()
+            .with_change_extra_minutes(extra);
+        let csa = scan_connections_restricted(
+            ScanOptions {
+                connections: &connections,
+                interchange: data,
+                from_tiplocs: from,
+                to_tiplocs: to,
+                departure_min: 460,
+                date: date(),
+            },
+            None,
+            Some(&restrictions),
+        )
+        .map(|j| (describe(&j.legs), j.arrival_min));
+        let raptor = raptor_search_restricted(
+            RaptorOptions {
+                connections: &connections,
+                interchange: data,
+                from_tiplocs: from,
+                to_tiplocs: to,
+                departure_min: 460,
+                date: date(),
+                max_rounds: 4,
+            },
+            None,
+            Some(&restrictions),
+        )
+        .into_iter()
+        .min_by_key(|j| (j.arrival_min, j.changes))
+        .map(|j| (describe(&j.legs), j.arrival_min));
+        (csa, raptor)
+    }
+
+    /// Both algorithms, which must agree.
+    fn plan(data: &InterchangeData, from: &str, to: &str, extra: u32) -> Plan {
+        let (csa, raptor) = forward(data, &tiplocs(data, from), &tiplocs(data, to), extra, None);
+        assert_eq!(csa, raptor, "CSA and RAPTOR agree {from} to {to}");
+        csa
+    }
+
+    fn arrive_by(data: &InterchangeData, from: &str, to: &str, deadline: u32, extra: u32) -> Plan {
+        let connections = network();
+        let (from, to) = (tiplocs(data, from), tiplocs(data, to));
+        scan_connections_arrive_by(
+            ArriveByOptions {
+                connections: &connections,
+                interchange: data,
+                from_tiplocs: &from,
+                waypoints: &[],
+                to_tiplocs: &to,
+                vias: None,
+                arrive_by_min: deadline,
+                date: date(),
+            },
+            None,
+            Some(&Restrictions::default().with_change_extra_minutes(extra)),
+        )
+        .map(|j| (describe(&j.legs), j.arrival_min))
+    }
+
+    fn uids(names: &[&str]) -> Vec<String> {
+        names.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_flag_is_off_unless_it_says_true() {
+        assert!(!parse_station_groups(None));
+        assert!(!parse_station_groups(Some("")));
+        assert!(!parse_station_groups(Some("false")));
+        assert!(!parse_station_groups(Some("yes")));
+        assert!(parse_station_groups(Some("true")));
+        assert!(parse_station_groups(Some(" TRUE ")));
+    }
+
+    #[test]
+    fn empty_groups_leave_the_data_exactly_as_it_was() {
+        let before = base();
+        let mut after = base();
+        apply_station_groups(&mut after, &StationGroups::default());
+        assert!(after.station_of_crs.is_empty());
+        assert_eq!(after.crs_to_tiplocs, before.crs_to_tiplocs);
+        assert_eq!(after.fixed_links_from_crs, before.fixed_links_from_crs);
+        assert_eq!(after.tiploc_to_crs, before.tiploc_to_crs);
+        assert_eq!(after.change_time_by_tiploc, before.change_time_by_tiploc);
+        // So every search answers as it did.
+        for (from, to) in [
+            ("BDM", "LEI"),
+            ("STP", "GTW"),
+            ("ABW", "SWA"),
+            ("LEI", "EUS"),
+        ] {
+            assert_eq!(
+                plan(&after, from, to, 0),
+                plan(&before, from, to, 0),
+                "{from} to {to}"
+            );
+        }
+    }
+
+    #[test]
+    fn flag_off_there_is_no_change_between_a_group_s_members() {
+        let data = base();
+        assert_eq!(plan(&data, "BDM", "LEI", 0), None);
+        assert_eq!(plan(&data, "BDM", "PAR", 0), None);
+        assert_eq!(plan(&data, "ABW", "SWA", 0), None);
+        assert_eq!(plan(&data, "SLO", "OXF", 0), None);
+        // The link left from SPL is not usable at STPX.
+        assert_eq!(plan(&data, "LEI", "EUS", 0), None);
+        // `STP` is the main-line TIPLOCs only.
+        assert_eq!(tiplocs(&data, "STP"), ["STPX"]);
+    }
+
+    #[test]
+    fn applying_the_groups_widens_the_public_crs_and_keeps_a_member_narrow() {
+        let data = grouped();
+        assert_eq!(data.station_of_crs["SPL"], "STP");
+        assert_eq!(data.station_of_crs["STP"], "STP");
+        let mut stp = tiplocs(&data, "STP");
+        stp.sort();
+        assert_eq!(stp, ["STPANCI", "STPX", "STPXBOX"]);
+        assert_eq!(tiplocs(&data, "SPL"), ["STPXBOX"]);
+        assert_eq!(tiplocs(&data, "SPX"), ["STPANCI"]);
+        // The member-to-public walk inside the group is gone; the link to
+        // Euston is kept.
+        assert!(
+            !data.fixed_links_from_crs.contains_key("SPX")
+                || data.fixed_links_from_crs["SPX"].is_empty()
+        );
+        assert_eq!(data.fixed_links_from_crs["SPL"], vec![link("EUS", 8)]);
+        // Applying twice changes nothing more.
+        let mut again = grouped();
+        apply_station_groups(&mut again, &groups());
+        assert_eq!(again.crs_to_tiplocs["STP"].len(), 3);
+    }
+
+    #[test]
+    fn thameslink_to_the_main_line_at_st_pancras_changes_in_15() {
+        let data = grouped();
+        // STPXBOX -> STPX: the boarded STPX's 15 (EM0 at 14 is missed).
+        assert_eq!(
+            plan(&data, "BDM", "LEI", 0),
+            Some((uids(&["TL1", "EM1"]), 620))
+        );
+    }
+
+    #[test]
+    fn boarding_at_stpanci_costs_its_own_35() {
+        let data = grouped();
+        // 540 + 35 = 575: EU1 at 574 is missed.
+        assert_eq!(
+            plan(&data, "BDM", "PAR", 0),
+            Some((uids(&["TL1", "EU2"]), 700))
+        );
+    }
+
+    #[test]
+    fn the_extra_change_minutes_apply_inside_a_group() {
+        let data = grouped();
+        // 15 + 5 = 20: 560.
+        assert_eq!(
+            plan(&data, "BDM", "LEI", 5),
+            Some((uids(&["TL1", "EM3"]), 625))
+        );
+        assert_eq!(
+            arrive_by(&data, "BDM", "LEI", 625, 5).map(|p| p.0),
+            Some(uids(&["TL1", "EM3"]))
+        );
+        assert_eq!(plan(&data, "BDM", "LEI", 21), None);
+    }
+
+    #[test]
+    fn paddington_and_reading_changes_use_the_boarded_tiplocs_time() {
+        let data = grouped();
+        // Elizabeth line to GWR: 15 (GW0 at 14 missed).
+        assert_eq!(
+            plan(&data, "ABW", "SWA", 0),
+            Some((uids(&["EL1", "GW1"]), 651))
+        );
+        // Reading 4A to 4B: 7 (R2A at 6 missed).
+        assert_eq!(
+            plan(&data, "SLO", "OXF", 0),
+            Some((uids(&["R1", "R2B"]), 571))
+        );
+    }
+
+    #[test]
+    fn from_the_public_crs_includes_thameslink_and_a_member_stays_narrow() {
+        let data = grouped();
+        let (stp, _) = forward(
+            &data,
+            &tiplocs(&data, "STP"),
+            &tiplocs(&data, "GTW"),
+            0,
+            None,
+        );
+        assert_eq!(stp, Some((uids(&["TL2"]), 650)));
+        let (spl, _) = forward(
+            &data,
+            &tiplocs(&data, "SPL"),
+            &tiplocs(&data, "GTW"),
+            0,
+            None,
+        );
+        assert_eq!(spl, Some((uids(&["TL2"]), 650)));
+        // From SPL only the Thameslink platforms' own trains: nothing to
+        // Paris (STPANCI) or Leicester (STPX).
+        assert_eq!(
+            forward(
+                &data,
+                &tiplocs(&data, "SPL"),
+                &tiplocs(&data, "LEI"),
+                0,
+                None
+            )
+            .0,
+            None
+        );
+        assert_eq!(
+            forward(
+                &data,
+                &tiplocs(&data, "SPL"),
+                &tiplocs(&data, "PAR"),
+                0,
+                None
+            )
+            .0,
+            None
+        );
+        // From STP all three platform sets leave.
+        assert_eq!(
+            plan(&data, "STP", "LEI", 0).map(|p| p.0),
+            Some(uids(&["EM0"]))
+        );
+        assert_eq!(
+            plan(&data, "STP", "PAR", 0).map(|p| p.0),
+            Some(uids(&["EU1"]))
+        );
+        // Flag off, `STP` is STPX alone.
+        let off = base();
+        assert_eq!(plan(&off, "STP", "GTW", 0), None);
+    }
+
+    #[test]
+    fn avoiding_the_public_crs_excludes_its_members_and_a_member_does_not() {
+        let data = grouped();
+        let (from, to) = (tiplocs(&data, "BDM"), tiplocs(&data, "LEI"));
+        let avoid = |crs: &str| {
+            Restrictions::default().with_extra(Vec::<String>::new(), tiplocs(&data, crs))
+        };
+        // Avoiding STP avoids SPL's platforms: the Thameslink train is out.
+        assert!(
+            forward(&data, &from, &to, 0, Some(avoid("STP")))
+                .0
+                .is_none()
+        );
+        assert!(
+            forward(&data, &from, &to, 0, Some(avoid("SPL")))
+                .0
+                .is_none()
+        );
+        // Avoiding the international platforms (a member) leaves the
+        // Thameslink to main-line change alone.
+        assert!(
+            forward(&data, &from, &to, 0, Some(avoid("SPX")))
+                .0
+                .is_some()
+        );
+        assert!(avoid_covers(&data, "STP", "STPXBOX"));
+        assert!(!avoid_covers(&data, "SPX", "STPXBOX"));
+    }
+
+    fn avoid_covers(data: &InterchangeData, crs: &str, tiploc: &str) -> bool {
+        tiplocs(data, crs).iter().any(|t| t == tiploc)
+    }
+
+    #[test]
+    fn a_link_left_from_a_member_is_usable_from_the_whole_station() {
+        let data = grouped();
+        // N1 arrives at STPX; the walk is SPL's own link: 600 + 8.
+        assert_eq!(
+            plan(&data, "LEI", "EUS", 0),
+            Some((uids(&["N1", "WALK 8"]), 608))
+        );
+    }
+
+    #[test]
+    fn arrive_by_matches_the_forward_search_in_a_group() {
+        let data = grouped();
+        for (from, to, deadline, extra) in [
+            ("BDM", "LEI", 620, 0),
+            ("BDM", "LEI", 625, 5),
+            ("BDM", "PAR", 700, 0),
+            ("ABW", "SWA", 651, 0),
+            ("SLO", "OXF", 571, 0),
+            // Through a member's own link, to the station's other platforms.
+            ("LEI", "EUS", 608, 0),
+        ] {
+            let forwards = plan(&data, from, to, extra);
+            let backwards = arrive_by(&data, from, to, deadline, extra);
+            assert!(forwards.is_some(), "{from} to {to}");
+            assert_eq!(
+                backwards.map(|p| p.0),
+                forwards.map(|p| p.0),
+                "{from} to {to} by {deadline}"
+            );
+        }
+        // And too early for the change: no plan either way.
+        assert_eq!(arrive_by(&data, "BDM", "LEI", 619, 0), None);
+        // Flag off there is none at all.
+        assert_eq!(arrive_by(&base(), "BDM", "LEI", 700, 0), None);
+        assert_eq!(arrive_by(&base(), "LEI", "EUS", 700, 0), None);
+    }
+
+    #[test]
+    fn two_members_of_a_group_are_one_station() {
+        let data = grouped();
+        assert!(same_station_group(&data, "SPL", "STP"));
+        assert!(same_station_group(&data, "spl", "SPX"));
+        assert!(!same_station_group(&data, "SPL", "PAD"));
+        assert!(!same_station_group(&data, "SPL", "EUS"));
+        // Never with the flag off.
+        assert!(!same_station_group(&base(), "SPL", "STP"));
+    }
+
+    #[test]
+    fn a_public_crs_matches_a_call_at_any_member() {
+        use crate::data::leg_validation::{Call, LegCallError, check_calls, check_calls_in};
+        let call = |crs: &str| Call {
+            crs: Some(crs.to_string()),
+            calls: true,
+            can_board: true,
+            can_alight: true,
+        };
+        let calls = [call("BDM"), call("SPL"), call("GTW")];
+        assert_eq!(
+            check_calls(&calls, Some("STP"), Some("GTW")),
+            Err(LegCallError::DoesNotCallAtOrigin)
+        );
+        assert_eq!(
+            check_calls_in(&calls, Some("STP"), Some("GTW"), None),
+            check_calls(&calls, Some("STP"), Some("GTW"))
+        );
+        let groups = groups();
+        assert_eq!(
+            check_calls_in(&calls, Some("STP"), Some("GTW"), Some(&groups)),
+            Ok(())
+        );
+        // A member's code stays narrow.
+        assert_eq!(
+            check_calls_in(&calls, Some("SPX"), Some("GTW"), Some(&groups)),
+            Err(LegCallError::DoesNotCallAtOrigin)
+        );
+        assert_eq!(
+            check_calls_in(&calls, Some("SPL"), Some("GTW"), Some(&groups)),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_first_load_ends_once_groups_are_held() {
+        crate::data::crs_groups::replace(StationGroups::default());
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::data::crs_groups::wait_first_load(),
+        )
+        .await
+        .expect("returns at once");
+    }
+}
+
+/// `fetch_interchange_data_with` against the migrated schema.
+#[cfg(test)]
+mod station_groups_sqlx_tests {
+    use ds_store::station_groups::StationGroups;
+
+    use super::*;
+
+    async fn seed(pool: &PgPool) {
+        for (tiploc, crs, minutes) in [
+            ("STPX", "STP", 15),
+            ("STPXBOX", "SPL", 15),
+            ("STPANCI", "SPX", 35),
+        ] {
+            sqlx::query(
+                "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence, change_time_minutes) \
+                 VALUES ($1, $2, $1, $1, 1, $3) \
+                 ON CONFLICT (tiploc) DO UPDATE SET crs = EXCLUDED.crs, change_time_minutes = EXCLUDED.change_time_minutes",
+            )
+            .bind(tiploc)
+            .bind(crs)
+            .bind(minutes)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    /// With the groups the interchange data has the map, the widened public
+    /// CRS and no link inside the group; without them it is as before; with
+    /// an empty table of groups it is the same as without.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_groups_are_baked_into_the_interchange_data_only_when_given(pool: PgPool) {
+        seed(&pool).await;
+        let off = fetch_interchange_data_with(&pool, None).await.unwrap();
+        assert!(off.station_of_crs.is_empty());
+        assert_eq!(off.crs_to_tiplocs["STP"], ["STPX"]);
+
+        let groups = StationGroups::load(&pool).await.unwrap();
+        let on = fetch_interchange_data_with(&pool, Some(&groups))
+            .await
+            .unwrap();
+        assert_eq!(on.station_of_crs["SPL"], "STP");
+        let mut stp = on.crs_to_tiplocs["STP"].clone();
+        stp.sort();
+        assert_eq!(stp, ["STPANCI", "STPX", "STPXBOX"]);
+        assert_eq!(on.crs_to_tiplocs["SPL"], ["STPXBOX"]);
+        for (from, links) in &on.fixed_links_from_crs {
+            for link in links {
+                assert!(
+                    on.station_of_crs
+                        .get(from)
+                        .is_none_or(|station| on.station_of_crs.get(&link.to_crs) != Some(station)),
+                    "{from} -> {} is inside a group",
+                    link.to_crs
+                );
+            }
+        }
+
+        let empty = fetch_interchange_data_with(&pool, Some(&StationGroups::default()))
+            .await
+            .unwrap();
+        assert!(empty.station_of_crs.is_empty());
+        assert_eq!(empty.crs_to_tiplocs, off.crs_to_tiplocs);
+        assert_eq!(empty.fixed_links_from_crs, off.fixed_links_from_crs);
     }
 }

@@ -50,7 +50,7 @@ use std::rc::Rc;
 use chrono::NaiveDate;
 use schedule_query::{
     Connection, FixedLink, InterchangeData, LinkWindow, StopCode, TripCode, fixed_links_between,
-    normalize_tiploc, sibling_tiplocs,
+    normalize_tiploc, sibling_tiplocs, station_links_from, station_member_crs,
 };
 
 use crate::csa::{Goal, Journey, ScanOptions, scan};
@@ -153,8 +153,24 @@ fn code(tiploc: &str) -> StopCode {
 
 impl<'a> Reverse<'a> {
     fn new(options: &ArriveByOptions<'a>, restrictions: Option<&'a Restrictions>) -> Self {
+        let interchange: &'a InterchangeData = options.interchange;
         let mut links_into: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
-        for (from_crs, links) in &options.interchange.fixed_links_from_crs {
+        // A station group's links are one set (`station_links_from`, as the
+        // forward searches read them), keyed by the group's public CRS:
+        // once per group, however many members have links of their own.
+        let mut grouped: HashSet<&'a str> = HashSet::new();
+        for (from_crs, links) in &interchange.fixed_links_from_crs {
+            if let Some(station) = interchange.station_of_crs.get(from_crs) {
+                if grouped.insert(station.as_str()) {
+                    for link in station_links_from(interchange, station) {
+                        let sources = links_into.entry(link.to_crs.as_str()).or_default();
+                        if !sources.contains(&station.as_str()) {
+                            sources.push(station.as_str());
+                        }
+                    }
+                }
+                continue;
+            }
             for link in links {
                 let sources = links_into.entry(link.to_crs.as_str()).or_default();
                 if !sources.contains(&from_crs.as_str()) {
@@ -287,23 +303,54 @@ impl<'a> Reverse<'a> {
 
     /// The fixed links into `stop`'s CRS, by the CRS they leave from (see
     /// [`LinkBack`]): read once per search (DS-225).
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "only links of strictly positive minutes are listed"
-    )]
     fn links_back(&self, stop: StopCode) -> Rc<[LinkBack<'a>]> {
         if let Some(cached) = self.links_back.borrow().get(&stop) {
             return Rc::clone(cached);
         }
         let interchange: &'a InterchangeData = self.interchange;
         let mut backs: Vec<LinkBack<'a>> = Vec::new();
-        if let Some(crs) = interchange.tiploc_to_crs.get(stop.as_str())
-            && let Some(sources) = self.links_into.get(crs.as_str())
-        {
+        if let Some(own_crs) = interchange.tiploc_to_crs.get(stop.as_str()) {
+            // The CRSs a link can land on this stop through: its own and,
+            // in a station group, the group's public CRS (whose TIPLOCs
+            // include every member's; see `crs_to_tiplocs`).
+            let mut landing: Vec<&'a str> = vec![own_crs.as_str()];
+            if let Some(station) = interchange.station_of_crs.get(own_crs.as_str())
+                && station != own_crs
+            {
+                landing.push(station.as_str());
+            }
+            for crs in landing {
+                self.links_back_into(crs, &mut backs);
+            }
+        }
+        let backs: Rc<[LinkBack<'a>]> = backs.into();
+        self.links_back.borrow_mut().insert(stop, Rc::clone(&backs));
+        backs
+    }
+
+    /// The [`LinkBack`]s into `crs`, appended to `backs`.
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "only links of strictly positive minutes are listed"
+    )]
+    fn links_back_into(&self, crs: &'a str, backs: &mut Vec<LinkBack<'a>>) {
+        let interchange: &'a InterchangeData = self.interchange;
+        if let Some(sources) = self.links_into.get(crs) {
             for &from_crs in sources {
-                let links: Vec<&'a FixedLink> = fixed_links_between(interchange, from_crs, crs)
-                    .filter(|link| restrictions::allows_link(self.restrictions, link))
-                    .collect();
+                let links: Vec<&'a FixedLink> = if interchange.station_of_crs.contains_key(from_crs)
+                {
+                    // Exact destination, the whole group's links (the same
+                    // set `fixed_link_between_where` reads going forward).
+                    station_links_from(interchange, from_crs)
+                        .into_iter()
+                        .filter(|link| link.to_crs == crs)
+                        .filter(|link| restrictions::allows_link(self.restrictions, link))
+                        .collect()
+                } else {
+                    fixed_links_between(interchange, from_crs, crs)
+                        .filter(|link| restrictions::allows_link(self.restrictions, link))
+                        .collect()
+                };
                 let mut minutes: Vec<u32> = links
                     .iter()
                     .filter(|link| link.minutes > 0)
@@ -311,11 +358,17 @@ impl<'a> Reverse<'a> {
                     .collect();
                 minutes.sort_unstable();
                 minutes.dedup();
-                let from: Vec<StopCode> = interchange
-                    .crs_to_tiplocs
-                    .get(from_crs)
-                    .map(|tiplocs| tiplocs.iter().map(|t| code(t)).collect())
-                    .unwrap_or_default();
+                // Every stop of the source station: in a group, every
+                // member's (a link leaves the whole station).
+                let mut from: Vec<StopCode> = Vec::new();
+                for member in station_member_crs(interchange, from_crs) {
+                    for tiploc in interchange.crs_to_tiplocs.get(member).into_iter().flatten() {
+                        let stop = code(tiploc);
+                        if !from.contains(&stop) {
+                            from.push(stop);
+                        }
+                    }
+                }
                 backs.push(LinkBack {
                     links,
                     minutes,
@@ -323,9 +376,6 @@ impl<'a> Reverse<'a> {
                 });
             }
         }
-        let backs: Rc<[LinkBack<'a>]> = backs.into();
-        self.links_back.borrow_mut().insert(stop, Rc::clone(&backs));
-        backs
     }
 
     /// Records that `tiploc` may be arrived at, at `state`, as late as
@@ -838,6 +888,7 @@ mod tests {
 
     fn interchange(change_times: &[(&str, i32)]) -> InterchangeData {
         InterchangeData {
+            station_of_crs: HashMap::new(),
             modal_change: schedule_query::ModalChangeBuffer::default(),
             change_time_by_tiploc: change_times
                 .iter()

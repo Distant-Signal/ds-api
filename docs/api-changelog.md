@@ -40,6 +40,28 @@ now come from one chain: the `tocs` name, else DS's own
   cannot name (at most 50 codes), so a new unnamed code can be alerted on.
   See `docs/operator-names.md`.
 
+## 2026-12-01: `TRIP_PLAN_STATION_GROUPS` plans changes inside a station group (DS-638, off by default)
+
+Additive, and off: with `TRIP_PLAN_STATION_GROUPS` unset (chart value
+`api.tripPlanStationGroups`, to be added in ds-deploy) nothing changes.
+Reads ds-core v0.21.0 (the api pin moves to it) and the groups the api already
+loads (`station_crs_groups`); no migration, grant or new response field.
+
+- **On**, a journey can change between the members of a station group
+  (St Pancras `STP`, `SPL`, `SPX`; Paddington `PAD`, `PDX`; Reading `RDG`,
+  `RDZ`; Liverpool and the others in ds-core's table) at the boarded TIPLOC's
+  own change time, not "no change possible": Thameslink to a main-line train
+  at St Pancras 15 minutes, boarding at the international platforms 35,
+  Elizabeth line to GWR at Paddington 15, Reading 4A to 4B 7. `/Trips/plan`
+  (forward and `arriveBy`) and the saved-journey checks agree.
+- A group's public CRS in `from`, `to`, `via`, `avoid`, `avoidStop` and
+  `avoidChange` covers every member (`from=STP` includes the Thameslink
+  departures); a member's own CRS stays narrow (`from=SPL`). Legs still name
+  the member station they used.
+- The groups are read at startup and baked into the cached graphs: a ds-core
+  release that changes them reaches the planner with the next restart.
+- `api.ts` and the OpenAPI document are unchanged.
+
 ## 2026-12-01: bus and ferry rows on the live departures, data labels for platform members (DS-638)
 
 Additive. Reads ds-core v0.20.1 (the api pin moves from v0.19.0); the

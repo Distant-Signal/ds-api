@@ -89,6 +89,7 @@ fn interchange(with_tube: bool, with_stand_in: bool) -> InterchangeData {
         ("BRGHTN", "BTN"),
     ];
     InterchangeData {
+        station_of_crs: std::collections::HashMap::new(),
         modal_change: ModalChangeBuffer::default(),
         change_time_by_tiploc: tiplocs.iter().map(|(t, _)| ((*t).to_string(), 5)).collect(),
         tiploc_to_crs: tiplocs

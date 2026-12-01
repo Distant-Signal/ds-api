@@ -81,6 +81,7 @@ fn interchange() -> InterchangeData {
         ("FAR", "FAR"),
     ];
     InterchangeData {
+        station_of_crs: HashMap::new(),
         modal_change: ModalChangeBuffer::default(),
         change_time_by_tiploc: HashMap::from([("MID".to_string(), 5), ("MIDB".to_string(), 3)]),
         tiploc_to_crs: tiplocs
