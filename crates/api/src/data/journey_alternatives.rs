@@ -16,6 +16,7 @@ use sqlx::PgPool;
 
 use crate::data::alternative_ranking::{self, Candidate, CandidateTrain, Context, Fit, Pick};
 use crate::data::journeys::{ItineraryLeg, UntrackedLeg};
+use crate::data::operator_groups;
 use crate::data::queries;
 use crate::data::trip_plan_live;
 use crate::data::trip_planning_itinerary::{PlannedItinerary, PlannedLeg};
@@ -439,12 +440,14 @@ pub async fn station_names(pool: &PgPool, codes: &[String]) -> HashMap<String, S
         })
 }
 
-/// Operator names by ATOC code (best effort).
+/// Operator names by ATOC code (best effort), through
+/// [`operator_groups::operator_display_name`]: the `tocs` name, else DS's
+/// own name for the code (`TW`, `QC`, `LF`). A code neither names is absent.
 pub async fn operator_names(pool: &PgPool, codes: &[String]) -> HashMap<String, String> {
     if codes.is_empty() {
         return HashMap::new();
     }
-    sqlx::query_as::<_, (String, String)>(
+    let tocs: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
         "SELECT atoc_code::text, name FROM tocs WHERE atoc_code::text = ANY($1)",
     )
     .bind(codes)
@@ -456,7 +459,15 @@ pub async fn operator_names(pool: &PgPool, codes: &[String]) -> HashMap<String, 
             HashMap::new()
         },
         |rows| rows.into_iter().collect(),
-    )
+    );
+    codes
+        .iter()
+        .filter_map(|code| {
+            let name =
+                operator_groups::operator_display_name(code, tocs.get(code).map(String::as_str))?;
+            Some((code.clone(), name))
+        })
+        .collect()
 }
 
 /// An itinerary's legs as [`SuggestionLeg`]s, `None` when a train leg's
@@ -1036,5 +1047,25 @@ mod db_tests {
         assert_eq!(names["ZRZ"], "Zed Reading");
         assert!(!names.contains_key("ZRQ"), "{names:?}");
         assert!(super::station_names(&pool, &[]).await.is_empty());
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn operator_names_use_tocs_then_the_display_name_file_then_nothing(pool: sqlx::PgPool) {
+        sqlx::query(
+            "INSERT INTO tocs (atoc_code, name, legal_name) VALUES \
+             ('ZV', 'Zed Vee', 'Zed Vee'), ('QC', 'Tocs CalMac', 'Tocs CalMac')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let codes = ["LF", "TW", "ZV", "QC", "ZU"].map(String::from);
+        let names = super::operator_names(&pool, &codes).await;
+        assert_eq!(names["LF"], "Lumo");
+        assert_eq!(names["TW"], "Tyne and Wear Metro");
+        assert_eq!(names["ZV"], "Zed Vee");
+        // A `tocs` name is never overridden.
+        assert_eq!(names["QC"], "Tocs CalMac");
+        assert!(!names.contains_key("ZU"), "{names:?}");
     }
 }

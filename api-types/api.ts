@@ -6053,7 +6053,7 @@ export type TrainSearchDates = { from: string, to: string, publishedFrom: string
 
 /**
  * An operator the search's `operator` can name; `name` is `null` for a
- * code `tocs` lacks.
+ * code neither `tocs` nor `operator-names.csv` names.
  */
 export type TrainSearchOperator = { code: string, name: string | null, };
 

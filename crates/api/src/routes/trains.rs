@@ -691,8 +691,8 @@ pub(crate) struct TrainSearchDates {
 ///
 /// `200 {"operators": [{"code", "name"}]}`, by code: every `tocs` operator
 /// with its name, then joined by each operator code the published
-/// timetable carries that `tocs` lacks, whose `name` is `null` (a client
-/// shows the code). The search itself checks a code against the dates it
+/// timetable carries that `tocs` lacks, named from `operator-names.csv` when
+/// DS has a name and `null` otherwise (a client shows the code). The search itself checks a code against the dates it
 /// covers (see `check_known_operators`), so a code listed here can still
 /// match no train on a given date.
 async fn get_trains_search_operators(
@@ -716,7 +716,7 @@ pub(crate) struct TrainSearchOperators {
 }
 
 /// An operator the search's `operator` can name; `name` is `null` for a
-/// code `tocs` lacks.
+/// code neither `tocs` nor `operator-names.csv` names.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 pub(crate) struct TrainSearchOperator {
     code: String,

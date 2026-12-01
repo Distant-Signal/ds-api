@@ -1030,12 +1030,19 @@ fn spawn_background_loops(app: &App, shutdown: &api::shutdown::ShutdownSignal) -
         app.database.clone(),
         shutdown.triggered(),
     ));
+    // The gauge of timetable operator codes with no display name, whatever
+    // API_BACKGROUND_LOOPS says (read-only, every process reports its own).
+    let unnamed_operators = tokio::spawn(data::operator_groups::unnamed_gauge_loop(
+        app.database.clone(),
+        shutdown.triggered(),
+    ));
     let break_sweep: Vec<tokio::task::JoinHandle<()>> = break_sweep
         .into_iter()
         .chain(plan_sweep)
         .chain(bank_holidays)
         .chain(std::iter::once(prewarm))
         .chain(std::iter::once(crs_groups))
+        .chain(std::iter::once(unnamed_operators))
         .collect();
     if !app.config.background_loops {
         tracing::info!(

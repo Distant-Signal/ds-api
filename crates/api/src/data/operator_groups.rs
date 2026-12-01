@@ -89,9 +89,21 @@ pub fn groups() -> &'static BTreeMap<String, OperatorGroup> {
     &GROUPS
 }
 
-/// DS display names for timetable codes `tocs` doesn't name (`TW`).
+/// DS display names for timetable codes `tocs` doesn't name (`TW`, `QC`,
+/// `LF`).
 pub fn names() -> &'static BTreeMap<String, String> {
     &NAMES
+}
+
+/// The one chain every operator display name goes through: the `tocs` name
+/// (RDM Knowledgebase) when it has one, else DS's own [`names`]
+/// (`operator-names.csv`), else `None` (the caller shows the code). A
+/// `tocs` name is never overridden.
+pub fn operator_display_name(code: &str, tocs_name: Option<&str>) -> Option<String> {
+    tocs_name
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| names().get(&code.to_ascii_uppercase()).cloned())
 }
 
 /// One named operator group: its members as API codes.
@@ -171,10 +183,107 @@ pub async fn running_operators(
     Ok(rows
         .into_iter()
         .map(|(code, name)| {
-            let name = name.or_else(|| names().get(&code).cloned());
+            let name = operator_display_name(&code, name.as_deref());
             (code, name)
         })
         .collect())
+}
+
+/// How often [`unnamed_gauge_loop`] recounts.
+pub const UNNAMED_GAUGE_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// The most codes the unnamed-operator gauge labels.
+pub const UNNAMED_GAUGE_MAX_CODES: usize = 50;
+
+/// Name of the gauge counting `schedule_services` rows, from today on, of
+/// each operator code [`operator_display_name`] cannot name (`code` label,
+/// at most [`UNNAMED_GAUGE_MAX_CODES`] codes). A series above 0 means a
+/// code needs a row in `operator-names.csv` (or `tocs`).
+pub const UNNAMED_GAUGE: &str = "operator_codes_unnamed";
+
+/// Every operator code the timetable runs from today on that
+/// [`operator_display_name`] cannot name, with its `schedule_services` row
+/// count, busiest first then by code.
+pub async fn unnamed_operator_codes(pool: &sqlx::PgPool) -> anyhow::Result<Vec<(String, i64)>> {
+    let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT s.code, t.name, s.n FROM \
+           (SELECT operator_atoc AS code, COUNT(*) AS n FROM schedule_services \
+             WHERE service_date >= current_date AND operator_atoc IS NOT NULL \
+             GROUP BY operator_atoc) s \
+         LEFT JOIN tocs t ON t.atoc_code::text = s.code \
+         ORDER BY s.code",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(unnamed_from(rows))
+}
+
+fn unnamed_from(rows: Vec<(String, Option<String>, i64)>) -> Vec<(String, i64)> {
+    let mut unnamed: Vec<(String, i64)> = rows
+        .into_iter()
+        .filter(|(code, name, _)| operator_display_name(code, name.as_deref()).is_none())
+        .map(|(code, _, n)| (code, n))
+        .collect();
+    unnamed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    unnamed
+}
+
+/// Codes the gauge has labelled, so a code that gets a name is set to 0.
+static GAUGED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Recounts [`unnamed_operator_codes`] into the `code`-labelled gauge
+/// `distant_signal_operator_codes_unnamed`; a failed read is logged and
+/// leaves the gauge as it was.
+pub async fn refresh_unnamed_gauge(pool: &sqlx::PgPool) {
+    let unnamed = match unnamed_operator_codes(pool).await {
+        Ok(unnamed) => unnamed,
+        Err(err) => {
+            tracing::warn!(error = ?err, "could not count unnamed operator codes");
+            return;
+        }
+    };
+    if !unnamed.is_empty() {
+        tracing::warn!(
+            codes = ?unnamed.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>(),
+            "timetable operator codes with no display name: add them to operator-names.csv"
+        );
+    }
+    let mut gauged = GAUGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let current: std::collections::BTreeSet<String> = unnamed
+        .iter()
+        .take(UNNAMED_GAUGE_MAX_CODES)
+        .map(|(code, _)| code.clone())
+        .collect();
+    for code in gauged.difference(&current) {
+        metrics::gauge!(ds_runtime::metrics::metric_name(UNNAMED_GAUGE), "code" => code.clone())
+            .set(0.0);
+    }
+    for (code, rows) in unnamed.into_iter().take(UNNAMED_GAUGE_MAX_CODES) {
+        #[expect(clippy::cast_precision_loss, reason = "a row count is far below 2^52")]
+        metrics::gauge!(ds_runtime::metrics::metric_name(UNNAMED_GAUGE), "code" => code)
+            .set(rows as f64);
+    }
+    *gauged = current;
+}
+
+/// [`refresh_unnamed_gauge`] now and every [`UNNAMED_GAUGE_EVERY`], until
+/// `stop` completes.
+pub async fn unnamed_gauge_loop(pool: sqlx::PgPool, stop: impl Future<Output = ()>) {
+    let work = async {
+        let mut tick = tokio::time::interval(UNNAMED_GAUGE_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            refresh_unnamed_gauge(&pool).await;
+        }
+    };
+    tokio::select! {
+        () = work => {}
+        () = stop => {}
+    }
 }
 
 /// `GET /Trips/operators`'s body.
@@ -427,6 +536,106 @@ mod tests {
         let body = serde_json::to_value(catalogue()).unwrap();
         assert_eq!(body["groups"][0]["code"], "GTR");
         assert_eq!(body["dsOperators"][0]["code"], "ds:DLR");
-        assert_eq!(body["names"]["QC"], "CalMac ferries");
+        assert_eq!(body["names"]["QC"], "CalMac");
+    }
+
+    #[test]
+    fn the_display_name_chain_is_tocs_then_the_csv_then_none() {
+        assert_eq!(operator_display_name("LF", None).as_deref(), Some("Lumo"));
+        assert_eq!(
+            operator_display_name("lf", Some("")).as_deref(),
+            Some("Lumo")
+        );
+        assert_eq!(
+            operator_display_name("TW", None).as_deref(),
+            Some("Tyne and Wear Metro")
+        );
+        assert_eq!(operator_display_name("QC", None).as_deref(), Some("CalMac"));
+        assert_eq!(
+            operator_display_name("LF", Some("From tocs")).as_deref(),
+            Some("From tocs")
+        );
+        assert_eq!(operator_display_name("ZZ", None), None);
+    }
+
+    #[test]
+    fn unnamed_codes_are_those_the_chain_cannot_name() {
+        let rows = vec![
+            ("LF".to_owned(), None, 10),
+            ("ZY".to_owned(), None, 3),
+            ("ZZ".to_owned(), None, 7),
+            ("VT".to_owned(), Some("Avanti".to_owned()), 99),
+        ];
+        assert_eq!(
+            unnamed_from(rows),
+            vec![("ZZ".to_owned(), 7), ("ZY".to_owned(), 3)]
+        );
+    }
+}
+
+/// `#[sqlx::test]`s: each makes a database, so the per-service role passes
+/// skip this module (`SQLX_TEST_SKIPS`, scripts/db-tests.py).
+#[cfg(test)]
+mod db_tests {
+    use sqlx::PgPool;
+
+    async fn service(pool: &PgPool, uid: &str, atoc: &str) {
+        sqlx::query(
+            "INSERT INTO schedule_services (service_date, uid, mode, stp, operator_atoc) \
+             VALUES ('2099-11-04', $1, 'train', 'P', $2)",
+        )
+        .bind(uid)
+        .bind(atoc)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The guard: every `operator_atoc` the timetable carries resolves
+    /// through [`super::operator_display_name`]. Against production's
+    /// timetable the same query lists what needs a row in
+    /// `operator-names.csv`; here it proves the chain over a fixture of the
+    /// codes `tocs` lacked (`LF`, `TW`, `QC`), one `tocs` names and one
+    /// nothing names.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn every_timetable_operator_code_resolves_through_the_chain(pool: PgPool) {
+        sqlx::query(
+            "INSERT INTO tocs (atoc_code, name, legal_name) VALUES ('ZV', 'Zed Vee', 'Zed Vee')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (uid, atoc) in [
+            ("Z00001", "LF"),
+            ("Z00002", "TW"),
+            ("Z00003", "QC"),
+            ("Z00004", "ZV"),
+            ("Z00005", "ZV"),
+            ("Z00006", "ZU"),
+        ] {
+            service(&pool, uid, atoc).await;
+        }
+        let unnamed = super::unnamed_operator_codes(&pool).await.unwrap();
+        let codes: Vec<&str> = unnamed.iter().map(|(code, _)| code.as_str()).collect();
+        assert_eq!(
+            codes,
+            ["ZU"],
+            "operator codes with no display name: {codes:?}"
+        );
+        let running = super::running_operators(&pool).await.unwrap();
+        let name = |code: &str| {
+            running
+                .iter()
+                .find(|(c, _)| c == code)
+                .unwrap_or_else(|| panic!("{code} not running"))
+                .1
+                .clone()
+        };
+        assert_eq!(name("LF").as_deref(), Some("Lumo"));
+        assert_eq!(name("ZV").as_deref(), Some("Zed Vee"));
+        assert_eq!(name("ZU"), None);
+        // The gauge refresh runs against the same data.
+        super::refresh_unnamed_gauge(&pool).await;
     }
 }

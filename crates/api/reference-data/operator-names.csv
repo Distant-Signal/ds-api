@@ -1,24 +1,21 @@
 # Display names for operator codes the timetable carries but the `tocs`
-# list does not name, for GET /Trips/operator-groups (`names`) and the
-# planner's operator picker. Compiled into the api
-# (crates/api/src/data/operator_groups.rs). See
-# docs/superpowers/specs/2026-10-31-planner-operator-filtering-design.md §3.1
-# and §11 item 9. Identified from the timetable only:
+# list (the RDM Knowledgebase feed) does not name. This is the fallback in
+# `operator_groups::operator_display_name` (tocs name, else this file, else
+# no name), used for every operatorName the api serves (station boards,
+# train detail, alternatives, the planner's /Trips/operators and
+# /Trips/operator-groups `names`). A `tocs` name always wins. Compiled into
+# the api (crates/api/src/data/operator_groups.rs). ds-core's
+# extra-toc-codes.csv is validator-only and not read here.
 #
-# TW: 174 trains a weekday on the Tyne and Wear Metro's own route (Newcastle
-#     Airport - Newcastle - Sunderland - South Hylton), sharing the Sunderland
-#     line with Northern.
-# QC: ferries only (77 a weekday), e.g. Ullapool - Stornoway.
-# LF: 10 express passenger trains (category XX) a weekday, open access
-#     (retail service IDs LF1xxxxx): London Euston - Stirling via Milton
-#     Keynes, Nuneaton, Crewe, Preston, Carlisle, Lockerbie, Motherwell,
-#     Whifflet, Greenfaulds and Larbert, 5 each way, plus Preston - Euston
-#     (1A00) and Euston - Preston (1P04). That route and calling pattern is
-#     Grand Union's open-access Euston - Stirling service; recorded from that
-#     evidence on 2026-10-31, to be confirmed if `tocs` names the code.
+# TW: Tyne and Wear Metro, 174 trains a weekday on its own route (Newcastle
+#     Airport - Newcastle - Sunderland - South Hylton).
+# QC: CalMac, ferries only (about 95 a weekday), e.g. Ullapool - Stornoway.
+# LF: Lumo's West Coast company (open access, London Euston - Stirling,
+#     launched 25 May 2026). LD, the East Coast company, is also Lumo and
+#     is named by `tocs`.
 #
-# code: a 2-character ATOC code; name: what the picker shows.
+# code: a 2-character ATOC code; name: what clients show.
 code,name
 TW,Tyne and Wear Metro
-QC,CalMac ferries
-LF,Grand Union (London - Stirling)
+QC,CalMac
+LF,Lumo
