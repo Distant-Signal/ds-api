@@ -20,9 +20,9 @@
 //!   same one the `headcode` subselect in `trains::get_public_train_state`
 //!   uses.
 //!
-//! `operatorName` is additionally `None` when the code is not in `tocs`.
-//! On 2026-09-27 that was `TW` (Tyne and Wear Metro), `QC` and `LF`. The
-//! code is still returned in that case.
+//! `operatorName` comes through `operator_groups::operator_display_name`:
+//! the `tocs` name, else `operator-names.csv` (`TW`, `QC`, `LF`), else
+//! `None`. The code is still returned in that case.
 //!
 //! TRUST's own `toc_id` is deliberately NOT a fallback. It is the numeric
 //! TRUST business code (`"79"`, `"88"`, ...), not an ATOC code. Its mapping
@@ -33,6 +33,8 @@ use std::collections::HashMap;
 
 use chrono::NaiveDate;
 use sqlx::PgPool;
+
+use crate::data::operator_groups;
 
 /// One train's operator: the ATOC code, plus the `tocs` display name when
 /// the reference table knows that code.
@@ -70,7 +72,10 @@ pub async fn operators_for_trains(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(uid, code, name)| (uid, TrainOperator { code, name }))
+        .map(|(uid, code, name)| {
+            let name = operator_groups::operator_display_name(&code, name.as_deref());
+            (uid, TrainOperator { code, name })
+        })
         .collect())
 }
 

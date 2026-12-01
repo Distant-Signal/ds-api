@@ -930,8 +930,9 @@ pub async fn known_operator_codes(
 
 /// Every operator a train search can filter on: each `tocs` ATOC code with
 /// its name, and each `BX` operator code of the published timetable
-/// (`schedule_services`, every date it holds) that `tocs` lacks, with no
-/// name. Sorted by code. Backs `GET /public/trains/search/operators`.
+/// (`schedule_services`, every date it holds) that `tocs` lacks, named by
+/// `operator_groups::operator_display_name` when DS has a name for it. Sorted
+/// by code. Backs `GET /public/trains/search/operators`.
 pub async fn train_search_operators(pool: &PgPool) -> Result<Vec<(String, Option<String>)>> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT atoc_code::text AS code, name FROM tocs \
@@ -943,7 +944,13 @@ pub async fn train_search_operators(pool: &PgPool) -> Result<Vec<(String, Option
     )
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .map(|(code, name)| {
+            let name = crate::data::operator_groups::operator_display_name(&code, name.as_deref());
+            (code, name)
+        })
+        .collect())
 }
 
 /// Top-level `stations.accessibility` keys considered "accessibility or

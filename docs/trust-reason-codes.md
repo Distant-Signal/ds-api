@@ -18,7 +18,7 @@ All of them are additive and nullable.
 
 | Field | Meaning |
 |---|---|
-| `operatorCode`, `operatorName` | ATOC code from the CIF schedule (`BX`), and its name from `tocs` (`data::train_operator`) |
+| `operatorCode`, `operatorName` | ATOC code from the CIF schedule (`BX`), and its name from `tocs`, else `operator-names.csv` (`data::train_operator`, `docs/operator-names.md`) |
 | `cancelled` | `status == "cancelled"`, the TRUST-derived status. A reinstated train is not cancelled. |
 | `cancelReasonCode`, `cancelReason` | The latest `0002` `canx_reason_code`, and its glossary text. Served only while `cancelled` is true. |
 | `changeOfOriginReasonCode`, `changeOfOriginReason` | The latest `0006` `reason_code`, and its text |

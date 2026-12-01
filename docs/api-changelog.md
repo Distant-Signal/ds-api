@@ -3,6 +3,30 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-01: `operatorName` is no longer `null` for `LF`, `TW` and `QC`; Lumo is named correctly (DS-638)
+
+Additive: no field, type or route changes, and the OpenAPI document and
+`api-types/api.ts` are unchanged. `operatorName` (station boards, train
+detail, line trains, journey alternatives and regular-journey options) and
+the `name` of `GET /public/trains/search/operators` and `GET /Trips/operators`
+now come from one chain: the `tocs` name, else DS's own
+`operator-names.csv`, else `null` (show the code).
+
+- **Newly named.** `LF` is `Lumo` (the West Coast company, London Euston -
+  Stirling; `LD`, the East Coast company, was already `Lumo` in `tocs`),
+  `TW` is `Tyne and Wear Metro` and `QC` is `CalMac`. Before, boards and
+  train detail served `operatorName: null` for them.
+- **Naming fix.** `GET /Trips/operator-groups`'s `names.LF` was
+  `Grand Union (London - Stirling)`, a guess; it is `Lumo`. `names.QC` was
+  `CalMac ferries`; it is `CalMac`.
+- **Delay Repay.** A train or ticket with ATOC code `LF` gets Lumo's DR30
+  scheme and its claim link, as `LD` does; it used to fall back to DR15 and
+  the generic claim link.
+- **Guard.** `distant_signal_operator_codes_unnamed{code}` counts the
+  `schedule_services` rows from today on of each operator code the chain
+  cannot name (at most 50 codes), so a new unnamed code can be alerted on.
+  See `docs/operator-names.md`.
+
 ## 2026-12-01: bus and ferry rows on the live departures, data labels for platform members (DS-638)
 
 Additive. Reads ds-core v0.20.1 (the api pin moves from v0.19.0); the
@@ -32,6 +56,7 @@ unchanged.
 
 DS-MCP: no change needed. A client that lists departures can show a `mode`
 row as a bus or ferry.
+
 
 ## 2026-11-29: `API_REJECT_NUMERIC_IDS` refuses numeric ids in requests (stage 3 of the opaque ids, off by default)
 

@@ -2112,6 +2112,55 @@ mod db_tests {
         );
     }
 
+    /// `operatorName` comes from `tocs`, else `operator-names.csv` (`LF`,
+    /// `TW`, `QC`), else is `null` with the code still given.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn operator_names_fall_back_to_the_display_name_file(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        sqlx::query(
+            "INSERT INTO tocs (atoc_code, name, legal_name) VALUES ('ZQ', 'Zed Quick', 'Zed Quick')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (i, atoc) in ["LF", "TW", "QC", "ZQ", "ZX"].into_iter().enumerate() {
+            let uid = format!("ZB07{i}0");
+            timetable(
+                &pool,
+                DATE,
+                &uid,
+                &format!("11:{:02}:00", i * 5),
+                0,
+                None,
+                None,
+            )
+            .await;
+            sqlx::query(
+                "UPDATE schedule_destination_departures SET operator_atoc = $1 WHERE train_uid = $2",
+            )
+            .bind(atoc)
+            .bind(&uid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let router = router(pool, enabled(&[]));
+        let (body, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+        for (uid, code, name) in [
+            ("ZB0700", "LF", Some("Lumo")),
+            ("ZB0710", "TW", Some("Tyne and Wear Metro")),
+            ("ZB0720", "QC", Some("CalMac")),
+            ("ZB0730", "ZQ", Some("Zed Quick")),
+            ("ZB0740", "ZX", None),
+        ] {
+            let row = row(&body, uid);
+            assert_eq!(row["operator"], code);
+            assert_eq!(row["operatorName"], serde_json::json!(name), "{code}");
+        }
+    }
+
     /// A known station with no trains on the date (closed for engineering
     /// works) has an empty `200` board, either kind; a code nobody knows is
     /// a `404`, however the date reads.

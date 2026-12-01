@@ -266,6 +266,19 @@ pub const OPERATORS: &[OperatorRule] = &[
         room_supplement: false,
         claim: DR30_CLAIM,
     },
+    // Lumo's West Coast company (Euston - Stirling): same brand, scheme and
+    // claim page as `LD`, the East Coast company. No spellings: a ticket's
+    // "Lumo" text finds the `LD` rule above, which is identical. `LF` is
+    // not in toc-codes.csv (ds-core's extra-toc-codes.csv is validator-only).
+    OperatorRule {
+        name: "Lumo",
+        atoc: "LF",
+        spellings: &[],
+        scheme: Scheme::Dr30,
+        claim_url: "https://www.lumo.co.uk/help/delay-repay",
+        room_supplement: false,
+        claim: DR30_CLAIM,
+    },
     OperatorRule {
         name: "Heathrow Express",
         atoc: "HX",
@@ -810,6 +823,7 @@ mod tests {
             ("Caledonian Sleeper", "CS"),
             ("Hull Trains", "HT"),
             ("Lumo", "LD"),
+            ("Lumo", "LF"),
         ] {
             for s in [scheme(name), scheme_for(None, Some(atoc)).unwrap()] {
                 assert_eq!(s.scheme, Scheme::Dr30, "{name}/{atoc}");
@@ -831,6 +845,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lumo_lf_gets_the_lumo_dr30_scheme_and_claim_link() {
+        let lf = scheme_for(None, Some("LF")).unwrap();
+        assert_eq!(lf, scheme_for(None, Some("LD")).unwrap());
+        assert_eq!(lf.scheme, Scheme::Dr30);
+        assert_eq!(lf.claim_url, "https://www.lumo.co.uk/help/delay-repay");
+        assert_eq!(atoc_for_operator_text("LF"), Some("LF"));
+        assert_eq!(atoc_for_operator_text("Lumo"), Some("LD"));
     }
 
     #[test]
@@ -899,7 +923,8 @@ mod tests {
     #[test]
     fn every_atoc_code_is_in_the_reference_table() {
         let csv = ds_lines::reference_data::TOC_CODES_CSV;
-        for rule in OPERATORS {
+        // An alias rule (no spellings, `LF`) is not in toc-codes.csv.
+        for rule in OPERATORS.iter().filter(|rule| !rule.spellings.is_empty()) {
             let line = csv
                 .lines()
                 .find(|l| l.split(',').next() == Some(rule.atoc))
