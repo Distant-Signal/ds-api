@@ -150,6 +150,7 @@ mod tests {
 
     fn sample(crs: &str, board: Vec<StationDeparture>) -> common::StationSample {
         common::StationSample {
+            truncated_to: None,
             crs: crs.to_string(),
             polled_at: chrono::Utc::now(),
             departures: board,

@@ -834,6 +834,29 @@ export type EtaSource = "trust-propagated" | "darwin-estimated" | "previous-work
 export type FareBasis = "single" | "return" | "ticket";
 
 /**
+ * [`FetchFailure`] as served: `fetchFailure` on the departures envelope.
+ */
+export type FetchFailureJson = { 
+/**
+ * When the current run of failed fetches began, RFC 3339.
+ */
+firstFailedAt: string, 
+/**
+ * The latest failed fetch, RFC 3339.
+ */
+lastFailedAt: string, 
+/**
+ * Failed fetches in a row since the last good board.
+ */
+consecutiveFailures: number, 
+/**
+ * Why the latest fetch failed: `network`, `timeout`, `rate_limited`,
+ * `upstream_error` or `other`. A client must tolerate a word it does
+ * not know.
+ */
+reason: string, };
+
+/**
  * How well one alternative fits the ticket (§17.3, step 3).
  */
 export type Fit = "covered" | "coveredIfCancelled" | "check" | "likelyNewTicket";
@@ -5054,6 +5077,28 @@ export type StationCodes = { codes: Array<string>, };
  * a train. `scheduled`/`estimated` are LDBWS's own strings.
  */
 export type StationDeparture = { serviceId: string, operator: string, destinationCrs: string, destinationName: string | null, scheduled: string, estimated: string, isCancelled: boolean, delayMinutes: number, cancelReason: string | null, delayReason: string | null, skippedStations: Array<string>, platform: string | null, plannedPlatform: string | null, platformChanged: boolean, rsid: string | null, callingPoints: Array<BoardCallingPoint>, mode?: BoardMode, };
+
+/**
+ * `GET /public/stations/{crs}/departures?envelope=true`: the board with
+ * its age and its labelled gaps beside it.
+ */
+export type StationDepartures = { 
+/**
+ * When the board was polled, RFC 3339 (the `X-Generated-At` header);
+ * for a platform group's merged board, the oldest member's poll.
+ */
+polledAt: string, 
+/**
+ * Present only when the board was fetched with a reduced `numRows`
+ * (LDBWS answered 503 to the full request): the rows may be missing
+ * later services. Absent for a full board.
+ */
+truncatedTo?: number, 
+/**
+ * Present only while the latest fetch after `polledAt` failed: this is
+ * the last good board and it is going stale.
+ */
+fetchFailure?: FetchFailureJson, departures: Array<StationDeparture>, };
 
 /**
  * One group as `GET /Trips/station-groups` serves it.

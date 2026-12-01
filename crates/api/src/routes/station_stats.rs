@@ -78,6 +78,7 @@ async fn get_station_sample_stats(
     // any line without its own `severity_overrides`.
     let defaults = common::Defaults::default();
     let empty_sample = || common::StationSample {
+        truncated_to: None,
         crs: crs.clone(),
         polled_at: chrono::Utc::now(),
         departures: vec![],

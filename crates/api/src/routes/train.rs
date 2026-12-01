@@ -3923,12 +3923,14 @@ mod db_tests {
             &pool,
             &[
                 common::StationSample {
+                    truncated_to: None,
                     crs: "ZSA".to_string(),
                     polled_at: now,
                     departures: vec![row("9100002ZSBORG_1", &hhmm(origin_at), "ZZ999900"), ours],
                 },
                 // The main station whose board covers the sub-CRS TIPLOC.
                 common::StationSample {
+                    truncated_to: None,
                     crs: "ZSM".to_string(),
                     polled_at: now,
                     departures: vec![row("9100003ZSBMAIN", &hhmm(sub_at), "ZZ777700"), sub],

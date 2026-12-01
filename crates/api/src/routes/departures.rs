@@ -10,11 +10,13 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use serde::Deserialize;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::app::{App, Router};
 use crate::data::queries;
+use crate::data::station_gaps::{self, BoardGaps, FetchFailureJson};
 use crate::render::{
     ScheduleDepartureJson, StationDepartureJson, schedule_departure_json, station_departure_json,
 };
@@ -92,11 +94,25 @@ pub fn router() -> Router {
 /// field, because the body is a bare JSON array that existing clients
 /// (`frontend/components/TrackTrainForm.tsx`, the MCP) index directly;
 /// wrapping it in an object would break them.
+///
+/// **Labelled gaps** (DS-638; nothing is hidden, the last good board is
+/// always served): a board whose sample was fetched with a reduced
+/// `numRows` after a 503 may be missing later services, and a station whose
+/// fetches are failing is served from its last good sample, going stale.
+/// Both are labelled, only when set. As headers on the bare array:
+/// `X-Truncated-To` (the `numRows` used), and, only while the latest
+/// failed fetch is newer than the sample, `X-Fetch-Failing-Since` (when
+/// the run began, RFC 3339), `X-Fetch-Failure-Last-At`,
+/// `X-Fetch-Failure-Count` and `X-Fetch-Failure-Reason`. `?envelope=true`
+/// answers a [`StationDepartures`] object instead: `polledAt`,
+/// `truncatedTo?`, `fetchFailure?` and `departures`. A platform group's
+/// board carries the smallest `numRows` and the longest-running failure of
+/// its members. See [`station_gaps`] for how an unmigrated database reads.
 pub(crate) async fn get_station_departures(
     State(app): State<App>,
     Path(crs): Path<String>,
     Query(params): Query<StationDeparturesParams>,
-) -> Result<(HeaderMap, Json<Vec<StationDepartureJson>>), (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let calling_at = match params.calling_at.as_deref().map(str::trim) {
         None => None,
         Some(code) if super::is_crs_code(code) => Some(code.to_ascii_uppercase()),
@@ -149,6 +165,7 @@ pub(crate) async fn get_station_departures(
     let destination_names = queries::station_names_for_crs_batch(&app.database, &destination_crs)
         .await
         .map_err(internal_error)?;
+    let gaps = station_gaps::board_gaps(&app.database, &members).await;
 
     // Order preserved exactly as stored -- `parse_departures` never
     // re-sorts (poller-ldbws/src/schema.rs), and RDM's own board is
@@ -161,15 +178,71 @@ pub(crate) async fn get_station_departures(
     ) {
         headers.insert(GENERATED_AT_HEADER, value);
     }
-    Ok((
-        headers,
-        Json(
-            departures
-                .into_iter()
-                .map(|d| station_departure_json(d, &destination_names))
-                .collect(),
-        ),
-    ))
+    gap_headers(&mut headers, &gaps);
+    let departures: Vec<StationDepartureJson> = departures
+        .into_iter()
+        .map(|d| station_departure_json(d, &destination_names))
+        .collect();
+    if params.envelope == Some(true) {
+        let body = StationDepartures {
+            polled_at: sample
+                .polled_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            truncated_to: gaps.truncated_to,
+            fetch_failure: gaps
+                .failure
+                .as_ref()
+                .map(station_gaps::FetchFailure::to_json),
+            departures,
+        };
+        return Ok((headers, Json(body)).into_response());
+    }
+    Ok((headers, Json(departures)).into_response())
+}
+
+/// `GET /public/stations/{crs}/departures?envelope=true`: the board with
+/// its age and its labelled gaps beside it.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StationDepartures {
+    /// When the board was polled, RFC 3339 (the `X-Generated-At` header);
+    /// for a platform group's merged board, the oldest member's poll.
+    polled_at: String,
+    /// Present only when the board was fetched with a reduced `numRows`
+    /// (LDBWS answered 503 to the full request): the rows may be missing
+    /// later services. Absent for a full board.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    truncated_to: Option<u16>,
+    /// Present only while the latest fetch after `polledAt` failed: this is
+    /// the last good board and it is going stale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    fetch_failure: Option<FetchFailureJson>,
+    departures: Vec<StationDepartureJson>,
+}
+
+/// The gap headers: `X-Truncated-To` and the `X-Fetch-Failure*` set, each
+/// only when there is something to say.
+fn gap_headers(headers: &mut HeaderMap, gaps: &BoardGaps) {
+    let mut put = |name: &'static str, value: String| {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            headers.insert(HeaderName::from_static(name), value);
+        }
+    };
+    if let Some(rows) = gaps.truncated_to {
+        put("x-truncated-to", rows.to_string());
+    }
+    if let Some(failure) = &gaps.failure {
+        let failure = failure.to_json();
+        put("x-fetch-failing-since", failure.first_failed_at);
+        put("x-fetch-failure-last-at", failure.last_failed_at);
+        put(
+            "x-fetch-failure-count",
+            failure.consecutive_failures.to_string(),
+        );
+        put("x-fetch-failure-reason", failure.reason);
+    }
 }
 
 /// The one sample the live board serves from `samples` (the group's own
@@ -188,6 +261,7 @@ fn merge_samples(samples: impl IntoIterator<Item = StationSample>) -> Option<Sta
     }
     let all: Vec<StationSample> = std::iter::once(first).chain(rest).collect();
     let polled_at = all.iter().map(|sample| sample.polled_at).min()?;
+    let truncated_to = all.iter().filter_map(|sample| sample.truncated_to).min();
     let crs = all.first().map(|sample| sample.crs.clone())?;
     // A row is `minutes_after` the oldest poll's London clock, an hour of
     // slack back for the delayed ones still on the board.
@@ -212,6 +286,7 @@ fn merge_samples(samples: impl IntoIterator<Item = StationSample>) -> Option<Sta
     // Stable: equal times keep the group's, then each member's, order.
     departures.sort_by_key(|(minutes, _)| *minutes);
     Some(StationSample {
+        truncated_to,
         crs,
         polled_at,
         departures: departures.into_iter().map(|(_, d)| d).collect(),
@@ -235,6 +310,8 @@ pub(crate) const GENERATED_AT_HEADER: HeaderName = HeaderName::from_static("x-ge
 pub(crate) struct StationDeparturesParams {
     #[serde(rename = "callingAt")]
     calling_at: Option<String>,
+    /// `true`: a [`StationDepartures`] object instead of the bare array.
+    envelope: Option<bool>,
 }
 
 /// `GET /public/stations/{crs}/schedule-departures`: the next CIF
@@ -611,6 +688,7 @@ mod tests {
 
     fn sample(crs: &str, polled: &str, departures: Vec<StationDeparture>) -> StationSample {
         StationSample {
+            truncated_to: None,
             crs: crs.to_string(),
             polled_at: polled.parse().unwrap(),
             departures,
@@ -2320,5 +2398,158 @@ mod group_sqlx_tests {
         sample(&pool, "ZHB", &[("b1", "10:05")]).await;
         let (_, _, group) = get(&pool, "/stations/ZHA/departures").await;
         assert_eq!(service_ids(&group), ["a1"]);
+    }
+
+    async fn failure(pool: &PgPool, crs: &str, first: &str, last: &str) {
+        sqlx::query(
+            "INSERT INTO station_sample_failures \
+                (crs, first_failed_at, last_failed_at, consecutive_failures, last_reason) \
+             VALUES ($1, $2::timestamptz, $3::timestamptz, 4, 'timeout')",
+        )
+        .bind(crs)
+        .bind(first)
+        .bind(last)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        headers.get(name).map(|v| v.to_str().unwrap())
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_truncated_sample_says_how_many_rows_it_was_fetched_with(pool: PgPool) {
+        let _groups = GroupsGuard::hold(StationGroups::default());
+        sample(&pool, "ZHA", &[("a1", "10:10")]).await;
+
+        // A full board: no label anywhere.
+        let (_, headers, bare) = get(&pool, "/stations/ZHA/departures").await;
+        assert!(header(&headers, "x-truncated-to").is_none());
+        assert!(header(&headers, "x-fetch-failing-since").is_none());
+        let (_, _, full) = get(&pool, "/stations/ZHA/departures?envelope=true").await;
+        assert!(full.get("truncatedTo").is_none(), "{full}");
+        assert!(full.get("fetchFailure").is_none(), "{full}");
+        assert_eq!(full["departures"], bare);
+        assert_eq!(full["polledAt"], "2099-11-04T10:00:00Z");
+
+        sqlx::query("UPDATE station_samples SET truncated_to = 5 WHERE crs = 'ZHA'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, headers, labelled) = get(&pool, "/stations/ZHA/departures").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header(&headers, "x-truncated-to"), Some("5"));
+        assert_eq!(labelled, bare, "the rows are the same, labelled by header");
+        let (_, _, enveloped) = get(&pool, "/stations/ZHA/departures?envelope=true").await;
+        assert_eq!(enveloped["truncatedTo"], 5);
+        assert_eq!(enveloped["departures"], bare);
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_newer_failure_is_labelled_until_a_later_good_sample(pool: PgPool) {
+        let _groups = GroupsGuard::hold(StationGroups::default());
+        sample(&pool, "ZHA", &[("a1", "10:10")]).await;
+        let (_, _, before) = get(&pool, "/stations/ZHA/departures").await;
+
+        // Failing since after the sample (10:00): the last good board, labelled.
+        failure(&pool, "ZHA", "2099-11-04T10:05:00Z", "2099-11-04T10:20:00Z").await;
+        let (status, headers, bare) = get(&pool, "/stations/ZHA/departures").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bare, before, "the board itself is untouched");
+        assert_eq!(
+            header(&headers, "x-fetch-failing-since"),
+            Some("2099-11-04T10:05:00Z")
+        );
+        assert_eq!(
+            header(&headers, "x-fetch-failure-last-at"),
+            Some("2099-11-04T10:20:00Z")
+        );
+        assert_eq!(header(&headers, "x-fetch-failure-count"), Some("4"));
+        assert_eq!(header(&headers, "x-fetch-failure-reason"), Some("timeout"));
+        assert!(header(&headers, "x-truncated-to").is_none());
+        let (_, _, enveloped) = get(&pool, "/stations/ZHA/departures?envelope=true").await;
+        assert_eq!(
+            enveloped["fetchFailure"],
+            serde_json::json!({
+                "firstFailedAt": "2099-11-04T10:05:00Z",
+                "lastFailedAt": "2099-11-04T10:20:00Z",
+                "consecutiveFailures": 4,
+                "reason": "timeout",
+            })
+        );
+        assert_eq!(enveloped["departures"], before);
+
+        // A good sample after the last failure supersedes it.
+        sqlx::query("UPDATE station_samples SET polled_at = '2099-11-04T10:30:00Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, headers, _) = get(&pool, "/stations/ZHA/departures").await;
+        assert!(header(&headers, "x-fetch-failing-since").is_none());
+        let (_, _, enveloped) = get(&pool, "/stations/ZHA/departures?envelope=true").await;
+        assert!(enveloped.get("fetchFailure").is_none(), "{enveloped}");
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_group_board_carries_its_members_smallest_truncation_and_oldest_failure(
+        pool: PgPool,
+    ) {
+        let _groups = GroupsGuard::hold(zed_groups());
+        sample(&pool, "ZHA", &[("a1", "10:10")]).await;
+        sample(&pool, "ZHB", &[("b1", "10:05")]).await;
+        sqlx::query("UPDATE station_samples SET truncated_to = 10 WHERE crs = 'ZHA'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE station_samples SET truncated_to = 2 WHERE crs = 'ZHB'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        failure(&pool, "ZHA", "2099-11-04T10:08:00Z", "2099-11-04T10:09:00Z").await;
+        failure(&pool, "ZHB", "2099-11-04T10:03:00Z", "2099-11-04T10:09:00Z").await;
+        let (_, _, group) = get(&pool, "/stations/ZHA/departures?envelope=true").await;
+        assert_eq!(group["truncatedTo"], 2);
+        assert_eq!(
+            group["fetchFailure"]["firstFailedAt"],
+            "2099-11-04T10:03:00Z"
+        );
+        // A member's own board is its own gaps.
+        let (_, _, member) = get(&pool, "/stations/ZHB/departures?envelope=true").await;
+        assert!(member["truncatedTo"] == 2 && member["fetchFailure"]["consecutiveFailures"] == 4);
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn without_the_failure_table_or_truncation_column_the_board_still_serves(pool: PgPool) {
+        let _groups = GroupsGuard::hold(StationGroups::default());
+        sample(&pool, "ZHA", &[("a1", "10:10")]).await;
+        let (_, _, before) = get(&pool, "/stations/ZHA/departures").await;
+
+        // The database before ds-core v0.22.0's migration.
+        sqlx::query("DROP TABLE station_sample_failures")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE station_samples DROP COLUMN truncated_to")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for uri in [
+            "/stations/ZHA/departures",
+            "/stations/ZHA/departures?envelope=true",
+        ] {
+            let (status, headers, body) = get(&pool, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert!(header(&headers, "x-truncated-to").is_none());
+            assert!(header(&headers, "x-fetch-failing-since").is_none());
+            assert!(headers.contains_key(GENERATED_AT_HEADER));
+            let rows = body.get("departures").unwrap_or(&body);
+            assert_eq!(rows, &before, "{uri}");
+            assert!(body.get("truncatedTo").is_none() && body.get("fetchFailure").is_none());
+        }
     }
 }
