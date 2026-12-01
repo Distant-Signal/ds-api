@@ -3,6 +3,14 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-01: `API_REJECT_NUMERIC_IDS` and `TRIP_PLAN_STATION_GROUPS` listed in `--print-config-defaults` (DS-638)
+
+No behaviour change. Both switches (default `false`) were read outside the
+config table, so ds-deploy's config-defaults check could not accept a chart
+value for them. They are now listed, ahead of the chart values
+`api.rejectNumericIds` and `api.tripPlanStationGroups`. Neither is enabled by
+this change.
+
 ## 2026-12-01: labelled gaps on the live departures: `truncatedTo` and `fetchFailure` (DS-638)
 
 Additive. Reads ds-core v0.22.0 (the api pin moves from v0.21.0). The
