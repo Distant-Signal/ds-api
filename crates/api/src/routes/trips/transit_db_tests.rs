@@ -580,7 +580,7 @@ async fn the_graph_cache_follows_publishes_and_feeds_and_prewarms() {
     let app = crate::test_support::inert_app(pool.clone());
     let cache = std::sync::Arc::new(GraphCache::new(2, std::time::Duration::from_secs(3600)));
     let slots = tokio::sync::Semaphore::new(1);
-    let prewarm = || super::prewarm_once(&cache, &app, today(), &slots);
+    let prewarm = || super::prewarm_once(&cache, &app, today(), &slots, None);
 
     // Startup: both dates built, then nothing to do.
     assert_eq!(
@@ -746,7 +746,7 @@ async fn a_graph_from_the_snapshot_is_the_graph_from_postgres() {
     let _switch = set_switch_for_tests(&[NETWORK]);
     let networks = vec![NETWORK.to_string()];
     let marker = super::read_graph_marker(&pool, &networks).await.unwrap();
-    let hour = std::time::Duration::from_secs(3600);
+    let hour = planner_snapshot::Settings::with_max_age(std::time::Duration::from_secs(3600));
     let dates: Vec<NaiveDate> = (-1..=2)
         .map(|offset| today() + chrono::Duration::days(offset))
         .collect();
@@ -784,18 +784,195 @@ async fn a_graph_from_the_snapshot_is_the_graph_from_postgres() {
 
     // Installed from the stored row, then every date's graph built from it.
     assert_eq!(
-        planner_snapshot::ensure(&pool, &marker, &networks, hour)
+        planner_snapshot::ensure(&pool, &marker, &networks, &hour)
             .await
             .unwrap(),
         planner_snapshot::Outcome::Loaded
     );
-    assert!(planner_snapshot::current(&marker, &networks, hour).is_some());
+    assert!(planner_snapshot::current(&marker, &networks, &hour).is_some());
     for (date, expected) in dates.iter().zip(&from_postgres) {
         let actual = super::build_planning_graph(&pool, *date, &networks, &marker, hour)
             .await
             .unwrap();
         assert_same_graph(*date, expected.as_ref(), actual.as_ref());
     }
+
+    cleanup_snapshots(&pool).await;
+    cleanup(&pool, NETWORK).await;
+    cleanup_rail(&pool).await;
+}
+
+/// DS-866: with the split version on, a feed activation alone builds the
+/// snapshot from the installed one's rail half and reads no service date's
+/// calling points; off, it reads them all again, as before.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn a_transit_only_change_reads_no_calling_points_with_the_split_on() {
+    use crate::data::planner_snapshot::{self, Outcome, Settings};
+
+    let pool = ds_store::test_support::connect().await;
+    cleanup_snapshots(&pool).await;
+    seed(&pool, NETWORK, today()).await;
+    seed_rail(&pool).await;
+    seed_services(&pool).await;
+    let owner = ds_store::test_support::schedule_fixture_pool(&pool).await;
+    let _switch = set_switch_for_tests(&[NETWORK]);
+    let networks = vec![NETWORK.to_string()];
+    let hour = std::time::Duration::from_secs(3600);
+    let off = Settings::with_max_age(hour);
+    let on = Settings {
+        split_version: true,
+        ..off
+    };
+    let reactivate = || async {
+        sqlx::query(
+            "UPDATE transit_networks SET activated_at = activated_at + interval '1 minute' \
+             WHERE network = $1",
+        )
+        .bind(NETWORK)
+        .execute(&owner)
+        .await
+        .expect("re-activate the feed");
+    };
+    let ensure = |settings: &Settings| {
+        let pool = pool.clone();
+        let networks = networks.clone();
+        let settings = *settings;
+        async move {
+            let marker = super::read_graph_marker(&pool, &networks).await.unwrap();
+            let outcome = planner_snapshot::ensure(&pool, &marker, &networks, &settings)
+                .await
+                .unwrap();
+            (outcome, marker)
+        }
+    };
+
+    // On: a full build, then a feed activation keeps the rail half.
+    let (outcome, marker) = ensure(&on).await;
+    assert_eq!(outcome, Outcome::Built);
+    let loads = planner_snapshot::date_loads();
+    assert!(loads > 0, "a full build reads the dates");
+    let first = planner_snapshot::current(&marker, &networks, &on).expect("installed");
+    reactivate().await;
+    let (outcome, reactivated) = ensure(&on).await;
+    assert_ne!(marker, reactivated);
+    assert_eq!(outcome, Outcome::Built);
+    assert_eq!(
+        planner_snapshot::date_loads(),
+        loads,
+        "a transit-only build reads no calling points"
+    );
+    let second = planner_snapshot::current(&reactivated, &networks, &on).expect("installed");
+    assert_ne!(first.version, second.version);
+    let (a, b) = (&first.snapshot, &second.snapshot);
+    assert_eq!(
+        (
+            a.start,
+            a.days,
+            a.rail_dates,
+            a.rail_built_at,
+            &a.rail_version
+        ),
+        (
+            b.start,
+            b.days,
+            b.rail_dates,
+            b.rail_built_at,
+            &b.rail_version
+        )
+    );
+    assert_eq!(
+        (&a.calls, &a.blocks, &a.trips),
+        (&b.calls, &b.blocks, &b.trips)
+    );
+    assert_eq!(a.services, b.services);
+    // It answers as a snapshot built from scratch does.
+    let fresh = planner_snapshot::build(&pool, &networks).await.unwrap();
+    for date in [today(), tomorrow()] {
+        let from_reused = b.day(date, &networks).unwrap().unwrap();
+        let from_fresh = fresh.day(date, &networks).unwrap().unwrap();
+        assert_eq!(from_reused.calling_points, from_fresh.calling_points);
+        assert_eq!(from_reused.modes, from_fresh.modes);
+    }
+    assert_eq!(b.feeds, fresh.feeds);
+
+    // Off: a feed activation reads every date again.
+    cleanup_snapshots(&pool).await;
+    assert_eq!(ensure(&off).await.0, Outcome::Built);
+    let loads = planner_snapshot::date_loads();
+    reactivate().await;
+    assert_eq!(ensure(&off).await.0, Outcome::Built);
+    assert!(planner_snapshot::date_loads() > loads);
+
+    cleanup_snapshots(&pool).await;
+    cleanup(&pool, NETWORK).await;
+    cleanup_rail(&pool).await;
+}
+
+/// DS-866: the graph cache's max age expiring rebuilds the graphs but not
+/// the snapshot, whose own limit is longer, and an unchanged marker does
+/// not read the dates again.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn an_expired_graph_cache_does_not_rebuild_the_snapshot() {
+    use crate::data::planner_snapshot::{self, Settings};
+    use crate::data::trip_planning::{BuildReason, GraphCache};
+
+    let pool = ds_store::test_support::connect().await;
+    cleanup_snapshots(&pool).await;
+    seed(&pool, NETWORK, today()).await;
+    seed_rail(&pool).await;
+    let _switch = set_switch_for_tests(&[NETWORK]);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    super::register_graph_metrics();
+
+    let app = crate::test_support::inert_app(pool.clone());
+    // A graph cache whose max age passes within the test; the snapshot's
+    // is the default 24 hours.
+    let cache = std::sync::Arc::new(GraphCache::new(2, std::time::Duration::from_millis(50)));
+    let slots = tokio::sync::Semaphore::new(1);
+    let settings = Settings::with_max_age(std::time::Duration::from_secs(
+        planner_snapshot::DEFAULT_MAX_AGE_SECS,
+    ));
+    let prewarm = || super::prewarm_once(&cache, &app, today(), &slots, Some(&settings));
+
+    assert_eq!(
+        prewarm().await.unwrap(),
+        [
+            (today(), BuildReason::Absent),
+            (tomorrow(), BuildReason::Absent)
+        ]
+    );
+    let loads = planner_snapshot::date_loads();
+    assert!(loads > 0);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert_eq!(
+        prewarm().await.unwrap(),
+        [
+            (today(), BuildReason::Expired),
+            (tomorrow(), BuildReason::Expired)
+        ]
+    );
+    assert_eq!(planner_snapshot::date_loads(), loads, "no date read again");
+
+    let rendered = handle.render();
+    for series in [
+        "distant_signal_planner_snapshot_builds_total{reason=\"version\"} 1",
+        "distant_signal_planner_snapshot_builds_total{reason=\"age\"} 0",
+        "distant_signal_planner_snapshot_builds_total{reason=\"transit_only\"} 0",
+        "distant_signal_api_trip_plan_snapshot_total{outcome=\"built\"} 1",
+        "distant_signal_api_trip_plan_snapshot_total{outcome=\"current\"} 1",
+    ] {
+        assert!(rendered.contains(series), "{series} in\n{rendered}");
+    }
+    assert!(
+        rendered.contains(&format!(
+            "distant_signal_planner_snapshot_date_loads_total {loads}"
+        )),
+        "{rendered}"
+    );
 
     cleanup_snapshots(&pool).await;
     cleanup(&pool, NETWORK).await;
@@ -816,13 +993,19 @@ async fn the_snapshot_is_rebuilt_on_a_new_publish_and_loaded_elsewhere() {
     seed_rail(&pool).await;
     let networks: Vec<String> = Vec::new();
     let hour = std::time::Duration::from_secs(3600);
+    let settings = planner_snapshot::Settings::with_max_age(hour);
     let ensure = |marker: crate::data::trip_planning::GraphMarker, max_age| {
         let pool = pool.clone();
         let networks = networks.clone();
         async move {
-            planner_snapshot::ensure(&pool, &marker, &networks, max_age)
-                .await
-                .unwrap()
+            planner_snapshot::ensure(
+                &pool,
+                &marker,
+                &networks,
+                &planner_snapshot::Settings::with_max_age(max_age),
+            )
+            .await
+            .unwrap()
         }
     };
     let marker = super::read_graph_marker(&pool, &networks).await.unwrap();
@@ -840,11 +1023,11 @@ async fn the_snapshot_is_rebuilt_on_a_new_publish_and_loaded_elsewhere() {
     .unwrap();
     let published = super::read_graph_marker(&pool, &networks).await.unwrap();
     assert_ne!(published, marker);
-    assert!(planner_snapshot::current(&published, &networks, hour).is_none());
+    assert!(planner_snapshot::current(&published, &networks, &settings).is_none());
     assert_eq!(ensure(published.clone(), hour).await, Outcome::Built);
-    assert!(planner_snapshot::current(&published, &networks, hour).is_some());
+    assert!(planner_snapshot::current(&published, &networks, &settings).is_some());
     assert!(
-        planner_snapshot::current(&marker, &networks, hour).is_none(),
+        planner_snapshot::current(&marker, &networks, &settings).is_none(),
         "graphs for the old publish no longer use it"
     );
 
@@ -857,7 +1040,14 @@ async fn the_snapshot_is_rebuilt_on_a_new_publish_and_loaded_elsewhere() {
         Outcome::Built
     );
     // A graph built later than the max age does not use it either.
-    assert!(planner_snapshot::current(&published, &networks, std::time::Duration::ZERO).is_none());
+    assert!(
+        planner_snapshot::current(
+            &published,
+            &networks,
+            &planner_snapshot::Settings::with_max_age(std::time::Duration::ZERO)
+        )
+        .is_none()
+    );
 
     cleanup_snapshots(&pool).await;
     cleanup_rail(&pool).await;
