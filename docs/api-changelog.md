@@ -3,6 +3,33 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-01: schedule-ingest downloads the CIF timetable first, and reports what it leaves (DS-638)
+
+No HTTP change, migration, grant or new setting. The bucket source used to
+download new objects oldest first, at most `BUCKET_MAX_DOWNLOADS_PER_POLL`
+(default 2) a poll. The publisher re-uploads about 500 old `NLC*.xml.gz`
+objects (new generations) just before `timetable_full.zip` each day, so the
+zip waited behind them for about 21 hours (500 objects, 2 a poll, one poll
+every 5 minutes). Now a poll downloads by kind (the CIF timetable, then
+`CORPUSExtract.json.gz`, then `NLC*.xml.gz`, then anything else), oldest
+first within a kind, and one CIF object a poll has a slot of its own that
+the cap does not count: a backlog of the other kinds can never delay a
+timetable by more than one poll. The byte budgets, the verified-then-deleted
+rule and the cap's default are unchanged. Other kinds are capped as before.
+
+Metrics, registered at 0 for every `kind` (`cif`, `corpus` for the JSON
+extract, `nlc`, `other`) beside `source="bucket"`, set every successful
+poll:
+
+- `distant_signal_schedule_feed_source_unhandled_objects{source,kind}`:
+  expected objects not yet downloaded.
+- `distant_signal_schedule_feed_source_oldest_unhandled_age_seconds{source,kind}`:
+  the age of the oldest of them by creation time, 0 when none.
+
+A poll that leaves objects because of the cap logs one warn line naming the
+count and kinds. Suggested alert: `cif` oldest unhandled age above 30
+minutes for 10 minutes.
+
 ## 2026-12-01: `API_REJECT_NUMERIC_IDS` and `TRIP_PLAN_STATION_GROUPS` listed in `--print-config-defaults` (DS-638)
 
 No behaviour change. Both switches (default `false`) were read outside the
