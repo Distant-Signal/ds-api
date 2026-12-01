@@ -1027,7 +1027,7 @@ async fn build_board(
     let labels = if member_codes.is_empty() {
         HashMap::new()
     } else {
-        crs_groups::member_labels(pool, &member_codes, &names).await?
+        crs_groups::member_labels(pool, query.groups, &member_codes, &names).await?
     };
     let mut operators: Vec<String> = kept
         .iter()

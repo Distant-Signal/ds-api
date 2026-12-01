@@ -255,13 +255,18 @@ every five minutes (`data::crs_groups`).
   too: with no Darwin data they are `booked`, as any call Darwin does not
   carry.
 - **`stationCrs` and `stationLabel`** say which member a row is at. The label
-  is derived from the member's name, never from a list of stations: a marker
-  word in its CORPUS name (`HL` or `HIGH LEVEL`: "High level"; `LL` or `LOW
-  LEVEL`: "Low level"; `CROSSRAIL`: "Crossrail platforms"), else a bracketed
-  word of its station name (`London St Pancras (Eurostar)`: "Eurostar").
-  A group's own calls have `stationLabel` `null`, and so does a member whose
-  names do not tell it apart (production, 2026-11-29: `SPL`, `SDI`, `EBF`,
-  `HII`, `RDZ`): show `stationCrs`, or nothing.
+  is the data's first: ds-core's `station_crs_groups.label` (v0.20.1,
+  `StationGroups::label_of`: `SPL` "Thameslink platforms", `SPX`, `SDI` and
+  `EBF` "International platforms", `HII` "Overground platforms"). A member
+  the data does not label (`RDZ`, and every member until the migrate image
+  that adds the column is deployed) falls back to its name, never a list of
+  stations: a marker word in its CORPUS name (`HL` or `HIGH LEVEL`: "High
+  level"; `LL` or `LOW LEVEL`: "Low level"; `CROSSRAIL`: "Crossrail
+  platforms"), else a bracketed word of its station name (`London St Pancras
+  (Eurostar)`: "Eurostar"). A group's own calls have `stationLabel` `null`,
+  and so does a member with neither: show `stationCrs`, or nothing. The
+  api reads a table without the `label` column too (the groups, no data
+  labels; it warns), so the migrate pin may follow the api's.
 - **A member's board** (`SPL`, `PDX`...) is as it always was, that member's
   calls alone, and carries `parentCrs`: the group's public CRS, for a link to
   the group's board. A member must still be a known station for its board to
@@ -275,6 +280,22 @@ every five minutes (`data::crs_groups`).
 - The station search finds a member's code (`SPL`, `PDX`) as the group's
   station, first; stop filters (`calls_at`, `via`, `avoid`...) of a group's
   code cover every member's TIPLOCs (docs/api-changelog.md).
+
+### Bus and ferry rows on the live departures (DS-638)
+
+The polled LDBWS board lists bus and ferry services beside the trains;
+ds-core v0.20.0 stores them with `StationDeparture.mode`. They are not hidden:
+`GET /public/stations/{crs}/departures` serves them, with `mode` (`bus`,
+`ferry` or `other`, a mode newer than the api) and no `mode` key for a train,
+and the live data the sample carries and no more (a bus row's `estimated` is
+the board's word, never a train's). They are never a train: a row with a mode
+is skipped by every reader that matches or counts rows by headcode, RSID,
+time or destination (the board's platform match, the journey stops' board
+data and platform, the tracked train's ETA and skipped-stop checks, and the
+station sample statistics), so a bus at the same time as a train cannot give
+the train its platform, delay or skipped stops
+(`data::board_mode`). The `/board` rows are the timetable's, so carry no
+`mode`; a replacement bus there is `serviceMode`, as ever.
 
 ### The timetable searches (DS-638)
 

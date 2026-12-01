@@ -8892,6 +8892,7 @@ mod db_review_guard_and_normalisation_tests {
             planned_platform: None,
             rsid: None,
             calling_points: vec![],
+            mode: None,
         };
         let polled_at = chrono::Utc::now();
         // Main-line and low-level TIPLOCs on one board, plus an opaque ID.

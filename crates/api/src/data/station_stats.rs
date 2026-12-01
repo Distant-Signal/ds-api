@@ -122,9 +122,12 @@ pub fn compute_station_operator_stats(
     lines: &[LineDefinition],
     full_coverage_enabled_default: bool,
 ) -> Vec<OperatorSampleStats> {
+    // Bus and ferry rows are not trains: they neither count in the stats nor
+    // name an operator here (DS-638).
     let operators: BTreeSet<&str> = sample
         .departures
         .iter()
+        .filter(|d| crate::data::board_mode::is_train(d))
         .map(|d| d.operator.as_str())
         .chain(
             full_coverage_rows
@@ -140,6 +143,7 @@ pub fn compute_station_operator_stats(
             let relevant: Vec<&StationDeparture> = sample
                 .departures
                 .iter()
+                .filter(|d| crate::data::board_mode::is_train(d))
                 .filter(|d| d.operator == operator)
                 .collect();
             let availability = if (relevant.len() as i64) < defaults.min_sample_size {
@@ -214,6 +218,7 @@ mod tests {
             planned_platform: None,
             rsid: None,
             calling_points: Vec::new(),
+            mode: None,
         }
     }
 
@@ -592,5 +597,33 @@ mod tests {
 
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].operator, "VT");
+    }
+
+    /// Bus and ferry rows are not trains: they count in no operator's stats
+    /// and name no operator (DS-638).
+    #[test]
+    fn bus_and_ferry_rows_are_left_out_of_the_train_stats() {
+        let defaults = Defaults {
+            min_sample_size: 1,
+            ..Defaults::default()
+        };
+        let mut bus = departure("RB", 30, true, vec![]);
+        bus.mode = Some(common::ServiceMode::Bus);
+        let mut late_bus = departure("GR", 45, false, vec![]);
+        late_bus.mode = Some(common::ServiceMode::Other);
+        let board = sample(
+            "EDB",
+            vec![bus, late_bus, departure("GR", 0, false, vec![])],
+        );
+
+        let stats = compute_station_operator_stats(&board, &defaults, &[], &[], false);
+
+        assert_eq!(stats.len(), 1, "the bus operator is not listed");
+        assert_eq!(stats[0].operator, "GR");
+        let SampleAvailability::Available(available) = &stats[0].availability else {
+            panic!("one train row meets a minimum of one");
+        };
+        assert_eq!(available.total, 1);
+        assert_eq!(available.delayed, 0);
     }
 }

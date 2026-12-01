@@ -56,12 +56,19 @@ pub fn find_leg_skip(
     leg_origin_crs: &str,
     leg_destination_crs: &str,
 ) -> LegSkipStatus {
-    let destination_skipped = match_darwin_departure(origin_board, match_target)
+    // A bus or ferry row is never the train (DS-638): the matcher sees
+    // trains only.
+    let origin_board = crate::data::board_mode::trains(origin_board);
+    let train_origin_board = train_origin_board.map(crate::data::board_mode::trains);
+    let destination_skipped = match_darwin_departure(&origin_board, match_target)
         .is_some_and(|matched| departure_skips_station(matched, leg_destination_crs));
 
     let origin_skipped = train_origin_board
-        .and_then(|board| match_darwin_departure(board, match_target))
-        .is_some_and(|matched| departure_skips_station(matched, leg_origin_crs));
+        .and_then(|board| {
+            match_darwin_departure(&board, match_target)
+                .map(|matched| departure_skips_station(matched, leg_origin_crs))
+        })
+        .unwrap_or(false);
 
     LegSkipStatus {
         origin_skipped,
@@ -137,6 +144,7 @@ mod tests {
             planned_platform: None,
             rsid: None,
             calling_points: Vec::new(),
+            mode: None,
         }
     }
 
@@ -223,5 +231,20 @@ mod tests {
         let origin_board = vec![cancelled];
         let status = find_leg_skip(&origin_board, None, Some("WAT"), "RDG", "WOK");
         assert_eq!(status, LegSkipStatus::default());
+    }
+
+    /// A bus row to the same destination, listed first, is not the train: its
+    /// skipped stops are not the train's (DS-638).
+    #[test]
+    fn a_bus_row_is_never_matched_for_a_skipped_stop() {
+        let mut bus = departure("WAT", vec!["WOK"]);
+        bus.mode = Some(common::ServiceMode::Bus);
+        let train = departure("WAT", vec![]);
+        let status = find_leg_skip(&[bus.clone(), train], None, Some("WAT"), "RDG", "WOK");
+        assert!(!status.destination_skipped);
+        // A board of nothing but buses matches nothing, at either end.
+        let alone = [bus];
+        let status = find_leg_skip(&alone, Some(&alone), Some("WAT"), "RDG", "WOK");
+        assert!(!status.destination_skipped && !status.origin_skipped);
     }
 }

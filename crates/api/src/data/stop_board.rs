@@ -350,6 +350,10 @@ fn match_in_boards<'a>(
             continue;
         }
         for row in &board.sample.departures {
+            // A bus or ferry row is never this train (DS-638).
+            if !crate::data::board_mode::is_train(row) {
+                continue;
+            }
             let hint = common::service_id_tiploc(&row.service_id);
             let tiploc_ok = match (hint, stop_tiploc) {
                 (Some(hint), Some(stop_tiploc)) => hint.eq_ignore_ascii_case(stop_tiploc),
@@ -793,6 +797,7 @@ mod tests {
             planned_platform: None,
             rsid: rsid.map(str::to_string),
             calling_points: vec![],
+            mode: None,
         }
     }
 
@@ -1842,5 +1847,36 @@ mod tests {
         );
         assert_eq!(stops[2].platform.as_deref(), Some("5"));
         assert_eq!(stops[2].platform_status, Some(Cancelled));
+    }
+
+    #[test]
+    fn a_bus_row_is_never_matched_to_a_train_even_on_rsid_and_time() {
+        let mut bus = row("9100009WATRLMN_", "17:00", "18:30", "WOK", Some("SW123400"));
+        bus.mode = Some(common::ServiceMode::Bus);
+        bus.platform = Some("9".to_string());
+        // The bus alone: nothing to match, so no board and no platform.
+        let mut stops = journey();
+        let rows = [sample_board(
+            "WAT",
+            "2026-09-28T15:58:00Z",
+            &["WATRLMN"],
+            vec![bus.clone()],
+        )];
+        apply(&mut stops, &rows, &keys(Some("SW123400")));
+        assert_eq!(stops[0].board, None);
+        assert_eq!(stops[0].platform, None);
+        // With the train beside it, only the train's row is read.
+        let mut stops = journey();
+        let mut ours = row("9100001WATRLMN_", "17:00", "17:06", "WOK", Some("SW123400"));
+        ours.platform = Some("4".to_string());
+        let rows = [sample_board(
+            "WAT",
+            "2026-09-28T15:58:00Z",
+            &["WATRLMN"],
+            vec![bus, ours],
+        )];
+        apply(&mut stops, &rows, &keys(Some("SW123400")));
+        assert_eq!(stops[0].board.as_ref().unwrap().estimated, "17:06");
+        assert_eq!(stops[0].platform.as_deref(), Some("4"));
     }
 }

@@ -408,6 +408,8 @@ pub fn match_ldbws(board: &[StationDeparture], rows: &[LdbwsKey<'_>]) -> HashMap
         let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
         let on_board: Vec<&StationDeparture> = board
             .iter()
+            // A bus or ferry row is never a train (DS-638).
+            .filter(|d| crate::data::board_mode::is_train(d))
             .filter(|d| {
                 d.headcode.as_deref().is_some_and(|h| same(h, headcode))
                     && d.scheduled.trim() == row.shown
@@ -1434,6 +1436,7 @@ mod tests {
             planned_platform: None,
             rsid: None,
             calling_points: vec![],
+            mode: None,
         }
     }
 
@@ -1517,6 +1520,22 @@ mod tests {
         assert_eq!(
             pick_visit(&calls[..1], at(9, 0), minute).map(|c| c.1),
             Some("a")
+        );
+    }
+
+    /// A bus row with a train's headcode, time and destination never
+    /// supplies the train's platform (DS-638).
+    #[test]
+    fn a_bus_row_is_never_matched_to_a_train() {
+        let mut bus = ldbws(Some("1A23"), "10:00", "BRI", Some("9"));
+        bus.mode = Some(common::ServiceMode::Bus);
+        let rows = [key(Some("1A23"), "10:00", "BRI")];
+        assert!(match_ldbws(std::slice::from_ref(&bus), &rows).is_empty());
+        // Nor does it make the train's own row ambiguous.
+        let both = vec![bus, ldbws(Some("1A23"), "10:00", "BRI", Some("3"))];
+        assert_eq!(
+            match_ldbws(&both, &rows).get(&0).map(String::as_str),
+            Some("3")
         );
     }
 }

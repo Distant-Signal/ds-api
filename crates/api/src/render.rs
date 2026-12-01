@@ -464,12 +464,17 @@ pub(crate) fn station_departure_json(
             .iter()
             .map(board_calling_point_json)
             .collect(),
+        mode: d.mode.map(|mode| match mode {
+            common::ServiceMode::Bus => BoardModeJson::Bus,
+            common::ServiceMode::Ferry => BoardModeJson::Ferry,
+            common::ServiceMode::Other => BoardModeJson::Other,
+        }),
     }
 }
 
 /// One row of `GET /public/stations/{crs}/departures`: a live board row,
-/// every absent value a present `null`. `scheduled`/`estimated` are LDBWS's
-/// own strings.
+/// every absent value a present `null`, except `mode`, which is absent for
+/// a train. `scheduled`/`estimated` are LDBWS's own strings.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "StationDeparture")]
@@ -490,6 +495,22 @@ pub(crate) struct StationDepartureJson {
     platform_changed: bool,
     rsid: Option<String>,
     calling_points: Vec<BoardCallingPointJson>,
+    // Absent for a train; `bus`, `ferry` or `other` (a mode newer than the
+    // api) for the rest. Such a row is shown as the board has it, and is
+    // never matched to a train.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    mode: Option<BoardModeJson>,
+}
+
+/// How a live board row travels when it is not a train.
+#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename = "BoardMode")]
+pub(crate) enum BoardModeJson {
+    Bus,
+    Ferry,
+    Other,
 }
 
 /// One `callingPoints` entry of [`StationDepartureJson`]. `st`/`et`/`at`
@@ -1576,6 +1597,7 @@ mod tests {
                 at: None,
                 is_cancelled: true,
             }],
+            mode: None,
         };
         assert_eq!(
             v(station_departure_json(&departure, &names)),
@@ -2065,6 +2087,32 @@ mod tests {
         );
     }
 
+    /// `mode` is absent for a train and the lower-case word for the rest
+    /// (DS-638); nothing else about the row changes.
+    #[test]
+    fn station_departure_json_carries_the_mode_of_a_bus_or_ferry_and_omits_it_for_a_train() {
+        let mut departure: common::StationDeparture = serde_json::from_value(serde_json::json!({
+            "service_id": "svc", "operator": "SW", "destination_crs": "WOK",
+            "scheduled": "14:40", "estimated": "On time", "is_cancelled": false,
+            "delay_minutes": 0,
+        }))
+        .unwrap();
+        let names = HashMap::new();
+        assert!(
+            v(station_departure_json(&departure, &names))
+                .get("mode")
+                .is_none()
+        );
+        for (mode, word) in [
+            (common::ServiceMode::Bus, "bus"),
+            (common::ServiceMode::Ferry, "ferry"),
+            (common::ServiceMode::Other, "other"),
+        ] {
+            departure.mode = Some(mode);
+            assert_eq!(v(station_departure_json(&departure, &names))["mode"], word);
+        }
+    }
+
     #[test]
     fn station_departure_json_maps_every_field_to_camel_case() {
         let departure = common::StationDeparture {
@@ -2100,6 +2148,7 @@ mod tests {
                     is_cancelled: true,
                 },
             ],
+            mode: None,
         };
         let json = v(station_departure_json(&departure, &HashMap::new()));
         assert_eq!(
@@ -2159,6 +2208,7 @@ mod tests {
             planned_platform: None,
             rsid: None,
             calling_points: Vec::new(),
+            mode: None,
         };
         let json = v(station_departure_json(&departure, &HashMap::new()));
         assert_eq!(json["cancelReason"], "fleet issue");
@@ -2205,6 +2255,7 @@ mod tests {
             planned_platform: Some("6".to_string()),
             rsid: None,
             calling_points: Vec::new(),
+            mode: None,
         };
         let json = v(station_departure_json(&departure, &HashMap::new()));
         assert_eq!(json["platform"], "9");
@@ -2234,6 +2285,7 @@ mod tests {
             planned_platform: None,
             rsid: None,
             calling_points: Vec::new(),
+            mode: None,
         };
         let json = v(station_departure_json(&departure, &HashMap::new()));
         assert_eq!(json["platform"], "6");
@@ -2296,6 +2348,7 @@ mod tests {
             planned_platform: None,
             rsid: None,
             calling_points: Vec::new(),
+            mode: None,
         };
         // Lower-case `destination_crs` on the departure, upper-case key in
         // the lookup map -- `station_names_for_crs_batch` always upper-cases
@@ -2325,6 +2378,7 @@ mod tests {
             planned_platform: None,
             rsid: None,
             calling_points: Vec::new(),
+            mode: None,
         };
         let json = v(station_departure_json(&departure, &HashMap::new()));
         assert!(json["destinationName"].is_null());
