@@ -11,6 +11,15 @@ value for them. They are now listed, ahead of the chart values
 `api.rejectNumericIds` and `api.tripPlanStationGroups`. Neither is enabled by
 this change.
 
+## 2026-12-01: changing a leg's train clears the old train's recorded outcome (DS-638)
+
+Behaviour only, no schema or type change. `POST /Journeys/{id}/legs/{legId}/train`
+(the change-train repick) used to drop only the old train's saved copy; the
+recorded outcome (`finalArrivalDelayMinutes`, cancelled flag and its
+recorded time) stayed, so a finished leg could still show the old train's
+delay after its train was changed. The outcome now clears with the copy and
+the sweep records the new train's once it is over.
+
 ## 2026-12-01: labelled gaps on the live departures: `truncatedTo` and `fetchFailure` (DS-638)
 
 Additive. Reads ds-core v0.22.0 (the api pin moves from v0.21.0). The

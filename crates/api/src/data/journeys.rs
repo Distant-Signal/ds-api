@@ -2363,10 +2363,15 @@ async fn set_leg_train_subscription_locked(
     };
 
     let result = sqlx::query(
-        // The copy of the old train goes (`data::leg_snapshot`); the sweep
-        // writes the new train's.
+        // The copy and the recorded outcome of the old train go
+        // (`data::leg_snapshot`, `data::leg_outcomes`); the sweep writes the
+        // new train's, once (`final_recorded_at IS NULL`). The outcome pair
+        // and `final_recorded_at` clear together
+        // (`journey_legs_final_arrival_check`).
         "UPDATE journey_legs SET train_subscription_id = $1, match_mode = 'manual', \
-             final_train_uid = NULL, final_snapshot = NULL, final_snapshot_at = NULL \
+             final_train_uid = NULL, final_snapshot = NULL, final_snapshot_at = NULL, \
+             final_arrival_delay_minutes = NULL, final_train_cancelled = NULL, \
+             final_recorded_at = NULL \
          WHERE journey_legs.id = $2 AND journey_legs.journey_id = $3",
     )
     .bind(train_subscription_id)
