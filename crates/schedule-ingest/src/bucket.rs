@@ -245,10 +245,6 @@ impl Priority {
             None => Self::Other,
         }
     }
-
-    fn kind(self) -> &'static str {
-        PRIORITY_KINDS[self as usize]
-    }
 }
 
 /// A wall clock (tests substitute their own).
@@ -470,15 +466,7 @@ impl BucketSource {
                 (object, class)
             })
             .collect();
-        // Kind first, so a bulk re-upload of one kind (NLC snapshots) can
-        // never sit in front of a timetable; then the old order.
-        objects.sort_by(|a, b| {
-            let routing = &self.settings.routing;
-            Priority::of(routing, &a.0.name)
-                .cmp(&Priority::of(routing, &b.0.name))
-                .then_with(|| a.0.time_created.cmp(&b.0.time_created))
-                .then_with(|| a.0.name.cmp(&b.0.name))
-        });
+        self.sort_by_priority(&mut objects);
 
         let mut failed = false;
         let mut downloads = 0u32;
@@ -565,6 +553,18 @@ impl BucketSource {
         } else {
             Ok(())
         }
+    }
+
+    /// Kind first, so a bulk re-upload of one kind (NLC snapshots) can
+    /// never sit in front of a timetable; then oldest first, then by name.
+    fn sort_by_priority(&self, objects: &mut [(ObjectMeta, Class)]) {
+        let routing = &self.settings.routing;
+        objects.sort_by(|a, b| {
+            Priority::of(routing, &a.0.name)
+                .cmp(&Priority::of(routing, &b.0.name))
+                .then_with(|| a.0.time_created.cmp(&b.0.time_created))
+                .then_with(|| a.0.name.cmp(&b.0.name))
+        });
     }
 
     /// Sets the unhandled-object gauges from what is still New after the
@@ -1805,11 +1805,11 @@ pub(crate) mod tests {
                 Some("0")
             );
         }
-        for (i, ago) in [500u64, 400, 300, 200, 100].into_iter().enumerate() {
+        for (generation, ago) in (1i64..).zip([500u64, 400, 300, 200, 100]) {
             f.bucket.put(
-                &format!("NLC2026100{i}.xml.gz"),
+                &format!("NLC2026100{generation}.xml.gz"),
                 b"n",
-                1 + i as i64,
+                generation,
                 f.created(Duration::from_secs(ago)),
             );
         }
