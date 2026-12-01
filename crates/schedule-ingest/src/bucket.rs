@@ -50,8 +50,18 @@
 //! a newer upload in between is never lost (412), and one already gone (404)
 //! is fine. The ingest outcome never gates the delete.
 //!
+//! Order: a poll downloads by kind, then by creation time and name: the CIF
+//! timetable, the JSON CORPUS extract, NLC XML snapshots, anything else
+//! ([`Priority`]). One CIF object a poll has a slot of its own that
+//! `BUCKET_MAX_DOWNLOADS_PER_POLL` does not count, so a bulk re-upload of
+//! NLC snapshots can never hold a timetable back. What a poll leaves is
+//! reported by `schedule_feed_source_unhandled_objects` and
+//! `schedule_feed_source_oldest_unhandled_age_seconds` (per `kind`), and
+//! one warn line when the cap was the reason.
+//!
 //! Guards: a confirmed generation is never downloaded again, even across
-//! restarts; at most `BUCKET_MAX_DOWNLOADS_PER_POLL` downloads a poll, and
+//! restarts; at most `BUCKET_MAX_DOWNLOADS_PER_POLL` downloads a poll (not
+//! counting that CIF slot), and
 //! `BUCKET_MAX_DOWNLOAD_BYTES_PER_HOUR` / `_PER_DAY` over rolling windows
 //! (`schedule_feed_source_download_capped`); errors back off exponentially
 //! up to `BUCKET_MAX_BACKOFF_SECS`; revoked access (401/403, no usable
@@ -79,6 +89,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
+use crate::corpus::CorpusFormat;
 use crate::delivery::delivery_dir_name;
 use crate::gcs::{Deleted, GcsClient, GcsError, ObjectMeta};
 use crate::pattern::{FilePattern, Routing};
@@ -96,6 +107,12 @@ pub(crate) const DELIVERIES_METRIC: &str = "schedule_feed_source_deliveries_tota
 /// `kind` of the per-kind metrics: the routing's verdict, a CIF timetable
 /// or a CORPUS file.
 pub(crate) const OBJECT_KINDS: [&str; 2] = ["cif", "corpus"];
+/// Expected, unconfirmed objects not yet downloaded, per [`Priority`]
+/// `kind` (set every successful poll, 0 when none): how many are waiting,
+/// and the age of the oldest by its creation time.
+pub(crate) const UNHANDLED_OBJECTS_METRIC: &str = "schedule_feed_source_unhandled_objects";
+pub(crate) const OLDEST_UNHANDLED_AGE_METRIC: &str =
+    "schedule_feed_source_oldest_unhandled_age_seconds";
 pub(crate) const ERRORS_METRIC: &str = "schedule_feed_source_errors_total";
 pub(crate) const UNEXPECTED_METRIC: &str = "schedule_feed_source_unexpected_objects_total";
 /// Objects matching `BUCKET_IGNORED_KEYS`, once per generation (only the
@@ -198,6 +215,36 @@ enum Class {
     /// A known benign name (`BUCKET_IGNORED_KEYS`): handled as
     /// [`Class::Unexpected`] but reported quietly.
     Ignored,
+}
+
+/// The order a poll downloads in, and the `kind` of the unhandled-object
+/// gauges: a CIF timetable first (it is what the published timetable waits
+/// for), then the JSON CORPUS extract, then NLC XML snapshots (the
+/// publisher re-uploads hundreds of old ones at a time), then anything
+/// else. Within a kind, oldest creation time first, then name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Cif,
+    CorpusJson,
+    Nlc,
+    Other,
+}
+
+/// The `kind` labels of [`UNHANDLED_OBJECTS_METRIC`] and
+/// [`OLDEST_UNHANDLED_AGE_METRIC`], in [`Priority`] order. Only the first
+/// three can have a New object today: an object the routing does not
+/// accept is never New.
+pub(crate) const PRIORITY_KINDS: [&str; 4] = ["cif", "corpus", "nlc", "other"];
+
+impl Priority {
+    fn of(routing: &Routing, name: &str) -> Self {
+        match routing.corpus_format(name) {
+            Some(CorpusFormat::Json) => Self::CorpusJson,
+            Some(CorpusFormat::Xml) => Self::Nlc,
+            None if routing.is_cif(name) => Self::Cif,
+            None => Self::Other,
+        }
+    }
 }
 
 /// A wall clock (tests substitute their own).
@@ -419,14 +466,15 @@ impl BucketSource {
                 (object, class)
             })
             .collect();
-        objects.sort_by(|a, b| {
-            a.0.time_created
-                .cmp(&b.0.time_created)
-                .then_with(|| a.0.name.cmp(&b.0.name))
-        });
+        self.sort_by_priority(&mut objects);
 
         let mut failed = false;
         let mut downloads = 0u32;
+        // The CIF timetable's own slot, outside the per-poll cap: bulk
+        // CORPUS or NLC objects can never starve a timetable. A second CIF
+        // object in one poll counts against the cap like any other.
+        let mut cif_slot_used = false;
+        let mut left_by_cap = [0u32; PRIORITY_KINDS.len()];
         let mut refused_by_budget = false;
         for (object, class) in &mut objects {
             match *class {
@@ -435,7 +483,13 @@ impl BucketSource {
                 Class::Ignored => self.report_ignored(object),
                 Class::Confirmed => {}
                 Class::New => {
-                    if downloads >= self.settings.max_downloads_per_poll || refused_by_budget {
+                    let priority = Priority::of(&self.settings.routing, &object.name);
+                    let own_slot = priority == Priority::Cif && !cif_slot_used;
+                    if !own_slot && downloads >= self.settings.max_downloads_per_poll {
+                        left_by_cap[priority as usize] += 1;
+                        continue;
+                    }
+                    if refused_by_budget {
                         continue;
                     }
                     if !self.budget_allows(object.size) {
@@ -447,7 +501,11 @@ impl BucketSource {
                     // still count against the budget).
                     match self.fetch(object).await {
                         Ok(()) => {
-                            downloads += 1;
+                            if own_slot {
+                                cif_slot_used = true;
+                            } else {
+                                downloads += 1;
+                            }
                             *class = Class::Confirmed;
                         }
                         Err(Some(err)) => return Err(err),
@@ -459,6 +517,7 @@ impl BucketSource {
         self.set_capped(refused_by_budget);
 
         let now = (self.clock)();
+        self.report_unhandled(&objects, now, left_by_cap);
         for (object, class) in &objects {
             // Only what was confirmed or never expected is deleted: an
             // object given up on stays for a person (or the lifecycle rule).
@@ -493,6 +552,55 @@ impl BucketSource {
             Err(PollError::Failed)
         } else {
             Ok(())
+        }
+    }
+
+    /// Kind first, so a bulk re-upload of one kind (NLC snapshots) can
+    /// never sit in front of a timetable; then oldest first, then by name.
+    fn sort_by_priority(&self, objects: &mut [(ObjectMeta, Class)]) {
+        let routing = &self.settings.routing;
+        objects.sort_by(|a, b| {
+            Priority::of(routing, &a.0.name)
+                .cmp(&Priority::of(routing, &b.0.name))
+                .then_with(|| a.0.time_created.cmp(&b.0.time_created))
+                .then_with(|| a.0.name.cmp(&b.0.name))
+        });
+    }
+
+    /// Sets the unhandled-object gauges from what is still New after the
+    /// downloads, and warns (once a poll) when the per-poll cap left some.
+    fn report_unhandled(
+        &self,
+        objects: &[(ObjectMeta, Class)],
+        now: SystemTime,
+        left_by_cap: [u32; PRIORITY_KINDS.len()],
+    ) {
+        let mut waiting = [0u32; PRIORITY_KINDS.len()];
+        let mut oldest = [Duration::ZERO; PRIORITY_KINDS.len()];
+        for (object, _) in objects.iter().filter(|(_, class)| *class == Class::New) {
+            let at = Priority::of(&self.settings.routing, &object.name) as usize;
+            waiting[at] += 1;
+            let age = now
+                .duration_since(SystemTime::from(object.time_created))
+                .unwrap_or_default();
+            oldest[at] = oldest[at].max(age);
+        }
+        for (at, kind) in PRIORITY_KINDS.into_iter().enumerate() {
+            set_unhandled(kind, waiting[at], oldest[at]);
+        }
+        if left_by_cap.iter().any(|&n| n > 0) {
+            let kinds: Vec<String> = PRIORITY_KINDS
+                .into_iter()
+                .zip(left_by_cap)
+                .filter(|&(_, n)| n > 0)
+                .map(|(kind, n)| format!("{kind}={n}"))
+                .collect();
+            tracing::warn!(
+                left = left_by_cap.iter().sum::<u32>(),
+                kinds = %kinds.join(","),
+                max_downloads_per_poll = self.settings.max_downloads_per_poll,
+                "bucket objects left for later polls by BUCKET_MAX_DOWNLOADS_PER_POLL (a CIF timetable has its own slot and is never held back by it)"
+            );
         }
     }
 
@@ -936,6 +1044,13 @@ fn set_last_object(kind: &'static str, at: DateTime<Utc>, bytes: u64) {
         .set(bytes as f64);
 }
 
+fn set_unhandled(kind: &'static str, waiting: u32, oldest: Duration) {
+    metrics::gauge!(ds_runtime::metrics::metric_name(UNHANDLED_OBJECTS_METRIC), "source" => SOURCE, "kind" => kind)
+        .set(f64::from(waiting));
+    metrics::gauge!(ds_runtime::metrics::metric_name(OLDEST_UNHANDLED_AGE_METRIC), "source" => SOURCE, "kind" => kind)
+        .set(oldest.as_secs_f64());
+}
+
 /// Every bucket metric at 0, so the alerts' `increase()` sees the first
 /// event.
 pub(crate) fn register_metrics() {
@@ -950,6 +1065,9 @@ pub(crate) fn register_metrics() {
             .set(0.0);
         metrics::counter!(ds_runtime::metrics::metric_name(DELIVERIES_METRIC), "source" => SOURCE, "kind" => kind)
             .increment(0);
+    }
+    for kind in PRIORITY_KINDS {
+        set_unhandled(kind, 0, Duration::ZERO);
     }
     for kind in ERROR_KINDS {
         metrics::counter!(ds_runtime::metrics::metric_name(ERRORS_METRIC), "source" => SOURCE, "kind" => kind)
@@ -1538,14 +1656,192 @@ pub(crate) mod tests {
         let mut settings = Fixture::settings();
         settings.max_downloads_per_poll = 1;
         let created = f.created(Duration::from_secs(1));
-        f.bucket.put("timetable_full.zip", b"a", 1, created);
-        f.bucket.put("CORPUSExtract.json.gz", b"b", 2, created);
+        f.bucket.put("CORPUSExtract.json.gz", b"a", 1, created);
+        f.bucket.put("NLC20261009.xml.gz", b"b", 2, created);
         let mut source = f.source(settings);
         source.poll_once().await;
         assert_eq!(f.gets().await, 1);
         assert!(!source.capped, "the per-poll cap is not the budget");
+        // The JSON extract outranks the NLC snapshot.
+        assert!(f.incoming().join("CORPUSExtract.json.gz").exists());
+        assert!(!f.incoming().join("NLC20261009.xml.gz").exists());
         source.poll_once().await;
         assert_eq!(f.gets().await, 2);
+        assert!(f.incoming().join("NLC20261009.xml.gz").exists());
+    }
+
+    /// Settings with room for a large backlog (the fixture's byte budget
+    /// is tiny).
+    fn roomy_settings(max_downloads_per_poll: u32) -> BucketSettings {
+        let mut settings = Fixture::settings();
+        settings.max_downloads_per_poll = max_downloads_per_poll;
+        settings.max_bytes_per_hour = 1_000_000;
+        settings.max_bytes_per_day = 1_000_000;
+        settings
+    }
+
+    #[tokio::test]
+    async fn a_poll_downloads_by_kind_then_by_age_whatever_the_creation_order() {
+        let f = Fixture::new().await;
+        // Cap 2 (counted): the zip has its own slot, so the two counted
+        // downloads go to the JSON extract and the oldest NLC snapshot.
+        let mut source = f.source(roomy_settings(2));
+        f.bucket.put(
+            "NLC20261002.xml.gz",
+            b"n2",
+            2,
+            f.created(Duration::from_secs(900)),
+        );
+        f.bucket.put(
+            "NLC20261001.xml.gz",
+            b"n1",
+            1,
+            f.created(Duration::from_secs(1000)),
+        );
+        f.bucket.put(
+            "NLC20261003.xml.gz",
+            b"n3",
+            3,
+            f.created(Duration::from_secs(800)),
+        );
+        f.bucket.put(
+            "CORPUSExtract.json.gz",
+            b"c",
+            4,
+            f.created(Duration::from_secs(700)),
+        );
+        f.bucket.put(
+            "timetable_full.zip",
+            b"z",
+            5,
+            f.created(Duration::from_secs(1)),
+        );
+        source.poll_once().await;
+        let landed = |name: &str| f.incoming().join(name).exists();
+        assert!(landed("timetable_full.zip"), "created last, still first");
+        assert!(landed("CORPUSExtract.json.gz"));
+        assert!(landed("NLC20261001.xml.gz"), "oldest NLC first");
+        assert!(!landed("NLC20261002.xml.gz"));
+        assert!(!landed("NLC20261003.xml.gz"));
+        assert_eq!(f.gets().await, 3);
+    }
+
+    #[tokio::test]
+    async fn the_cif_slot_is_not_used_up_by_other_kinds() {
+        let f = Fixture::new().await;
+        let mut source = f.source(roomy_settings(1));
+        let old = f.created(Duration::from_secs(5000));
+        f.bucket.put("CORPUSExtract.json.gz", b"c", 1, old);
+        f.bucket.put("NLC20261001.xml.gz", b"n", 2, old);
+        f.bucket.put(
+            "timetable_full.zip",
+            b"z",
+            3,
+            f.created(Duration::from_secs(1)),
+        );
+        source.poll_once().await;
+        // The one counted download is the JSON extract; the zip came on
+        // top of it, and the NLC snapshot waits.
+        assert!(f.incoming().join("timetable_full.zip").exists());
+        assert!(f.incoming().join("CORPUSExtract.json.gz").exists());
+        assert!(!f.incoming().join("NLC20261001.xml.gz").exists());
+        assert_eq!(f.gets().await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_backlog_of_500_nlc_objects_never_delays_the_timetable_past_one_poll() {
+        let f = Fixture::new().await;
+        let mut source = f.source(roomy_settings(2));
+        // The publisher's daily pattern: hundreds of NLC re-uploads, then
+        // the zip a few seconds after.
+        for i in 0..500i64 {
+            f.bucket.put(
+                &format!("NLC2026{i:04}.xml.gz"),
+                b"n",
+                100 + i,
+                f.created(Duration::from_secs(100)),
+            );
+        }
+        f.bucket.put(
+            "timetable_full.zip",
+            b"z",
+            1,
+            f.created(Duration::from_secs(80)),
+        );
+        source.poll_once().await;
+        assert!(f.incoming().join("timetable_full.zip").exists());
+        assert_eq!(f.gets().await, 3, "the zip and two NLC snapshots");
+        // The next poll (a new day's zip) is again served at once.
+        f.bucket.put(
+            "timetable_full.zip",
+            b"z2",
+            2,
+            f.created(Duration::from_secs(1)),
+        );
+        source.poll_once().await;
+        assert_eq!(f.gets().await, 6);
+    }
+
+    #[tokio::test]
+    async fn the_unhandled_gauges_follow_what_the_cap_leaves() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let series = |name: &str, kind: &str| {
+            format!(
+                "distant_signal_schedule_feed_source_{name}{{source=\"bucket\",kind=\"{kind}\"}} "
+            )
+        };
+        let f = Fixture::new().await;
+        let mut source = f.source(roomy_settings(2));
+        let r = handle.render();
+        for kind in PRIORITY_KINDS {
+            assert_eq!(
+                sample(&r, &series("unhandled_objects", kind)).as_deref(),
+                Some("0")
+            );
+            assert_eq!(
+                sample(&r, &series("oldest_unhandled_age_seconds", kind)).as_deref(),
+                Some("0")
+            );
+        }
+        for (generation, ago) in (1i64..).zip([500u64, 400, 300, 200, 100]) {
+            f.bucket.put(
+                &format!("NLC2026100{generation}.xml.gz"),
+                b"n",
+                generation,
+                f.created(Duration::from_secs(ago)),
+            );
+        }
+        source.poll_once().await;
+        let r = handle.render();
+        assert_eq!(
+            sample(&r, &series("unhandled_objects", "nlc")).as_deref(),
+            Some("3")
+        );
+        let age: f64 = sample(&r, &series("oldest_unhandled_age_seconds", "nlc"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (age - 300.0).abs() < 1.0,
+            "the oldest left is 300 s old: {age}"
+        );
+        assert_eq!(
+            sample(&r, &series("unhandled_objects", "cif")).as_deref(),
+            Some("0")
+        );
+        source.poll_once().await;
+        source.poll_once().await;
+        let r = handle.render();
+        assert_eq!(
+            sample(&r, &series("unhandled_objects", "nlc")).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            sample(&r, &series("oldest_unhandled_age_seconds", "nlc")).as_deref(),
+            Some("0")
+        );
     }
 
     #[tokio::test]
@@ -1850,6 +2146,8 @@ pub(crate) mod tests {
                 POLL_DURATION_METRIC,
                 LAST_OBJECT_BYTES_METRIC,
                 DELIVERIES_METRIC,
+                UNHANDLED_OBJECTS_METRIC,
+                OLDEST_UNHANDLED_AGE_METRIC,
                 crate::sources::DISAGREEMENT_METRIC,
             ],
             [
@@ -1863,6 +2161,8 @@ pub(crate) mod tests {
                 "schedule_feed_source_poll_duration_seconds",
                 "schedule_feed_source_last_object_bytes",
                 "schedule_feed_source_deliveries_total",
+                "schedule_feed_source_unhandled_objects",
+                "schedule_feed_source_oldest_unhandled_age_seconds",
                 "schedule_feed_source_disagreement_total",
             ]
         );

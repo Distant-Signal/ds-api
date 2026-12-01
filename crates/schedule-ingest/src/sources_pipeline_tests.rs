@@ -504,6 +504,13 @@ fn every_source_metric_is_registered_at_zero() {
             "distant_signal_schedule_feed_source_deliveries_total{{source=\"bucket\",kind=\"{kind}\"}} 0"
         ));
     }
+    for kind in crate::bucket::PRIORITY_KINDS {
+        for name in ["unhandled_objects", "oldest_unhandled_age_seconds"] {
+            expected.push(format!(
+                "distant_signal_schedule_feed_source_{name}{{source=\"bucket\",kind=\"{kind}\"}} 0"
+            ));
+        }
+    }
     for kind in crate::bucket::ERROR_KINDS {
         expected.push(format!(
             "distant_signal_schedule_feed_source_errors_total{{source=\"bucket\",kind=\"{kind}\"}} 0"
