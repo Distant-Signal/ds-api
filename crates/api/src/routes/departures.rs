@@ -329,6 +329,7 @@ async fn get_station_schedule_departures(
     };
     let labels = crate::data::crs_groups::labels_for(
         &app.database,
+        &crate::data::crs_groups::current(),
         &station,
         rows.iter()
             .filter_map(|d| d.get("station_crs").and_then(Value::as_str)),
@@ -604,6 +605,7 @@ mod tests {
             planned_platform: None,
             rsid: None,
             calling_points: Vec::new(),
+            mode: None,
         }
     }
 
@@ -1075,6 +1077,76 @@ mod db_tests {
         }
 
         delete_fixture(&pool, "ZQV").await;
+    }
+
+    /// Bus and ferry rows (DS-638) are on the board, labelled with their
+    /// mode and no live data the sample does not carry; a train row has no
+    /// `mode` key, and an unknown mode string reads as `other`.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api \
+                departures -- --ignored --test-threads=1`"]
+    async fn departures_show_the_mode_of_a_bus_or_ferry_row_and_none_for_a_train() {
+        let pool = connect().await;
+        delete_fixture(&pool, "ZQM").await;
+        let departures = serde_json::json!([
+            {
+                "service_id": "train", "operator": "SW", "destination_crs": "WOK",
+                "scheduled": "14:40", "estimated": "14:47", "is_cancelled": false,
+                "delay_minutes": 7, "skipped_stations": [], "rsid": "SW123400"
+            },
+            {
+                "service_id": "bus", "operator": "SW", "destination_crs": "WOK",
+                "scheduled": "14:40", "estimated": "On time", "is_cancelled": false,
+                "delay_minutes": 0, "skipped_stations": [], "rsid": "SW123400",
+                "mode": "bus"
+            },
+            {
+                "service_id": "ferry", "operator": "ZF", "destination_crs": "CLJ",
+                "scheduled": "14:50", "estimated": "On time", "is_cancelled": false,
+                "delay_minutes": 0, "skipped_stations": [], "mode": "ferry"
+            },
+            {
+                "service_id": "hover", "operator": "ZF", "destination_crs": "CLJ",
+                "scheduled": "14:55", "estimated": "On time", "is_cancelled": false,
+                "delay_minutes": 0, "skipped_stations": [], "mode": "hovercraft"
+            }
+        ]);
+        sqlx::query(
+            "INSERT INTO station_samples (crs, polled_at, departures) \
+             VALUES ('ZQM', '2026-09-28T13:40:05Z', $1)",
+        )
+        .bind(departures)
+        .execute(&pool)
+        .await
+        .expect("seed fixture row");
+
+        let router: axum::Router = Router::new()
+            .merge(router())
+            .with_state(test_app(pool.clone()));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/stations/ZQM/departures")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let rows = json.as_array().unwrap();
+        assert_eq!(rows.len(), 4, "no row is hidden");
+        assert!(rows[0].get("mode").is_none(), "{}", rows[0]);
+        assert_eq!(rows[0]["delayMinutes"], 7);
+        assert_eq!(rows[1]["mode"], "bus");
+        assert_eq!(rows[1]["estimated"], "On time");
+        assert_eq!(rows[2]["mode"], "ferry");
+        assert_eq!(rows[3]["mode"], "other");
+
+        delete_fixture(&pool, "ZQM").await;
     }
 
     /// End-to-end (storage -> route -> render) proof of the platform fields

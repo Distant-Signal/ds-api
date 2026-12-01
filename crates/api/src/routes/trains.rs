@@ -1325,6 +1325,7 @@ async fn get_trains_search(
     // a group's CRS the member (`stationLabel` says which).
     let labels = crate::data::crs_groups::labels_for(
         &app.database,
+        &crate::data::crs_groups::current(),
         &station,
         page.departures
             .iter()

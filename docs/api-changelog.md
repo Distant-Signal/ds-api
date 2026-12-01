@@ -3,6 +3,36 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-01: bus and ferry rows on the live departures, data labels for platform members (DS-638)
+
+Additive. Reads ds-core v0.20.1 (the api pin moves from v0.19.0); the
+`station_crs_groups.label` column arrives with the next `ds-migrate` pin, and
+until then the api reads the groups without it. `api-types/api.ts` gains
+`BoardMode` and `StationDeparture.mode`; `api-types/openapi/v1.json` is
+unchanged.
+
+- **`GET /public/stations/{crs}/departures`**: a row for a bus or ferry
+  service (LDBWS's `busServices` and `ferryServices`) has **`mode`**
+  (`"bus"`, `"ferry"` or `"other"`). It is absent for a train, so every
+  train row is byte-for-byte what it was. A client must tolerate a value it
+  does not know. Such a row is on the board like any other, with the live
+  data the sample carries and no more: show it as a bus or ferry. Rows with a
+  `mode` are never matched to a train: they give no train a platform, delay,
+  estimate or skipped stop, and are not counted in
+  `/public/stations/{crs}/sample-stats`.
+- **`stationLabel`** (the station board, the train search and arrivals, the
+  schedule departures and the leg candidates) for a platform group's member
+  is now ds-core's own label where it has one: `SPL` "Thameslink platforms",
+  `SPX`, `SDI` and `EBF` "International platforms", `HII` "Overground
+  platforms". Where it has none (`RDZ`, and every member until the column is
+  migrated) it is the name-derived label as before ("Eurostar", "Crossrail
+  platforms", "High level"), else `null`. The text of a label can change once
+  the column is live (`SPX`: "Eurostar" to "International platforms"); the
+  field's shape does not.
+
+DS-MCP: no change needed. A client that lists departures can show a `mode`
+row as a bus or ferry.
+
 ## 2026-11-29: `API_REJECT_NUMERIC_IDS` refuses numeric ids in requests (stage 3 of the opaque ids, off by default)
 
 No change in behaviour until the switch is turned (DS-534). The chart's

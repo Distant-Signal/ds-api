@@ -3910,6 +3910,7 @@ mod db_tests {
             planned_platform: None,
             rsid: Some(rsid.to_string()),
             calling_points: vec![],
+            mode: None,
         };
         let mut ours = row("9100001ZSBORG_1", &hhmm(origin_at), "ZZ123400");
         ours.estimated = hhmm(origin_at + chrono::Duration::minutes(4));

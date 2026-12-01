@@ -788,6 +788,7 @@ pub(super) async fn get_trains_arrivals(
     // `stationCrs` is the member each arrival is at; `stationLabel` names it.
     let labels = crate::data::crs_groups::labels_for(
         &app.database,
+        &crate::data::crs_groups::current(),
         &station,
         results
             .iter()

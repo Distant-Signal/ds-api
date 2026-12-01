@@ -82,8 +82,10 @@ pub fn find_darwin_eta(
     pin_scheduled_departure: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     let target_destination = pin_destination_crs.or(next_calling_point)?;
+    // A bus or ferry row is never this train (DS-638).
+    let samples = crate::data::board_mode::trains(samples);
     let matched = common::match_darwin_departure_near_time(
-        samples,
+        &samples,
         Some(target_destination),
         pin_scheduled_departure,
         SCHEDULED_MATCH_TOLERANCE,
@@ -259,6 +261,7 @@ mod tests {
             planned_platform: None,
             rsid: None,
             calling_points: Vec::new(),
+            mode: None,
         }
     }
 
@@ -570,6 +573,25 @@ mod tests {
             "00:05 BST on the 29th is 23:05Z on the 28th -- seven minutes after the pin, not \
              nearly a day before it"
         );
+    }
+
+    /// A bus row (DS-638) at the same time and destination as the train is
+    /// never the train: its estimate must not become the train's ETA.
+    #[test]
+    fn a_bus_or_ferry_row_never_feeds_a_trains_eta() {
+        let mut bus = departure("WOK", "18:55", false);
+        bus.mode = Some(common::ServiceMode::Bus);
+        let mut ferry = departure("WOK", "18:50", false);
+        ferry.mode = Some(common::ServiceMode::Ferry);
+        let pinned = pin("2026-08-28T18:32:00+01:00");
+        assert_eq!(
+            find_darwin_eta(&[bus.clone(), ferry], Some("WOK"), None, pinned),
+            None
+        );
+        // With the train beside it, the train's own estimate is the answer.
+        let train = departure("WOK", "18:41", false);
+        let eta = find_darwin_eta(&[bus, train], Some("WOK"), None, pinned);
+        assert_eq!(eta, Some(pin("2026-08-28T18:41:00+01:00")));
     }
 }
 

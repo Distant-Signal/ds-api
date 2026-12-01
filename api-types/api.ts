@@ -159,6 +159,11 @@ export type BankHolidayDivisionUpdate = { division: BankHolidayDivision | null, 
 export type BoardCallingPoint = { crs: string, locationName: string | null, st: string | null, et: string | null, at: string | null, isCancelled: boolean, };
 
 /**
+ * How a live board row travels when it is not a train.
+ */
+export type BoardMode = "bus" | "ferry" | "other";
+
+/**
  * `journey_breaks.cause` (its CHECK constraint).
  */
 export type BreakCause = "cancelled" | "part_cancelled" | "connection_missed" | "user_missed" | "skipped_stop";
@@ -5045,10 +5050,10 @@ export type StationCodes = { codes: Array<string>, };
 
 /**
  * One row of `GET /public/stations/{crs}/departures`: a live board row,
- * every absent value a present `null`. `scheduled`/`estimated` are LDBWS's
- * own strings.
+ * every absent value a present `null`, except `mode`, which is absent for
+ * a train. `scheduled`/`estimated` are LDBWS's own strings.
  */
-export type StationDeparture = { serviceId: string, operator: string, destinationCrs: string, destinationName: string | null, scheduled: string, estimated: string, isCancelled: boolean, delayMinutes: number, cancelReason: string | null, delayReason: string | null, skippedStations: Array<string>, platform: string | null, plannedPlatform: string | null, platformChanged: boolean, rsid: string | null, callingPoints: Array<BoardCallingPoint>, };
+export type StationDeparture = { serviceId: string, operator: string, destinationCrs: string, destinationName: string | null, scheduled: string, estimated: string, isCancelled: boolean, delayMinutes: number, cancelReason: string | null, delayReason: string | null, skippedStations: Array<string>, platform: string | null, plannedPlatform: string | null, platformChanged: boolean, rsid: string | null, callingPoints: Array<BoardCallingPoint>, mode?: BoardMode, };
 
 /**
  * One group as `GET /Trips/station-groups` serves it.

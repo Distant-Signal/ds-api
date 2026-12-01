@@ -70,7 +70,7 @@ pub fn is_empty(groups: &StationGroups) -> bool {
 /// exist yet) keeps what is held and warns; an empty table is held as
 /// empty with a warning when that is a change.
 pub async fn refresh(pool: &PgPool) {
-    match StationGroups::load(pool).await {
+    match load_tolerant(pool).await {
         Ok(groups) => {
             if is_empty(&groups) {
                 if !LOGGED_EMPTY.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -91,6 +91,36 @@ pub async fn refresh(pool: &PgPool) {
             );
         }
     }
+}
+
+/// [`StationGroups::load`], which selects ds-core's `label` column, or, on a
+/// database whose `station_crs_groups` does not have the column yet (the
+/// migrate image that adds it is pinned before the api, but a rollback or a
+/// slow migrate Job must not cost the api its groups), the groups without
+/// labels: the board then labels a member from its names, as before.
+async fn load_tolerant(pool: &PgPool) -> anyhow::Result<StationGroups> {
+    match StationGroups::load(pool).await {
+        Err(error) if is_undefined_column(&error) => {
+            tracing::warn!(
+                "station_crs_groups has no label column yet: reading the groups without labels"
+            );
+            let rows: Vec<(String, String, String)> =
+                sqlx::query_as("SELECT group_crs, member_crs, role FROM station_crs_groups")
+                    .fetch_all(pool)
+                    .await?;
+            StationGroups::from_rows(rows)
+        }
+        other => other,
+    }
+}
+
+/// Whether `error` is Postgres's `undefined_column` (SQLSTATE 42703).
+fn is_undefined_column(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(|error| error.as_database_error())
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code == "42703")
 }
 
 static LOGGED_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -162,21 +192,40 @@ fn label_from_name(name: &str) -> Option<String> {
     Some(inner)
 }
 
-/// [`label_from_names`] for each of `members` (CRS codes): from the member's
-/// CORPUS name (`tiploc_crs`, `tiploc_crs_crs_idx`), else the display name
-/// in `names` (the board's name for it, which for a station with its own
+/// The label of each of `members` (CRS codes). First the data's own, ds-core's
+/// `station_crs_groups.label` ([`StationGroups::label_of`]: "Thameslink
+/// platforms", "International platforms"); for a member the data does not
+/// label (the column is empty until the migrate image carrying it is
+/// deployed, and some members have none), [`label_from_names`] of the
+/// member's CORPUS name (`tiploc_crs`, `tiploc_crs_crs_idx`), else the display
+/// name in `names` (the board's name for it, which for a station with its own
 /// `stations` row carries a bracketed word, "London St Pancras (Eurostar)").
-/// One read; a member with no label is absent.
+/// One read, none when the data labels every member; a member with no label
+/// is absent.
 #[expect(
     clippy::implicit_hasher,
     reason = "the board's names map is a plain HashMap"
 )]
 pub async fn member_labels(
     pool: &PgPool,
+    groups: &StationGroups,
     members: &[String],
     names: &std::collections::HashMap<String, String>,
 ) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    let codes: Vec<String> = members.iter().map(|m| m.to_uppercase()).collect();
+    let mut out = std::collections::HashMap::new();
+    let mut codes: Vec<String> = Vec::new();
+    for member in members {
+        let member = member.to_uppercase();
+        match groups.label_of(&member) {
+            Some(label) => {
+                out.insert(member, label.to_string());
+            }
+            None => codes.push(member),
+        }
+    }
+    if codes.is_empty() {
+        return Ok(out);
+    }
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT UPPER(crs), station_name FROM tiploc_crs WHERE UPPER(crs) = ANY($1) \
          ORDER BY tiploc",
@@ -184,7 +233,6 @@ pub async fn member_labels(
     .bind(&codes)
     .fetch_all(pool)
     .await?;
-    let mut out = std::collections::HashMap::new();
     for member in &codes {
         let corpus = rows
             .iter()
@@ -206,6 +254,7 @@ pub async fn member_labels(
 /// for a station in no group.
 pub async fn labels_for<'a>(
     pool: &PgPool,
+    groups: &StationGroups,
     requested: &str,
     stations: impl IntoIterator<Item = &'a str>,
 ) -> anyhow::Result<std::collections::HashMap<String, String>> {
@@ -220,7 +269,7 @@ pub async fn labels_for<'a>(
         return Ok(std::collections::HashMap::new());
     }
     let names = crate::data::queries::station_names_for_crs_batch(pool, &members).await?;
-    member_labels(pool, &members, &names).await
+    member_labels(pool, groups, &members, &names).await
 }
 
 /// Whether CRS codes `a` and `b` are one station: equal, or members of one
@@ -325,5 +374,98 @@ mod tests {
         let none = StationGroups::default();
         assert!(!same_station(&none, "SPL", "STP"));
         assert!(!same_station(&none, "PAD", "PDX"));
+    }
+
+    /// ds-core's own labels (v0.20.1): a member's, none for a public CRS, a
+    /// member without one or a station in no group.
+    #[test]
+    fn the_data_labels_a_member_and_leaves_the_rest_to_the_names() {
+        let groups = seeded();
+        assert_eq!(groups.label_of("SPL"), Some("Thameslink platforms"));
+        assert_eq!(groups.label_of("SPX"), Some("International platforms"));
+        assert_eq!(groups.label_of("HII"), Some("Overground platforms"));
+        assert_eq!(groups.label_of("STP"), None, "a public CRS has no label");
+        assert_eq!(groups.label_of("RDZ"), None, "an unlabelled member");
+        assert_eq!(groups.label_of("KGX"), None, "a station in no group");
+    }
+
+    #[test]
+    fn a_missing_column_is_recognised_by_its_sqlstate_only() {
+        assert!(!is_undefined_column(&anyhow::anyhow!("boom")));
+        assert!(!is_undefined_column(&anyhow::Error::from(
+            sqlx::Error::RowNotFound
+        )));
+    }
+}
+
+/// `#[sqlx::test]` (a database per test, so CREATEDB: `SQLX_TEST_SKIPS` in
+/// `scripts/db-tests.py`, run as the superuser).
+#[cfg(test)]
+mod sqlx_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// The migrations' own table gives the data labels, and `member_labels`
+    /// takes them first: the data wins over a name-derived label, a member
+    /// the data leaves unlabelled falls back to its names, and a member with
+    /// neither has none.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn member_labels_prefer_the_data_and_fall_back_to_the_names(pool: PgPool) {
+        let groups = StationGroups::load(&pool).await.unwrap();
+        assert_eq!(groups.label_of("SPL"), Some("Thameslink platforms"));
+        let names: HashMap<String, String> = [
+            ("SPX", "London St Pancras (Eurostar)"),
+            ("RDZ", "Reading (Plats 4A-4B)"),
+        ]
+        .into_iter()
+        .map(|(crs, name)| (crs.to_string(), name.to_string()))
+        .collect();
+        let members: Vec<String> = ["spl", "SPX", "RDZ"].map(String::from).to_vec();
+        let labels = member_labels(&pool, &groups, &members, &names)
+            .await
+            .unwrap();
+        assert_eq!(labels["SPL"], "Thameslink platforms");
+        // The data's label, not the name's "Eurostar".
+        assert_eq!(labels["SPX"], "International platforms");
+        // No data label: the existing name-derived one.
+        assert_eq!(labels["RDZ"], "Platforms 4A-4B");
+        // No labels from the data at all (an older table, or a group built
+        // without them): every label comes from the names.
+        let unlabelled = StationGroups::from_rows(
+            [("STP", "STP", "public"), ("STP", "SPX", "member")]
+                .iter()
+                .copied(),
+        )
+        .unwrap();
+        let labels = member_labels(&pool, &unlabelled, &["SPX".to_string()], &names)
+            .await
+            .unwrap();
+        assert_eq!(labels["SPX"], "Eurostar");
+    }
+
+    /// The api starts, and keeps refreshing, against a `station_crs_groups`
+    /// without the `label` column (the migrate image that adds it not yet
+    /// run): the groups load, with no labels.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_table_without_the_label_column_still_loads_its_groups(pool: PgPool) {
+        assert!(StationGroups::load(&pool).await.is_ok());
+        sqlx::query("ALTER TABLE station_crs_groups DROP COLUMN label")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // ds-core's own loader selects `label` and fails on the old shape.
+        let error = StationGroups::load(&pool).await.unwrap_err();
+        assert!(is_undefined_column(&error), "{error:#}");
+        let groups = load_tolerant(&pool).await.unwrap();
+        assert_eq!(groups.expand("STP"), ["STP", "SPL", "SPX"]);
+        assert_eq!(groups.label_of("SPL"), None);
+        // A table that is not there is still a failed read.
+        sqlx::query("DROP TABLE station_crs_groups")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(load_tolerant(&pool).await.is_err());
     }
 }
