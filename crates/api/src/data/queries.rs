@@ -14,6 +14,7 @@ use anyhow::Result;
 #[cfg(test)]
 use common::IncidentMessage;
 use common::{StationFullCoverageSample, StationSample};
+use ds_store::station_groups::StationGroups;
 use sqlx::PgPool;
 
 // Moved to `ds_store::freshness` (ingest architecture plan 1A.3).
@@ -1232,20 +1233,22 @@ fn calling_point_search_sql(later_days: bool) -> String {
               AND {band}
               AND {main_departure} >= $3::int4
               AND ($6::int4 IS NULL OR {main_departure} <= $6)
-              AND ($4::text IS NULL OR main.true_origin_crs = $4)
-              AND ($16::text IS NULL OR main.destination_crs = $16)
+              AND ($4::text[] IS NULL OR main.true_origin_crs = ANY($4))
+              AND ($16::text[] IS NULL OR main.destination_crs = ANY($16))
               AND ($15::text[] IS NULL OR main.operator_atoc = ANY($15))
               AND (
-                    $5::text IS NULL
+                    $5::text[] IS NULL
                     -- The true terminus: arrival-only, so it has no row of
                     -- its own here and is reachable ONLY as this column.
-                    OR main.destination_crs = $5
+                    -- (`$5` holds the CRS codes of one station: a platform
+                    -- group's public CRS stands for every member.)
+                    OR main.destination_crs = ANY($5)
                     OR EXISTS (
                         SELECT 1
                         FROM schedule_destination_departures stop
                         WHERE stop.service_date = $1
                           AND stop.train_uid = main.train_uid
-                          AND stop.origin_crs = $5
+                          AND stop.origin_crs = ANY($5)
                           AND stop.can_alight IS NOT FALSE
                           -- A call at the calling point `stops_at` named --
                           -- same station this result row is anchored at, or
@@ -1264,7 +1267,7 @@ fn calling_point_search_sql(later_days: bool) -> String {
               AND (
                     ($7::int4 IS NULL AND $8::int4 IS NULL)
                     OR (
-                        main.destination_crs = $5
+                        main.destination_crs = ANY($5)
                         AND ($7::int4 IS NULL OR {terminus_arrival_min} >= $7)
                         AND ($8::int4 IS NULL OR {terminus_arrival_min} <= $8)
                     )
@@ -1273,7 +1276,7 @@ fn calling_point_search_sql(later_days: bool) -> String {
                         FROM schedule_destination_departures stop
                         WHERE stop.service_date = $1
                           AND stop.train_uid = main.train_uid
-                          AND stop.origin_crs = $5
+                          AND stop.origin_crs = ANY($5)
                           AND stop.can_alight IS NOT FALSE
                           AND (stop.day_offset, stop.scheduled)
                               > (main.day_offset, main.scheduled)
@@ -1288,10 +1291,10 @@ fn calling_point_search_sql(later_days: bool) -> String {
             LEFT JOIN LATERAL (
                 SELECT s.scheduled, s.day_offset, s.calling_point_arrival, s.public_calling_point_arrival
                 FROM schedule_destination_departures s
-                WHERE $5::text IS NOT NULL
+                WHERE $5::text[] IS NOT NULL
                   AND s.service_date = $1
                   AND s.train_uid = page.train_uid
-                  AND s.origin_crs = $5
+                  AND s.origin_crs = ANY($5)
                   AND s.can_alight IS NOT FALSE
                   AND (s.day_offset, s.scheduled) > (page.day_offset, page.scheduled)
                   AND ($7::int4 IS NULL OR {lateral_arrival} >= $7)
@@ -1338,6 +1341,10 @@ struct CallingPointRow {
     stop_day_offset: Option<i16>,
     stop_arrival: Option<chrono::NaiveTime>,
     stop_public_arrival: Option<chrono::NaiveTime>,
+    /// The calling point the row was read at (`origin_crs`): the searched
+    /// CRS, or one member of a platform group. Set after the read.
+    #[sqlx(skip)]
+    station_crs: String,
 }
 
 /// A keyset position in one service date's stream of
@@ -1401,11 +1408,15 @@ fn merge_key(previous: bool, row: &CallingPointRow) -> (i16, chrono::NaiveTime, 
 /// One service date's part of [`search_schedule_calling_point_departures`]:
 /// its bounds already on that date's own train-day clock.
 struct DateSearch<'a> {
+    /// The one calling point read (a platform group is read one member at
+    /// a time, see [`search_schedule_calling_point_departures_in`]).
     station_crs: &'a str,
     service_date: chrono::NaiveDate,
-    true_origin_crs: Option<&'a str>,
-    terminates_at: Option<&'a str>,
-    stops_at: Option<&'a str>,
+    /// The CRS codes of the train's true origin, terminus and `stops_at`
+    /// station: one code each, or a platform group's every member.
+    true_origin_crs: Option<&'a [String]>,
+    terminates_at: Option<&'a [String]>,
+    stops_at: Option<&'a [String]>,
     operators: Option<&'a [String]>,
     stop_filter: Option<&'a crate::data::stop_filters::SearchStopFilter>,
     depart_from: i32,
@@ -1479,7 +1490,7 @@ async fn search_one_service_date(
             } else {
                 wanted
             };
-            let band: Vec<CallingPointRow> = sqlx::query_as(sql)
+            let mut band: Vec<CallingPointRow> = sqlx::query_as(sql)
                 .bind(search.service_date)
                 .bind(search.station_crs)
                 .bind(search.depart_from)
@@ -1498,6 +1509,9 @@ async fn search_one_service_date(
                 .bind(search.terminates_at)
                 .fetch_all(pool)
                 .await?;
+            for row in &mut band {
+                row.station_crs = search.station_crs.to_string();
+            }
             let Some(filter) = search.stop_filter else {
                 rows.extend(band);
                 break;
@@ -1747,6 +1761,33 @@ async fn retain_stop_filtered(
 /// has no such time stored. The call is the EARLIEST one the filter
 /// accepts -- see `calling_point_search_sql`. Without `stops_at` the keys
 /// are absent.
+pub async fn search_schedule_calling_point_departures(
+    pool: &PgPool,
+    search: &CallingPointSearch<'_>,
+) -> Result<Option<CallingPointDeparturePage>> {
+    search_schedule_calling_point_departures_in(pool, &StationGroups::default(), search).await
+}
+
+/// [`search_schedule_calling_point_departures`] where a platform group's
+/// public CRS (`station_crs_groups`; `STP` over `SPL` and `SPX`) stands for
+/// every member (DS-638). Each CRS the search names expands by `groups`
+/// (`expand`: a group's public CRS to every member, public first; a member
+/// or a CRS in no group to itself):
+///
+/// * `station_crs` reads every member's calls, each over the same index
+///   range and SQL as a single station, one member at a time; the members'
+///   rows merge in train-day order (with the two dates' streams) and a
+///   page is cut from the merge, so the keyset cursor needs no new field.
+///   A call read at two members with one `(day offset, working time, uid)`
+///   key is one row, the first member's. Every row carries `station_crs`,
+///   the member it was read at.
+/// * `true_origin_crs`, `terminates_at` and `stops_at` match any member
+///   (`= ANY(...)`): a filter over the train's own columns or a
+///   correlated `EXISTS`, never the ordered scan, so the plan is the
+///   single station's.
+///
+/// With no groups (`StationGroups::default()`) this is the exact-code
+/// search it was.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -1754,8 +1795,9 @@ async fn retain_stop_filtered(
     clippy::too_many_lines,
     reason = "limit is a validated page size, far below usize::MAX and i64::MAX; long but linear; splitting it would scatter its shared state across helpers"
 )]
-pub async fn search_schedule_calling_point_departures(
+pub async fn search_schedule_calling_point_departures_in(
     pool: &PgPool,
+    groups: &StationGroups,
     search: &CallingPointSearch<'_>,
 ) -> Result<Option<CallingPointDeparturePage>> {
     let CallingPointSearch {
@@ -1775,12 +1817,24 @@ pub async fn search_schedule_calling_point_departures(
         limit,
     } = *search;
     let fetch = limit.saturating_add(1);
+    let members = groups.expand(station_crs);
+    // The CRS codes each station filter matches.
+    let expanded = |crs: Option<&str>| crs.map(|crs| groups.expand(crs));
+    let true_origins = expanded(true_origin_crs);
+    let terminuses = expanded(terminates_at);
+    let stops = expanded(stops_at);
 
-    // One stream of rows per service date searched, each in its own
-    // train-day order, merged below.
+    // One stream of rows per service date and member searched, each in its
+    // own train-day order, merged below.
     let previous_date = service_date.pred_opt().filter(|_| across_midnight);
     let mut rows: Vec<(bool, CallingPointRow)> = Vec::new();
+    let mut streams: Vec<(bool, &String)> = Vec::new();
     for previous in [false, true] {
+        for member in &members {
+            streams.push((previous, member));
+        }
+    }
+    for (previous, member) in streams {
         let date = match (previous, previous_date) {
             (false, _) => service_date,
             (true, Some(previous_date)) => previous_date,
@@ -1792,11 +1846,11 @@ pub async fn search_schedule_calling_point_departures(
         let stream = search_one_service_date(
             pool,
             &DateSearch {
-                station_crs,
+                station_crs: member,
                 service_date: date,
-                true_origin_crs,
-                terminates_at,
-                stops_at,
+                true_origin_crs: true_origins.as_deref(),
+                terminates_at: terminuses.as_deref(),
+                stops_at: stops.as_deref(),
                 operators,
                 stop_filter,
                 depart_from: depart_from + shift,
@@ -1824,6 +1878,14 @@ pub async fn search_schedule_calling_point_departures(
         merge_key(*a_previous, a)
             .cmp(&merge_key(*b_previous, b))
             .then_with(|| a.train_uid.cmp(&b.train_uid))
+    });
+    // A call read at two members of a group with one key is one row: the
+    // cursor is that key, so a second would be lost at a page boundary.
+    rows.dedup_by(|(b_previous, b), (a_previous, a)| {
+        a_previous == b_previous
+            && a.day_offset == b.day_offset
+            && a.scheduled == b.scheduled
+            && a.train_uid == b.train_uid
     });
     rows.truncate(usize::try_from(fetch).unwrap_or(usize::MAX));
 
@@ -1872,6 +1934,7 @@ pub async fn search_schedule_calling_point_departures(
                     service_date
                 },
                 "day_offset": row.day_offset,
+                "station_crs": row.station_crs,
                 "destination_crs": row.destination_crs,
                 "true_origin_crs": row.true_origin_crs,
                 "scheduled": hms(row.scheduled),
@@ -6631,6 +6694,7 @@ mod schedule_destination_departures_query_tests {
             page.departures[0],
             serde_json::json!({
                 "uid": "C40001",
+                "station_crs": "RDG",
                 "destination_crs": "WAT",
                 "true_origin_crs": "PAD",
                 "scheduled": "08:22:00",
@@ -9889,5 +9953,397 @@ mod incident_snapshot_db_tests {
         assert!(feed > raw, "the row kept its older time");
         assert_eq!((by_id, searched), (feed, feed));
         reset(&pool).await;
+    }
+}
+
+/// `#[sqlx::test]` tests of the platform-group search
+/// ([`search_schedule_calling_point_departures_in`], DS-638): each creates
+/// its own database, so the runtime roles skip them
+/// (`scripts/db-tests.py`'s `SQLX_TEST_SKIPS`). `ZHA` is a group's public
+/// CRS over the members `ZHB` and `ZHC`; `ZHD` and `ZHX` are in no group.
+#[cfg(test)]
+mod group_search_sqlx_tests {
+    use super::*;
+
+    const DATE: &str = "2099-11-04";
+
+    fn date() -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(DATE, "%Y-%m-%d").unwrap()
+    }
+
+    fn time(raw: &str) -> chrono::NaiveTime {
+        chrono::NaiveTime::parse_from_str(raw, "%H:%M:%S").unwrap()
+    }
+
+    fn zed_groups() -> StationGroups {
+        StationGroups::from_rows([
+            ("ZHA", "ZHA", "public"),
+            ("ZHA", "ZHB", "member"),
+            ("ZHA", "ZHC", "member"),
+        ])
+        .unwrap()
+    }
+
+    /// One call: `uid`'s departure from `at` at `scheduled`, on a train to
+    /// `destination` that began at `true_origin`.
+    async fn call(
+        pool: &PgPool,
+        uid: &str,
+        at: &str,
+        scheduled: &str,
+        destination: &str,
+        true_origin: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO schedule_destination_departures \
+                (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                 true_origin_crs, day_offset, public_departure) \
+             VALUES ($1, $2, $3, $4, $5, $6, 0, $3)",
+        )
+        .bind(date())
+        .bind(destination)
+        .bind(time(scheduled))
+        .bind(uid)
+        .bind(at)
+        .bind(true_origin)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed(pool: &PgPool) {
+        for (uid, at, scheduled) in [
+            ("ZS0001", "ZHA", "09:10:00"),
+            ("ZS0002", "ZHB", "09:05:00"),
+            ("ZS0003", "ZHC", "09:20:00"),
+            // In no group.
+            ("ZS0004", "ZHD", "09:07:00"),
+            // One train read at two members with one key: one row.
+            ("ZS0005", "ZHB", "09:30:00"),
+            ("ZS0005", "ZHC", "09:30:00"),
+        ] {
+            call(pool, uid, at, scheduled, "ZHZ", "ZHX").await;
+        }
+    }
+
+    /// What one search names; the rest of [`CallingPointSearch`] is open.
+    #[derive(Default, Clone, Copy)]
+    struct Ask<'a> {
+        station: &'a str,
+        true_origin: Option<&'a str>,
+        terminates_at: Option<&'a str>,
+        stops_at: Option<&'a str>,
+        limit: i64,
+    }
+
+    async fn search(
+        pool: &PgPool,
+        groups: &StationGroups,
+        ask: Ask<'_>,
+        after: Option<&CallingPointDepartureCursor>,
+    ) -> CallingPointDeparturePage {
+        search_schedule_calling_point_departures_in(
+            pool,
+            groups,
+            &CallingPointSearch {
+                station_crs: ask.station,
+                service_date: date(),
+                depart_from: 0,
+                depart_to: None,
+                true_origin_crs: ask.true_origin,
+                terminates_at: ask.terminates_at,
+                stops_at: ask.stops_at,
+                arrive_from: None,
+                arrive_to: None,
+                operators: None,
+                stop_filter: None,
+                across_midnight: false,
+                after,
+                limit: ask.limit,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the day is published")
+    }
+
+    fn rows(page: &CallingPointDeparturePage) -> Vec<(String, String)> {
+        page.departures
+            .iter()
+            .map(|row| {
+                (
+                    row["uid"].as_str().unwrap().to_string(),
+                    row["station_crs"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn pair(uid: &str, crs: &str) -> (String, String) {
+        (uid.to_string(), crs.to_string())
+    }
+
+    fn ask(station: &str) -> Ask<'_> {
+        Ask {
+            station,
+            limit: 20,
+            ..Ask::default()
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_groups_code_reads_every_member_in_order_without_duplicates(pool: PgPool) {
+        seed(&pool).await;
+        let page = search(&pool, &zed_groups(), ask("ZHA"), None).await;
+        assert_eq!(
+            rows(&page),
+            [
+                pair("ZS0002", "ZHB"),
+                pair("ZS0001", "ZHA"),
+                pair("ZS0003", "ZHC"),
+                pair("ZS0005", "ZHB"),
+            ]
+        );
+        assert!(page.next_cursor.is_none());
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_member_and_a_station_in_no_group_stay_narrow(pool: PgPool) {
+        seed(&pool).await;
+        let groups = zed_groups();
+        let page = search(&pool, &groups, ask("ZHB"), None).await;
+        assert_eq!(rows(&page), [pair("ZS0002", "ZHB"), pair("ZS0005", "ZHB")]);
+        let page = search(&pool, &groups, ask("ZHD"), None).await;
+        assert_eq!(rows(&page), [pair("ZS0004", "ZHD")]);
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn without_groups_a_search_is_the_exact_code(pool: PgPool) {
+        seed(&pool).await;
+        let page = search(&pool, &StationGroups::default(), ask("ZHA"), None).await;
+        assert_eq!(rows(&page), [pair("ZS0001", "ZHA")]);
+        // The unchanged entry point is the same search.
+        let narrow = search_schedule_calling_point_departures(
+            &pool,
+            &CallingPointSearch {
+                station_crs: "ZHA",
+                service_date: date(),
+                depart_from: 0,
+                depart_to: None,
+                true_origin_crs: None,
+                terminates_at: None,
+                stops_at: None,
+                arrive_from: None,
+                arrive_to: None,
+                operators: None,
+                stop_filter: None,
+                across_midnight: false,
+                after: None,
+                limit: 20,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows(&narrow), [pair("ZS0001", "ZHA")]);
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn pages_cross_members_without_a_gap_or_a_repeat(pool: PgPool) {
+        seed(&pool).await;
+        let groups = zed_groups();
+        for limit in [1, 2, 3] {
+            let mut seen: Vec<(String, String)> = Vec::new();
+            let mut after: Option<CallingPointDepartureCursor> = None;
+            for _ in 0..10 {
+                let page = search(
+                    &pool,
+                    &groups,
+                    Ask {
+                        limit,
+                        ..ask("ZHA")
+                    },
+                    after.as_ref(),
+                )
+                .await;
+                seen.extend(rows(&page));
+                after = page.next_cursor;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                seen,
+                [
+                    pair("ZS0002", "ZHB"),
+                    pair("ZS0001", "ZHA"),
+                    pair("ZS0003", "ZHC"),
+                    pair("ZS0005", "ZHB"),
+                ],
+                "page size {limit}"
+            );
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_groups_code_matches_every_member_as_the_stop_the_terminus_and_the_origin(
+        pool: PgPool,
+    ) {
+        // Calls later at a member (`ZHB`) of the group.
+        call(&pool, "ZT0001", "ZHX", "08:00:00", "ZHZ", "ZHX").await;
+        call(&pool, "ZT0001", "ZHB", "08:30:00", "ZHZ", "ZHX").await;
+        // Ends at a member (`ZHC`).
+        call(&pool, "ZT0002", "ZHX", "08:10:00", "ZHC", "ZHX").await;
+        // Began at a member (`ZHB`).
+        call(&pool, "ZT0003", "ZHX", "08:20:00", "ZHZ", "ZHB").await;
+        let groups = zed_groups();
+        let uids = |page: &CallingPointDeparturePage| -> Vec<String> {
+            rows(page).into_iter().map(|(uid, _)| uid).collect()
+        };
+        let station = ask("ZHX");
+
+        let stops = |code| Ask {
+            stops_at: Some(code),
+            ..station
+        };
+        for (code, expected) in [
+            // The group's code covers the member the train calls at
+            // (`ZHB`) and the one it ends at (`ZHC`).
+            ("ZHA", vec!["ZT0001", "ZT0002"]),
+            // A member is narrow: only its own call, or its own terminus.
+            ("ZHB", vec!["ZT0001"]),
+            ("ZHC", vec!["ZT0002"]),
+        ] {
+            let page = search(&pool, &groups, stops(code), None).await;
+            assert_eq!(uids(&page), expected, "stops at {code}");
+        }
+        let page = search(&pool, &StationGroups::default(), stops("ZHA"), None).await;
+        assert!(uids(&page).is_empty(), "no groups: the exact code only");
+
+        let terminates = |code| Ask {
+            terminates_at: Some(code),
+            ..station
+        };
+        for (code, expected) in [
+            ("ZHA", vec!["ZT0002"]),
+            ("ZHC", vec!["ZT0002"]),
+            ("ZHB", vec![]),
+        ] {
+            let page = search(&pool, &groups, terminates(code), None).await;
+            assert_eq!(uids(&page), expected, "terminates at {code}");
+        }
+
+        let starts = |code| Ask {
+            true_origin: Some(code),
+            ..station
+        };
+        for (code, expected) in [
+            ("ZHA", vec!["ZT0003"]),
+            ("ZHB", vec!["ZT0003"]),
+            ("ZHC", vec![]),
+        ] {
+            let page = search(&pool, &groups, starts(code), None).await;
+            assert_eq!(uids(&page), expected, "starts at {code}");
+        }
+    }
+
+    /// The search's reads use the index the module docs name for every
+    /// shape of station filter, a group's `= ANY(...)` included: `EXPLAIN`
+    /// with sequential scans disabled, so a predicate that could not use an
+    /// index would show a `Seq Scan` on the big table.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_search_reads_use_the_calling_point_index_for_a_group(pool: PgPool) {
+        async fn plan(pool: &PgPool, sql: &str) -> String {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL enable_seqscan = off")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let lines: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {sql}"))
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap_or_else(|err| panic!("EXPLAIN {sql}: {err}"));
+            tx.rollback().await.unwrap();
+            lines.join("\n")
+        }
+        // Planner statistics from a table shaped like the real one.
+        sqlx::query(
+            "INSERT INTO schedule_destination_departures \
+                (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                 true_origin_crs, calling_point_arrival, destination_arrival) \
+             SELECT '2099-11-04', 'D' || (i % 60), make_time(i % 24, i % 60, 0), 'U' || i, \
+                    'O' || (i % 400), 'T' || (i % 90), make_time(i % 24, i % 60, 0), \
+                    make_time(i % 24, i % 60, 0) \
+             FROM generate_series(1, 20000) AS i",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE schedule_destination_departures")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The parameters in order: date, station, from, true origin,
+        // stops_at, to, arrival from, arrival to, cursor time, cursor uid,
+        // fetch, cursor day, range start, range end, operators, terminus.
+        let literal = |sql: &str, origins: &str, stops: &str, terminus: &str| {
+            let values = [
+                "'2099-11-04'::date",
+                "'O1'::text",
+                "0::int4",
+                origins,
+                stops,
+                "NULL::int4",
+                "NULL::int4",
+                "NULL::int4",
+                "NULL::time",
+                "NULL::text",
+                "11::int8",
+                "NULL::int2",
+                "'00:00:00'::time",
+                "NULL::time",
+                "NULL::text[]",
+                terminus,
+            ];
+            let mut sql = sql.to_string();
+            // Highest first, so `$1` never eats the front of `$10`.
+            for (index, value) in values.iter().enumerate().rev() {
+                sql = sql.replace(&format!("${}", index + 1), value);
+            }
+            sql
+        };
+        let none = "NULL::text[]";
+        let group = "ARRAY['ZHB', 'ZHC']::text[]";
+        for (name, sql) in [
+            ("same day", SAME_DAY_SEARCH_SQL.as_str()),
+            ("later days", LATER_DAYS_SEARCH_SQL.as_str()),
+        ] {
+            for (shape, origins, stops, terminus) in [
+                ("no filter", none, none, none),
+                ("stops at a group", none, group, none),
+                ("every filter a group", group, group, group),
+            ] {
+                let plan = plan(&pool, &literal(sql, origins, stops, terminus)).await;
+                // A group as the terminus gives the planner the primary key's
+                // `destination_crs` prefix too; either is an index read.
+                assert!(
+                    plan.contains("schedule_destination_departures_calling_point_idx")
+                        || (shape == "every filter a group"
+                            && plan
+                                .contains("Index Scan using schedule_destination_departures_pkey")),
+                    "{name}, {shape}: {plan}"
+                );
+                assert!(
+                    !plan.contains("Seq Scan on schedule_destination_departures"),
+                    "{name}, {shape}: {plan}"
+                );
+            }
+        }
     }
 }

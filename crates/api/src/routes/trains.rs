@@ -1218,10 +1218,20 @@ async fn get_trains_search(
     if let Some(codes) = &operators {
         check_known_operators(&app, codes, &service_dates).await?;
     }
+    // A platform group's public CRS (`station_crs_groups`) stands for
+    // every member, for the station, `origin`, `terminates_at` and
+    // `stops_at` alike; a member's code is its own (DS-638).
+    let groups = crate::data::crs_groups::current();
     let stop_filter = match &stop_filters {
         Some(filters) => Some(
-            stop_filters::search_filter(&app.database, filters, &station, stops_at.as_deref())
-                .await?,
+            stop_filters::search_filter(
+                &app.database,
+                &groups,
+                filters,
+                &station,
+                stops_at.as_deref(),
+            )
+            .await?,
         ),
         None => None,
     };
@@ -1270,9 +1280,10 @@ async fn get_trains_search(
         after: after.as_ref(),
         limit,
     };
-    let Some(page) = queries::search_schedule_calling_point_departures(&app.database, &search)
-        .await
-        .map_err(internal_error)?
+    let Some(page) =
+        queries::search_schedule_calling_point_departures_in(&app.database, &groups, &search)
+            .await
+            .map_err(internal_error)?
     else {
         let day_description = if service_date == today {
             "today".to_string()
@@ -1310,17 +1321,34 @@ async fn get_trains_search(
         .await
         .map_err(internal_error)?;
 
+    // Each row is at the station it was read at: the searched one, or for
+    // a group's CRS the member (`stationLabel` says which).
+    let labels = crate::data::crs_groups::labels_for(
+        &app.database,
+        &station,
+        page.departures
+            .iter()
+            .filter_map(|row| row.get("station_crs").and_then(Value::as_str)),
+    )
+    .await
+    .map_err(internal_error)?;
     let mut results: Vec<TrainSearchRow> = page
         .departures
         .iter()
         .map(|row| {
-            search_row(
+            let at = row
+                .get("station_crs")
+                .and_then(Value::as_str)
+                .unwrap_or(&station);
+            let mut rendered = search_row(
                 row,
-                &station,
+                at,
                 &destination_names,
                 service_date,
                 stops_at.is_some(),
-            )
+            );
+            rendered.departure.station_label = labels.get(&at.to_uppercase()).cloned();
+            rendered
         })
         .collect();
     crate::routes::schedule_rows::attach_origin_names(&mut results, &destination_names);
@@ -1610,8 +1638,11 @@ mod tests {
                 [new] = one;
                 new.set_live(summary.cloned());
                 new.set_service_mode(mode);
+                let mut typed = serde_json::to_value(new).unwrap();
+                // Added after the legacy row was frozen.
+                typed.as_object_mut().unwrap().remove("stationLabel");
                 assert_eq!(
-                    serde_json::to_value(new).unwrap(),
+                    typed,
                     legacy_search_row(row, "RDG", &names, date, stops_at, summary, mode),
                 );
             }
@@ -5779,5 +5810,398 @@ mod db_tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
             assert_eq!(body, expected, "{query}");
         }
+    }
+}
+
+/// `#[sqlx::test]` tests of the platform groups on the train search and the
+/// arrivals board (DS-638): each creates its own database (so the runtime
+/// roles skip them, `scripts/db-tests.py`'s `SQLX_TEST_SKIPS`). `ZHA` is a
+/// group's public CRS over `ZHB` (a high level) and `ZHC` (a Crossrail
+/// style set); `ZHD` and `ZHX` are in no group.
+#[cfg(test)]
+mod group_sqlx_tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use chrono::{TimeZone, Utc};
+    use ds_store::station_groups::StationGroups;
+    use sqlx::PgPool;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::data::crs_groups;
+
+    const DATE: &str = "2099-11-04";
+
+    fn date() -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(DATE, "%Y-%m-%d").unwrap()
+    }
+
+    fn time(raw: &str) -> chrono::NaiveTime {
+        chrono::NaiveTime::parse_from_str(raw, "%H:%M:%S").unwrap()
+    }
+
+    fn zed_groups() -> StationGroups {
+        StationGroups::from_rows([
+            ("ZHA", "ZHA", "public"),
+            ("ZHA", "ZHB", "member"),
+            ("ZHA", "ZHC", "member"),
+        ])
+        .unwrap()
+    }
+
+    /// Holds a group set for one test and puts back the one before it.
+    struct GroupsGuard(Arc<StationGroups>);
+
+    impl GroupsGuard {
+        fn hold(groups: StationGroups) -> Self {
+            let before = crs_groups::current();
+            crs_groups::replace(groups);
+            Self(before)
+        }
+    }
+
+    impl Drop for GroupsGuard {
+        fn drop(&mut self) {
+            crs_groups::replace(self.0.as_ref().clone());
+        }
+    }
+
+    /// 09:00 London on the fixture day (GMT).
+    fn at_nine() -> crate::routes::PinnedLondonNow {
+        crate::routes::pin_london_now_for_tests(Utc.with_ymd_and_hms(2099, 11, 4, 9, 0, 0).unwrap())
+    }
+
+    async fn stations(pool: &PgPool) {
+        for (tiploc, crs, name) in [
+            ("ZHATIP", "ZHA", "ZED HALL"),
+            ("ZHBTIP", "ZHB", "ZED HALL HIGH LEVEL"),
+            ("ZHCTIP", "ZHC", "ZED HALL CROSSRAIL"),
+        ] {
+            sqlx::query(
+                "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+                 VALUES ($1, $2, $3, '99904', 1)",
+            )
+            .bind(tiploc)
+            .bind(crs)
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    /// One row of `schedule_destination_departures`: `uid` at `at`
+    /// departing `scheduled` (arriving `arriving`, when it has an arrival
+    /// there), to `destination` (arriving `terminus_arrival` when set),
+    /// from `true_origin`.
+    #[expect(clippy::too_many_arguments, reason = "one argument per fixture column")]
+    async fn row(
+        pool: &PgPool,
+        uid: &str,
+        at: &str,
+        scheduled: &str,
+        arriving: Option<&str>,
+        destination: &str,
+        terminus_arrival: Option<&str>,
+        true_origin: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO schedule_destination_departures \
+                (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                 true_origin_crs, day_offset, public_departure, calling_point_arrival, \
+                 destination_arrival) \
+             VALUES ($1, $2, $3, $4, $5, $6, 0, $3, $7, $8)",
+        )
+        .bind(date())
+        .bind(destination)
+        .bind(time(scheduled))
+        .bind(uid)
+        .bind(at)
+        .bind(true_origin)
+        .bind(arriving.map(time))
+        .bind(terminus_arrival.map(time))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn get(pool: &PgPool, uri: &str) -> (StatusCode, Value) {
+        let router: axum::Router = Router::new()
+            .merge(router())
+            .with_state(crate::test_support::inert_app(pool.clone()));
+        let response = router
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    /// `(uid, stationCrs, stationLabel)` of each result.
+    fn results(body: &Value) -> Vec<(String, String, Option<String>)> {
+        body["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no results: {body}"))
+            .iter()
+            .map(|row| {
+                (
+                    row["uid"].as_str().unwrap().to_string(),
+                    row["stationCrs"].as_str().unwrap().to_string(),
+                    row["stationLabel"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    fn at(uid: &str, crs: &str, label: Option<&str>) -> (String, String, Option<String>) {
+        (uid.to_string(), crs.to_string(), label.map(str::to_string))
+    }
+
+    async fn seed_departures(pool: &PgPool) {
+        stations(pool).await;
+        for (uid, station, scheduled) in [
+            ("ZU0001", "ZHA", "09:10:00"),
+            ("ZU0002", "ZHB", "09:05:00"),
+            ("ZU0003", "ZHC", "09:20:00"),
+            ("ZU0004", "ZHD", "09:07:00"),
+        ] {
+            row(pool, uid, station, scheduled, None, "ZHZ", None, "ZHX").await;
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_search_of_a_groups_code_reads_every_member_and_names_it(pool: PgPool) {
+        let _now = at_nine();
+        let _groups = GroupsGuard::hold(zed_groups());
+        seed_departures(&pool).await;
+
+        let (status, group) = get(&pool, "/trains/search?station=zha").await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        assert_eq!(
+            results(&group),
+            [
+                at("ZU0002", "ZHB", Some("High level")),
+                at("ZU0001", "ZHA", None),
+                at("ZU0003", "ZHC", Some("Crossrail platforms")),
+            ]
+        );
+
+        // A member's search is its own: its code, no label.
+        let (_, member) = get(&pool, "/trains/search?station=ZHB").await;
+        assert_eq!(results(&member), [at("ZU0002", "ZHB", None)]);
+        // As is a station in no group.
+        let (_, alone) = get(&pool, "/trains/search?station=ZHD").await;
+        assert_eq!(results(&alone), [at("ZU0004", "ZHD", None)]);
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn without_groups_the_search_is_the_exact_code(pool: PgPool) {
+        let _now = at_nine();
+        let _groups = GroupsGuard::hold(StationGroups::default());
+        seed_departures(&pool).await;
+        let (status, group) = get(&pool, "/trains/search?station=ZHA").await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        assert_eq!(results(&group), [at("ZU0001", "ZHA", None)]);
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_search_of_a_groups_code_keeps_its_stop_and_origin_filters(pool: PgPool) {
+        let _now = at_nine();
+        let _groups = GroupsGuard::hold(zed_groups());
+        seed_departures(&pool).await;
+        // Calls later at a member of the group, ends at one, began at one.
+        row(&pool, "ZU0010", "ZHB", "09:30:00", None, "ZHZ", None, "ZHX").await;
+        row(&pool, "ZU0010", "ZHD", "09:40:00", None, "ZHZ", None, "ZHX").await;
+        row(&pool, "ZU0011", "ZHD", "09:50:00", None, "ZHC", None, "ZHB").await;
+        let uids = |body: &Value| -> Vec<String> {
+            results(body).into_iter().map(|(uid, _, _)| uid).collect()
+        };
+
+        // From ZHD, stopping at the group's code: ZU0011 ends at the member
+        // ZHC. ZU0010 called at the member ZHB before ZHD, which is not
+        // somewhere it goes on to. A member's code is narrow: ZHB alone.
+        let (status, body) = get(&pool, "/trains/search?station=ZHD&stops_at=ZHA").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(uids(&body), ["ZU0011"]);
+        let (_, body) = get(&pool, "/trains/search?station=ZHD&stops_at=ZHB").await;
+        assert!(uids(&body).is_empty(), "{body}");
+
+        let (_, body) = get(&pool, "/trains/search?station=ZHD&terminates_at=ZHA").await;
+        assert_eq!(uids(&body), ["ZU0011"]);
+        let (_, body) = get(&pool, "/trains/search?station=ZHD&origin=ZHA").await;
+        assert_eq!(uids(&body), ["ZU0011"]);
+        let (_, body) = get(&pool, "/trains/search?station=ZHD&origin=ZHC").await;
+        assert!(uids(&body).is_empty(), "{body}");
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_search_anchors_are_every_members_tiplocs_for_a_group_only(pool: PgPool) {
+        stations(&pool).await;
+        let codes = ["ZHA", "ZHB", "ZHQ"];
+        let tiplocs = |names: &[&str]| -> std::collections::HashSet<String> {
+            names.iter().map(ToString::to_string).collect()
+        };
+        let with = stop_filters::station_tiplocs(&pool, &zed_groups(), &codes)
+            .await
+            .unwrap();
+        assert_eq!(
+            with,
+            [
+                tiplocs(&["ZHATIP", "ZHBTIP", "ZHCTIP"]),
+                tiplocs(&["ZHBTIP"]),
+                tiplocs(&[]),
+            ]
+        );
+        let without = stop_filters::station_tiplocs(&pool, &StationGroups::default(), &codes)
+            .await
+            .unwrap();
+        assert_eq!(
+            without,
+            [tiplocs(&["ZHATIP"]), tiplocs(&["ZHBTIP"]), tiplocs(&[])]
+        );
+    }
+
+    /// Two calls with an arrival at members of the group (and one at
+    /// `ZHD`, in no group), a train ending at the member `ZHC`, one that
+    /// began at the member `ZHB`.
+    async fn seed_arrivals(pool: &PgPool) {
+        stations(pool).await;
+        row(
+            pool,
+            "ZA0001",
+            "ZHA",
+            "09:11:00",
+            Some("09:10:00"),
+            "ZHZ",
+            None,
+            "ZHX",
+        )
+        .await;
+        row(
+            pool,
+            "ZA0002",
+            "ZHB",
+            "09:06:00",
+            Some("09:05:00"),
+            "ZHZ",
+            None,
+            "ZHB",
+        )
+        .await;
+        row(
+            pool,
+            "ZA0004",
+            "ZHD",
+            "09:08:00",
+            Some("09:07:00"),
+            "ZHZ",
+            None,
+            "ZHX",
+        )
+        .await;
+        // Ends at `ZHC`: its one row is its first call, elsewhere.
+        row(
+            pool,
+            "ZA0003",
+            "ZHX",
+            "08:30:00",
+            None,
+            "ZHC",
+            Some("09:40:00"),
+            "ZHX",
+        )
+        .await;
+    }
+
+    /// `(uid, stationCrs, stationLabel, terminates)` of each arrival.
+    fn arrivals(body: &Value) -> Vec<(String, String, Option<String>, bool)> {
+        let flags: Vec<bool> = body["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no results: {body}"))
+            .iter()
+            .map(|row| row["terminates"].as_bool().unwrap())
+            .collect();
+        results(body)
+            .into_iter()
+            .zip(flags)
+            .map(|((uid, crs, label), terminates)| (uid, crs, label, terminates))
+            .collect()
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_arrivals_of_a_groups_code_are_every_members(pool: PgPool) {
+        let _now = at_nine();
+        let _groups = GroupsGuard::hold(zed_groups());
+        seed_arrivals(&pool).await;
+
+        let (status, group) = get(&pool, "/trains/arrivals?station=ZHA").await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        assert_eq!(
+            arrivals(&group),
+            [
+                (
+                    "ZA0002".into(),
+                    "ZHB".into(),
+                    Some("High level".into()),
+                    false
+                ),
+                ("ZA0001".into(), "ZHA".into(), None, false),
+                (
+                    "ZA0003".into(),
+                    "ZHC".into(),
+                    Some("Crossrail platforms".into()),
+                    true
+                ),
+            ]
+        );
+
+        // A member's board is its own.
+        let (_, member) = get(&pool, "/trains/arrivals?station=ZHB").await;
+        assert_eq!(
+            arrivals(&member),
+            [("ZA0002".into(), "ZHB".into(), None, false)]
+        );
+
+        // `terminates_at` and `origin` name the group too.
+        let (_, ends) = get(&pool, "/trains/arrivals?station=ZHA&terminates_at=ZHA").await;
+        assert_eq!(
+            arrivals(&ends)
+                .iter()
+                .map(|a| a.0.as_str())
+                .collect::<Vec<_>>(),
+            ["ZA0003"]
+        );
+        let (_, began) = get(&pool, "/trains/arrivals?station=ZHA&origin=ZHA").await;
+        assert_eq!(
+            arrivals(&began)
+                .iter()
+                .map(|a| a.0.as_str())
+                .collect::<Vec<_>>(),
+            ["ZA0002"]
+        );
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn without_groups_the_arrivals_are_the_exact_code(pool: PgPool) {
+        let _now = at_nine();
+        let _groups = GroupsGuard::hold(StationGroups::default());
+        seed_arrivals(&pool).await;
+        let (status, group) = get(&pool, "/trains/arrivals?station=ZHA").await;
+        assert_eq!(status, StatusCode::OK, "{group}");
+        assert_eq!(
+            arrivals(&group),
+            [("ZA0001".into(), "ZHA".into(), None, false)]
+        );
     }
 }

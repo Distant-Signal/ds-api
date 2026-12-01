@@ -649,6 +649,8 @@ pub(crate) fn schedule_departure_json(
         working_departure: hh_mm(d, "scheduled"),
         working_day_offset,
         day_offset,
+        station_crs: None,
+        station_label: None,
         destination_crs,
         destination_name,
         origin_crs: None,
@@ -682,6 +684,17 @@ pub(crate) struct ScheduleDepartureJson {
     pub working_departure: Option<String>,
     pub working_day_offset: u64,
     pub day_offset: u64,
+    /// The CRS of the station the departure is from: the station asked
+    /// for, or on a platform group's board (St Pancras `STP`) the member
+    /// the train departs from (`SPL`, `SPX`). The route fills it in:
+    /// typed as always set.
+    #[ts(type = "string")]
+    pub station_crs: Option<String>,
+    /// A short label for a member's departures on its group's board
+    /// ("Eurostar", "Crossrail platforms"), read from the member's name;
+    /// `null` for the group's own departures, on a station that is not a
+    /// group's, and for a member whose name says nothing to tell it apart.
+    pub station_label: Option<String>,
     pub destination_crs: Option<String>,
     pub destination_name: Option<String>,
     pub origin_crs: Option<String>,
@@ -697,11 +710,12 @@ pub(crate) struct ScheduleDepartureJson {
 /// (destination-first search) in place -- see
 /// docs/superpowers/specs/2026-09-08-calling-point-train-search-design.md.
 ///
-/// * `stationCrs` is the caller-supplied, normalized required search
-///   parameter (the calling point being searched), echoed onto every row
-///   the same way `destinationCrs` used to be under the old contract --
-///   it's constant for the whole response, so it's attached here rather
-///   than re-selected from every row.
+/// * `stationCrs` is the calling point each row was read at: the
+///   caller-supplied, normalized required search parameter, or when that
+///   is a platform group's public CRS (`station_crs_groups`, DS-638) the
+///   member the row was read at, so it can differ between rows of one
+///   response. `stationLabel` (set by the route, `null` here) names a
+///   member.
 /// * `originCrs` is read from `d`'s `true_origin_crs` field (nullable --
 ///   `null` when the schedule's own true origin TIPLOC never resolved).
 ///   This is a BREAKING rename in meaning from the old `originCrs`, which
@@ -804,6 +818,7 @@ pub(crate) fn calling_point_departure_json(
         uid: row_uid(d),
         scheduled,
         station_crs: station_crs.to_string(),
+        station_label: None,
         origin_crs,
         destination_crs,
         destination_name: destination_name.cloned(),
@@ -836,7 +851,16 @@ pub(crate) struct CallingPointDepartureJson {
     #[ts(type = "string")]
     pub uid: Option<String>,
     pub scheduled: Option<String>,
+    /// The CRS of the station the call is at: the station asked for, or
+    /// on a platform group's search (St Pancras `STP`, Paddington `PAD`)
+    /// the member the train calls at (`SPL`, `SPX`, `PDX`).
     pub station_crs: String,
+    /// A short label for a member's calls on its group's search
+    /// ("Eurostar", "Crossrail platforms", "High level"), read from the
+    /// member's name; `null` for the group's own calls, on a station that
+    /// is not a group's, and for a member whose name says nothing to tell
+    /// it apart (then `stationCrs` is all there is).
+    pub station_label: Option<String>,
     pub origin_crs: Option<String>,
     pub destination_crs: Option<String>,
     pub destination_name: Option<String>,
@@ -1511,6 +1535,8 @@ mod tests {
                 let mut old = legacy::schedule_departure_json(row, names);
                 // The fields the schedule-departures route adds after it.
                 for key in [
+                    "stationCrs",
+                    "stationLabel",
                     "originCrs",
                     "originName",
                     "live",
@@ -1520,10 +1546,10 @@ mod tests {
                     old[key] = new[key].clone();
                 }
                 assert_eq!(new, old);
-                assert_eq!(
-                    v(calling_point_departure_json(row, "RDG", names)),
-                    legacy::calling_point_departure_json(row, "RDG", names),
-                );
+                let mut new = v(calling_point_departure_json(row, "RDG", names));
+                // Added after the legacy renderer was frozen.
+                new.as_object_mut().unwrap().remove("stationLabel");
+                assert_eq!(new, legacy::calling_point_departure_json(row, "RDG", names),);
             }
         }
 
@@ -2236,7 +2262,9 @@ mod tests {
                 "dayOffset": 0,
                 "destinationCrs": "CRE",
                 "destinationName": null,
-                // The route fills these in (origin, live state, mode).
+                // The route fills these in (station, origin, live state, mode).
+                "stationCrs": null,
+                "stationLabel": null,
                 "originCrs": null,
                 "originName": null,
                 "live": null,

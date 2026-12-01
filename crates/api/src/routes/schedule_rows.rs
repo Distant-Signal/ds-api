@@ -264,6 +264,7 @@ mod tests {
                 uid: uid.map(str::to_string),
                 scheduled: Some("09:00".to_string()),
                 station_crs: "RDG".to_string(),
+                station_label: None,
                 origin_crs: origin.map(str::to_string),
                 destination_crs: None,
                 destination_name: None,

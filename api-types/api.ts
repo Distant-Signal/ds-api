@@ -2426,7 +2426,21 @@ legDestinationArrival: string | null, legDestinationArrivalDayOffset: number, le
  * `null` only for a stored row without one, which `schedule-reference`
  * never writes: typed as always set.
  */
-uid: string, scheduled: string | null, stationCrs: string, originCrs: string | null, destinationCrs: string | null, destinationName: string | null, destinationArrival: string | null, destinationArrivalDayOffset: number, publicDeparture: string | null, publicDestinationArrival: string | null, workingDeparture: string | null, workingDestinationArrival: string | null, 
+uid: string, scheduled: string | null, 
+/**
+ * The CRS of the station the call is at: the station asked for, or
+ * on a platform group's search (St Pancras `STP`, Paddington `PAD`)
+ * the member the train calls at (`SPL`, `SPX`, `PDX`).
+ */
+stationCrs: string, 
+/**
+ * A short label for a member's calls on its group's search
+ * ("Eurostar", "Crossrail platforms", "High level"), read from the
+ * member's name; `null` for the group's own calls, on a station that
+ * is not a group's, and for a member whose name says nothing to tell
+ * it apart (then `stationCrs` is all there is).
+ */
+stationLabel: string | null, originCrs: string | null, destinationCrs: string | null, destinationName: string | null, destinationArrival: string | null, destinationArrivalDayOffset: number, publicDeparture: string | null, publicDestinationArrival: string | null, workingDeparture: string | null, workingDestinationArrival: string | null, 
 /**
  * The operator's ATOC code.
  */
@@ -4402,7 +4416,21 @@ uid: string,
  * `null` only for a stored row with no departure time, which a
  * departure row always has: typed as always set.
  */
-scheduled: string, publicDeparture: string | null, workingDeparture: string | null, workingDayOffset: number, dayOffset: number, destinationCrs: string | null, destinationName: string | null, originCrs: string | null, originName: string | null, live: LineTrainSummaryLive | null, serviceMode: ServiceMode, liveTracking: boolean, };
+scheduled: string, publicDeparture: string | null, workingDeparture: string | null, workingDayOffset: number, dayOffset: number, 
+/**
+ * The CRS of the station the departure is from: the station asked
+ * for, or on a platform group's board (St Pancras `STP`) the member
+ * the train departs from (`SPL`, `SPX`). The route fills it in:
+ * typed as always set.
+ */
+stationCrs: string, 
+/**
+ * A short label for a member's departures on its group's board
+ * ("Eurostar", "Crossrail platforms"), read from the member's name;
+ * `null` for the group's own departures, on a station that is not a
+ * group's, and for a member whose name says nothing to tell it apart.
+ */
+stationLabel: string | null, destinationCrs: string | null, destinationName: string | null, originCrs: string | null, originName: string | null, live: LineTrainSummaryLive | null, serviceMode: ServiceMode, liveTracking: boolean, };
 
 /**
  * Where a train's stops came from, served as `scheduleSource`.
@@ -5961,7 +5989,21 @@ stopsAtArrival?: string | null, stopsAtArrivalDayOffset?: number | null, stopsAt
  * `null` only for a stored row without one, which `schedule-reference`
  * never writes: typed as always set.
  */
-uid: string, scheduled: string | null, stationCrs: string, originCrs: string | null, destinationCrs: string | null, destinationName: string | null, destinationArrival: string | null, destinationArrivalDayOffset: number, publicDeparture: string | null, publicDestinationArrival: string | null, workingDeparture: string | null, workingDestinationArrival: string | null, 
+uid: string, scheduled: string | null, 
+/**
+ * The CRS of the station the call is at: the station asked for, or
+ * on a platform group's search (St Pancras `STP`, Paddington `PAD`)
+ * the member the train calls at (`SPL`, `SPX`, `PDX`).
+ */
+stationCrs: string, 
+/**
+ * A short label for a member's calls on its group's search
+ * ("Eurostar", "Crossrail platforms", "High level"), read from the
+ * member's name; `null` for the group's own calls, on a station that
+ * is not a group's, and for a member whose name says nothing to tell
+ * it apart (then `stationCrs` is all there is).
+ */
+stationLabel: string | null, originCrs: string | null, destinationCrs: string | null, destinationName: string | null, destinationArrival: string | null, destinationArrivalDayOffset: number, publicDeparture: string | null, publicDestinationArrival: string | null, workingDeparture: string | null, workingDestinationArrival: string | null, 
 /**
  * The operator's ATOC code.
  */
@@ -6050,7 +6092,21 @@ stopsAtArrival?: string | null, stopsAtArrivalDayOffset?: number | null, stopsAt
  * `null` only for a stored row without one, which `schedule-reference`
  * never writes: typed as always set.
  */
-uid: string, scheduled: string | null, stationCrs: string, originCrs: string | null, destinationCrs: string | null, destinationName: string | null, destinationArrival: string | null, destinationArrivalDayOffset: number, publicDeparture: string | null, publicDestinationArrival: string | null, workingDeparture: string | null, workingDestinationArrival: string | null, 
+uid: string, scheduled: string | null, 
+/**
+ * The CRS of the station the call is at: the station asked for, or
+ * on a platform group's search (St Pancras `STP`, Paddington `PAD`)
+ * the member the train calls at (`SPL`, `SPX`, `PDX`).
+ */
+stationCrs: string, 
+/**
+ * A short label for a member's calls on its group's search
+ * ("Eurostar", "Crossrail platforms", "High level"), read from the
+ * member's name; `null` for the group's own calls, on a station that
+ * is not a group's, and for a member whose name says nothing to tell
+ * it apart (then `stationCrs` is all there is).
+ */
+stationLabel: string | null, originCrs: string | null, destinationCrs: string | null, destinationName: string | null, destinationArrival: string | null, destinationArrivalDayOffset: number, publicDeparture: string | null, publicDestinationArrival: string | null, workingDeparture: string | null, workingDestinationArrival: string | null, 
 /**
  * The operator's ATOC code.
  */
