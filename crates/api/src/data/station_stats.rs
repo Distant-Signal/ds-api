@@ -224,6 +224,7 @@ mod tests {
 
     fn sample(crs: &str, departures: Vec<StationDeparture>) -> StationSample {
         StationSample {
+            truncated_to: None,
             crs: crs.to_string(),
             polled_at: chrono::Utc::now(),
             departures,

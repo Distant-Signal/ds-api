@@ -665,6 +665,7 @@ pub async fn tracked_boards_for_trains(
                 service_date,
                 board: BoardSampleRow {
                     sample: common::StationSample {
+                        truncated_to: None,
                         crs,
                         polled_at,
                         departures: serde_json::from_value(departures)?,
@@ -809,6 +810,7 @@ mod tests {
     ) -> BoardSampleRow {
         BoardSampleRow {
             sample: common::StationSample {
+                truncated_to: None,
                 crs: crs.to_string(),
                 polled_at: polled_at.parse().unwrap(),
                 departures,

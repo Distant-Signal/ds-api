@@ -3,6 +3,30 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-01: labelled gaps on the live departures: `truncatedTo` and `fetchFailure` (DS-638)
+
+Additive. Reads ds-core v0.22.0 (the api pin moves from v0.21.0). The
+`station_sample_failures` table and `station_samples.truncated_to` arrive
+with the next `ds-migrate` pin; until then the api serves boards without
+the labels and never errors for want of them. `api-types/api.ts` gains
+`StationDepartures` and `FetchFailureJson`; `api-types/openapi/v1.json` is
+unchanged. Nothing is hidden: the last good board is always served.
+
+- **`GET /public/stations/{crs}/departures`**, headers on the bare array,
+  each only when set: `X-Truncated-To` (the `numRows` the sample was fetched
+  with after a 503, so later services may be missing) and, only while the
+  latest failed fetch is newer than the board's poll, `X-Fetch-Failing-Since`
+  (RFC 3339, when the run began), `X-Fetch-Failure-Last-At`,
+  `X-Fetch-Failure-Count` and `X-Fetch-Failure-Reason` (`network`,
+  `timeout`, `rate_limited`, `upstream_error`, `other`; tolerate an unknown
+  word). The rows are what they were.
+- **`?envelope=true`** answers `{polledAt, truncatedTo?, fetchFailure?,
+  departures}` instead of the array (`fetchFailure`: `{firstFailedAt,
+  lastFailedAt, consecutiveFailures, reason}`), the same as the Irish
+  board's. Both keys are absent when there is nothing to say. A platform
+  group's board carries its members' smallest `truncatedTo` and earliest
+  `fetchFailure`. See `docs/station-board.md`.
+
 ## 2026-12-01: the trip planner's timetable snapshot has its own max age and an optional split version (DS-866)
 
 No change to any response. With `TRIP_PLAN_SNAPSHOT_ENABLED=true` the

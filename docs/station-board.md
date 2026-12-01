@@ -297,6 +297,40 @@ the train its platform, delay or skipped stops
 (`data::board_mode`). The `/board` rows are the timetable's, so carry no
 `mode`; a replacement bus there is `serviceMode`, as ever.
 
+### Labelled gaps on the live departures (DS-638)
+
+The polled board used to hide two gaps: a station whose fetch failed was
+skipped, so its last board aged silently, and a board fetched after a 503 with
+a smaller `numRows` (10, 5, 2, 1) was stored as if complete. ds-core v0.22.0
+stores both (`station_samples.truncated_to`, the `station_sample_failures`
+table) and `GET /public/stations/{crs}/departures` labels them. The last good
+board is always served as it was; nothing is withheld.
+
+- **`truncatedTo`** (`X-Truncated-To`): present only when the sample was
+  fetched with a reduced `numRows`, so later services may be missing. Absent
+  for a full board, and for every sample an older poller wrote.
+- **`fetchFailure`** (`X-Fetch-Failing-Since`, `X-Fetch-Failure-Last-At`,
+  `X-Fetch-Failure-Count`, `X-Fetch-Failure-Reason`): present only while the
+  latest failed fetch is newer than the sample's `polledAt`; the board is the
+  last good one and is going stale. `firstFailedAt` is when the run began,
+  `lastFailedAt` the latest failure, `consecutiveFailures` the run's length,
+  and `reason` one of `network`, `timeout`, `rate_limited`, `upstream_error`
+  or `other` (a client tolerates a word it does not know). A good sample
+  after the last failure supersedes it with nothing else written.
+- **Shape.** The body stays a bare array, so the labels are headers (as the
+  board's age is, `X-Generated-At`); `?envelope=true` answers `{polledAt,
+  truncatedTo?, fetchFailure?, departures}` with the same data in the body,
+  as the Irish board's `?envelope=true` does.
+- **A platform group's board** (above) carries the smallest `truncatedTo`
+  of its members and the failure that began first.
+- **Not yet migrated.** The table and the column arrive with the next
+  `ds-migrate` pin. One query reads both (`data::station_gaps`); when it
+  fails, undefined table or column or anything else, the board is served with
+  no labels and the api warns at most once a minute. A board request never
+  fails for want of them. Staleness of the board itself stays
+  `now - polledAt`.
+- The train rows, the `/board` and every other route are unchanged.
+
 ### The timetable searches (DS-638)
 
 The routes that read the same timetable by calling point treat a group's

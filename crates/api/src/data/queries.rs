@@ -150,6 +150,7 @@ pub async fn station_samples_for_crs_or_tiplocs(
             let departures_json: serde_json::Value = row.try_get("departures")?;
             Ok(BoardSampleRow {
                 sample: StationSample {
+                    truncated_to: None,
                     crs: row.try_get::<String, _>("crs")?.trim().to_string(),
                     polled_at: row.try_get("polled_at")?,
                     departures: serde_json::from_value(departures_json)?,
@@ -2625,7 +2626,11 @@ pub async fn latest_station_sample(pool: &PgPool, crs: &str) -> Result<Option<St
 
     row.map(|row| {
         let departures_json: serde_json::Value = row.try_get("departures")?;
+        // `truncated_to` is not selected: production has no such column until
+        // the next migrate pin, and the live board reads it with the failure
+        // state through `station_gaps::board_gaps`, tolerantly.
         Ok(StationSample {
+            truncated_to: None,
             crs: row.try_get("crs")?,
             polled_at: row.try_get("polled_at")?,
             departures: serde_json::from_value(departures_json)?,
@@ -2664,6 +2669,7 @@ pub async fn latest_station_samples_for_crs_batch(
             Ok((
                 row.try_get("key")?,
                 StationSample {
+                    truncated_to: None,
                     crs: row.try_get("crs")?,
                     polled_at: row.try_get("polled_at")?,
                     departures: serde_json::from_value(departures_json)?,
@@ -8897,6 +8903,7 @@ mod db_review_guard_and_normalisation_tests {
         let polled_at = chrono::Utc::now();
         // Main-line and low-level TIPLOCs on one board, plus an opaque ID.
         let sample = StationSample {
+            truncated_to: None,
             crs: "ZQC".to_string(),
             polled_at,
             departures: vec![
@@ -8937,6 +8944,7 @@ mod db_review_guard_and_normalisation_tests {
         upsert_station_samples(
             &pool,
             &[StationSample {
+                truncated_to: None,
                 crs: "ZQD".to_string(),
                 polled_at,
                 departures: vec![row("9100009ZQDX___1")],
@@ -8988,6 +8996,7 @@ mod db_review_guard_and_normalisation_tests {
         let pool = test_pool().await;
         let polled_at = chrono::Utc::now() - chrono::Duration::minutes(5);
         let sample = |polled_at| StationSample {
+            truncated_to: None,
             crs: "zqb".to_string(),
             polled_at,
             departures: vec![],

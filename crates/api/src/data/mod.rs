@@ -74,6 +74,7 @@ pub mod schedule_services;
 pub mod secret_box_backfill;
 pub mod station_board;
 pub mod station_board_confidence;
+pub mod station_gaps;
 pub mod station_groups;
 pub mod station_skip;
 pub mod station_stats;

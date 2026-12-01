@@ -141,6 +141,9 @@ fn visit_roots(v: &mut Collector) {
     v.visit::<crate::routes::trains::TrainSearchDates>();
     v.visit::<crate::routes::trains::TrainSearchOperators>();
     v.visit::<crate::routes::trains::TrainResolveResult>();
+    // Live station departures.
+    v.visit::<crate::routes::departures::StationDepartures>();
+    v.visit::<crate::data::station_gaps::FetchFailureJson>();
     // Island of Ireland.
     v.visit::<crate::data::island_of_ireland::IslandOfIrelandStationResponse>();
     v.visit::<crate::data::island_of_ireland::IslandOfIrelandLineResponse>();
