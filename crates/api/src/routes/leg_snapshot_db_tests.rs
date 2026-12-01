@@ -504,3 +504,77 @@ async fn an_old_tracked_legs_stops_come_from_the_trains_row_without_the_timetabl
 
     cleanup(&pool).await;
 }
+
+/// "Change train" on a recorded leg drops everything of the old train (its
+/// copy and its outcome), so the sweep can record the new train's; a leg
+/// whose train is not changed, and other legs, keep theirs.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn change_train_clears_the_old_trains_outcome_and_copy() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    session(&pool).await;
+    let date = NaiveDate::from_ymd_opt(2026, 1, 14).unwrap();
+    let old = seed_train(&pool, UID, date).await;
+    let new = seed_train(&pool, "LEGSNAP2", date).await;
+    let journey = new_journey(&pool).await;
+    let (changed, _) = seed_leg(&pool, journey, 1, date, Some(old)).await;
+    let (untouched, _) = seed_leg(&pool, journey, 2, date, Some(old)).await;
+    let (_, new_subscription) = seed_leg(&pool, journey, 3, date, Some(new)).await;
+    for leg in [changed, untouched] {
+        record_outcome(&pool, leg, Some(12), false).await;
+    }
+    snapshot_legs(&pool).await.unwrap();
+    assert!(stored(&pool, changed).await.1.is_some());
+
+    assert!(
+        crate::data::journeys::set_leg_train_subscription(
+            &pool,
+            journey,
+            changed,
+            USER,
+            new_subscription
+        )
+        .await
+        .unwrap()
+    );
+    let outcome = |leg: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<
+                _,
+                (
+                    Option<i32>,
+                    Option<bool>,
+                    Option<chrono::DateTime<chrono::Utc>>,
+                ),
+            >(
+                "SELECT final_arrival_delay_minutes, final_train_cancelled, final_recorded_at \
+                 FROM journey_legs WHERE id = $1",
+            )
+            .bind(leg)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(outcome(changed).await, (None, None, None));
+    assert_eq!(stored(&pool, changed).await, (None, None, None));
+    // The leg whose train was kept still has its outcome and copy.
+    let kept = outcome(untouched).await;
+    assert_eq!((kept.0, kept.1), (Some(12), Some(false)));
+    assert!(kept.2.is_some());
+    assert!(stored(&pool, untouched).await.1.is_some());
+
+    // The sweep records the new train's outcome later (days on, a train is
+    // over whatever it reported: no delay measured).
+    crate::data::leg_outcomes::record_final_arrivals(&pool, date + chrono::Days::new(5))
+        .await
+        .unwrap();
+    let recorded = outcome(changed).await;
+    assert!(recorded.2.is_some(), "the sweep recorded the new train");
+    assert_ne!(recorded.0, Some(12), "not the old train's delay");
+    assert_eq!(outcome(untouched).await.0, Some(12));
+
+    cleanup(&pool).await;
+}
