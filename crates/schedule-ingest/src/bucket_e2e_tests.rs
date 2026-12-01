@@ -722,8 +722,10 @@ async fn the_loop_guards_hold_against_a_real_bucket() {
     let f = Fixture::new("perpoll", storage.path()).await;
     let mut settings = Fixture::settings();
     settings.max_downloads_per_poll = 1;
-    f.proxy.upload("timetable_full.zip", b"a").await;
-    f.proxy.upload("CORPUSExtract.json.gz", b"b").await;
+    // (A CIF timetable has a slot of its own outside the cap, so the two
+    // here are the other kinds.)
+    f.proxy.upload("CORPUSExtract.json.gz", b"a").await;
+    f.proxy.upload("NLC20261009.xml.gz", b"b").await;
     let mut source = f.source(settings);
     source.poll_once().await;
     assert_eq!(f.proxy.all_gets(), 1);
