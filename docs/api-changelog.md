@@ -35,6 +35,7 @@ and anything else is a startup error. The OpenAPI document and
   send only opaque ids, and DS-MCP has been told first.
 - **Rollback.** Remove the env var (or set it to `false`) and restart:
   numeric ids are accepted again.
+
 ## 2026-11-29: platform groups on the train search, arrivals and the station departures (DS-638)
 
 Additive. No migration or grant; needs the same `station_crs_groups` as the
