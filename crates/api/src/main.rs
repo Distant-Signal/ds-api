@@ -258,6 +258,8 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
         .env(data::recently_deleted::ENABLED_ENV, Some("false"))
         .env(api::auth::logout_everywhere::ENABLED_ENV, Some("false"))
         .env(data::station_board::ENABLED_ENV, Some("false"))
+        .env(api::numeric_ids::REJECT_NUMERIC_IDS_ENV, Some("false"))
+        .env(data::trip_planning::STATION_GROUPS_ENV, Some("false"))
         .env(
             data::station_board::NO_BOOKED_PLATFORM_CRS_ENV,
             Some(&data::station_board::DEFAULT_NO_BOOKED_PLATFORM_CRS.join(",")),
@@ -1523,6 +1525,16 @@ mod run_startup_tests {
         let (steps, result) = startup(false, Ok(()), Err(anyhow::anyhow!("timed out"))).await;
         assert!(result.is_err());
         assert_eq!(steps, ["gate"]);
+    }
+
+    /// The chart checks its values against this list, so a switch read
+    /// outside clap must be named here (both default off).
+    #[test]
+    fn the_reject_numeric_ids_and_station_group_switches_are_listed_off() {
+        let json = super::config_defaults().to_json();
+        for env in ["API_REJECT_NUMERIC_IDS", "TRIP_PLAN_STATION_GROUPS"] {
+            assert_eq!(json["env"][env]["default"], "false", "{env}");
+        }
     }
 
     #[test]
