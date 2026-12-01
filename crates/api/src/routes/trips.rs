@@ -174,7 +174,10 @@ static GRAPH_CACHE: LazyLock<Arc<trip_planning::GraphCache<trip_planning::Planni
     });
 
 /// A numeric env var, or `default` (with a warning) when unset or invalid.
-fn env_or_default<T: std::str::FromStr + std::fmt::Display + Copy>(name: &str, default: T) -> T {
+pub(crate) fn env_or_default<T: std::str::FromStr + std::fmt::Display + Copy>(
+    name: &str,
+    default: T,
+) -> T {
     match std::env::var(name) {
         Err(_) => default,
         Ok(raw) => raw.trim().parse().unwrap_or_else(|_| {
@@ -1719,10 +1722,18 @@ async fn load_graph_in(
     // Read here, not in the build: the build may run on another task.
     let transit_networks = transit_planning::enabled_networks();
     let build_marker = marker.clone();
-    let max_age = cache.max_age();
+    // The snapshot's own limit, not the graph cache's.
+    let snapshot_settings = planner_snapshot::Settings::from_env();
     let cached = cache
         .get_or_build(date, marker, move || async move {
-            build_planning_graph(&pool, date, &transit_networks, &build_marker, max_age).await
+            build_planning_graph(
+                &pool,
+                date,
+                &transit_networks,
+                &build_marker,
+                snapshot_settings,
+            )
+            .await
         })
         .await?;
     let Some((graph, outcome)) = cached else {
@@ -1749,19 +1760,19 @@ async fn load_graph_in(
 
 /// Reads and builds `date`'s [`trip_planning::PlanningGraph`]; `None` when
 /// nothing is published for `date`. Times its read and CPU phases
-/// ([`GRAPH_BUILD_SECONDS_METRIC`]). `max_age` is the graph cache's.
+/// ([`GRAPH_BUILD_SECONDS_METRIC`]). `snapshot_settings` are the snapshot's.
 async fn build_planning_graph(
     pool: &sqlx::PgPool,
     date: NaiveDate,
     transit_networks: &[String],
     marker: &trip_planning::GraphMarker,
-    max_age: std::time::Duration,
+    snapshot_settings: planner_snapshot::Settings,
 ) -> anyhow::Result<Option<trip_planning::PlanningGraph>> {
     let started = std::time::Instant::now();
     // The date's own inputs: from the timetable snapshot when one is
-    // installed for this marker, younger than the cache's max age and
+    // installed for this marker, younger than the snapshot's max age and
     // spanning the date (DS-235), else read.
-    let snapshot = planner_snapshot::current(marker, transit_networks, max_age);
+    let snapshot = planner_snapshot::current(marker, transit_networks, &snapshot_settings);
     let source = if snapshot.is_some() {
         "snapshot"
     } else {
@@ -2484,7 +2495,10 @@ pub async fn prewarm_graphs(app: App, stop: impl Future<Output = ()> + Send) {
     let run = async {
         loop {
             let today = super::london_today();
-            if let Err(err) = prewarm_once(&GRAPH_CACHE, &app, today, &PLAN_SLOTS).await {
+            let snapshot = planner_snapshot::enabled().then(planner_snapshot::Settings::from_env);
+            if let Err(err) =
+                prewarm_once(&GRAPH_CACHE, &app, today, &PLAN_SLOTS, snapshot.as_ref()).await
+            {
                 tracing::warn!(error = ?err, "trip-plan graph prewarm failed");
             }
             tokio::time::sleep(interval).await;
@@ -2498,21 +2512,24 @@ pub async fn prewarm_graphs(app: App, stop: impl Future<Output = ()> + Send) {
 
 /// One prewarm pass over `today` and the day after, on `cache`: builds each
 /// date [`trip_planning::GraphCache::prewarm_reason`] says needs it, holding
-/// one of `slots` per build. Returns the dates built and why.
+/// one of `slots` per build. `snapshot` is the timetable snapshot's settings
+/// when it is on. Returns the dates built and why.
 async fn prewarm_once(
     cache: &Arc<trip_planning::GraphCache<trip_planning::PlanningGraph>>,
     app: &App,
     today: NaiveDate,
     slots: &tokio::sync::Semaphore,
+    snapshot: Option<&planner_snapshot::Settings>,
 ) -> anyhow::Result<Vec<(NaiveDate, trip_planning::BuildReason)>> {
     let transit_networks = transit_planning::enabled_networks();
     let marker = read_graph_marker(&app.database, &transit_networks).await?;
     // The timetable snapshot first (DS-235), so today's and tomorrow's
     // graphs are built from it. A failure leaves the graphs to Postgres.
-    if planner_snapshot::enabled() {
+    // Its own freshness limit, not the graph cache's: the cache's max age
+    // expiring rebuilds the graphs, not the snapshot.
+    if let Some(settings) = snapshot {
         let outcome =
-            planner_snapshot::ensure(&app.database, &marker, &transit_networks, cache.max_age())
-                .await;
+            planner_snapshot::ensure(&app.database, &marker, &transit_networks, settings).await;
         if let Err(err) = &outcome {
             tracing::warn!(error = ?err, "trip-plan timetable snapshot failed");
         }

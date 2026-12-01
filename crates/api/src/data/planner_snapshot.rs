@@ -31,13 +31,33 @@
 //!
 //! **Lifecycle.** The api builds it in the background (the graph prewarm
 //! loop, `routes::trips::prewarm_graphs`) when the graph cache's key
-//! ([`GraphMarker`]) moves, or the stored one is older than the cache's max
-//! age, under a session advisory lock so only one process builds; stores
-//! it gzip-compressed in `planner_snapshots`, keyed by [`version_for`]; and
-//! every api process loads the stored row instead of building. Until one is
-//! loaded, while the installed one is older than the cache's max age (see
+//! ([`GraphMarker`]) moves, or the stored one is older than the snapshot's
+//! own max age ([`Settings::max_age`], `TRIP_PLAN_SNAPSHOT_MAX_AGE_SECS`,
+//! 24 hours: not the graph cache's 6, as the snapshot reads no live
+//! reference data, so an unchanged marker means identical inputs), under a
+//! session advisory lock so only one process builds; stores it
+//! gzip-compressed in `planner_snapshots`, keyed by [`version_for_mode`];
+//! and every api process loads the stored row instead of building. Until
+//! one is loaded, while the installed one is older than the max age (see
 //! [`current`]), or with `TRIP_PLAN_SNAPSHOT_ENABLED` off, graphs are built
 //! from Postgres as before.
+//!
+//! **Split version** (`TRIP_PLAN_SNAPSHOT_SPLIT_VERSION`, off by default).
+//! A transit feed activates daily, which moves the whole marker and, off,
+//! rebuilds the snapshot from scratch: every date's calling points are read
+//! again though the rail timetable has not changed. On, the version is a
+//! rail part (the schedule publish) and a transit part (each network's feed
+//! activation): a change in the transit part alone builds from the installed
+//! snapshot's rail half (`calls`, `blocks`, `trips`, `services`, and so the
+//! `start`/`days` span) and reads only each network's feed over that span.
+//! The max age counts from when the rail half was read, so reuse never
+//! keeps it past the limit.
+//!
+//! **A stale rail half.** The rail part of the version is the latest
+//! completed schedule publish, written only once a whole delivery's
+//! products have published. A cycle in which one product failed writes no
+//! marker, though the calling points may have landed: the snapshot (built
+//! under the old marker) can then be behind them for up to the max age.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -67,6 +87,42 @@ pub const ENABLED_ENV: &str = "TRIP_PLAN_SNAPSHOT_ENABLED";
 /// Whether [`ENABLED_ENV`] is on.
 pub fn enabled() -> bool {
     std::env::var(ENABLED_ENV).is_ok_and(|value| matches!(value.trim(), "true" | "1"))
+}
+
+/// `TRIP_PLAN_SNAPSHOT_MAX_AGE_SECS`: how old a snapshot's inputs may be
+/// before they are read again with no new marker. Default 86400 (24 hours).
+pub const MAX_AGE_ENV: &str = "TRIP_PLAN_SNAPSHOT_MAX_AGE_SECS";
+pub const DEFAULT_MAX_AGE_SECS: u64 = 86_400;
+/// `TRIP_PLAN_SNAPSHOT_SPLIT_VERSION`: version the snapshot as a rail part
+/// and a transit part (see the module doc). Off by default.
+pub const SPLIT_VERSION_ENV: &str = "TRIP_PLAN_SNAPSHOT_SPLIT_VERSION";
+
+/// The snapshot's own settings, read from the environment where used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub max_age: Duration,
+    pub split_version: bool,
+}
+
+impl Settings {
+    pub fn from_env() -> Self {
+        Self {
+            max_age: Duration::from_secs(crate::routes::trips::env_or_default(
+                MAX_AGE_ENV,
+                DEFAULT_MAX_AGE_SECS,
+            )),
+            split_version: std::env::var(SPLIT_VERSION_ENV)
+                .is_ok_and(|value| matches!(value.trim(), "true" | "1")),
+        }
+    }
+
+    /// The defaults with `max_age` (the split off).
+    pub fn with_max_age(max_age: Duration) -> Self {
+        Self {
+            max_age,
+            split_version: false,
+        }
+    }
 }
 
 /// A set of days, as offsets from a snapshot's start: one bit each.
@@ -177,6 +233,13 @@ pub struct TimetableSnapshot {
     /// Per network, in `networks`' order: its feed, `None` with no active
     /// feed version.
     pub feeds: Vec<(String, Option<NetworkFeed>)>,
+    /// The rail half's version ([`rail_version_for`]) and when it was read:
+    /// only with the split version on (else absent, and the row is what it
+    /// always was).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rail_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rail_built_at: Option<DateTime<Utc>>,
 }
 
 /// A date's transit networks: the days read, and those left out and why.
@@ -355,6 +418,15 @@ impl RailBuilder {
 /// each of `networks`' active feeds over the same span. About one
 /// calling-point read per date (a minute or so for the whole horizon).
 pub async fn build(pool: &PgPool, networks: &[String]) -> Result<TimetableSnapshot> {
+    build_full(pool, networks, None).await
+}
+
+/// [`build`], tagging the rail half with `rail_version` (the split version).
+async fn build_full(
+    pool: &PgPool,
+    networks: &[String],
+    rail_version: Option<String>,
+) -> Result<TimetableSnapshot> {
     let (first, last): (Option<NaiveDate>, Option<NaiveDate>) = sqlx::query_as(
         "SELECT min(service_date), max(service_date) FROM schedule_calling_points_full",
     )
@@ -374,6 +446,7 @@ pub async fn build(pool: &PgPool, networks: &[String]) -> Result<TimetableSnapsh
     let mut services: HashMap<(String, Option<String>, String), DaySet> = HashMap::new();
     for offset in 0..days {
         let date = start + chrono::Days::new(u64::from(offset));
+        count_date_load();
         if let Some(by_uid) = trip_planning::fetch_calling_points_for_date(pool, date).await? {
             rail.add(offset, by_uid)?;
         }
@@ -409,13 +482,8 @@ pub async fn build(pool: &PgPool, networks: &[String]) -> Result<TimetableSnapsh
     services.sort_by(|a, b| {
         (&a.uid, &a.operator_atoc, &a.mode).cmp(&(&b.uid, &b.operator_atoc, &b.mode))
     });
-    let mut feeds = Vec::with_capacity(networks.len());
-    for network in networks {
-        let feed = transit_planning::read_network_feed(pool, network, start, days)
-            .await
-            .with_context(|| format!("transit feed {network}"))?;
-        feeds.push((network.clone(), feed));
-    }
+    let feeds = read_feeds(pool, networks, start, days).await?;
+    let rail_built_at = rail_version.is_some().then(Utc::now);
     Ok(TimetableSnapshot {
         format: FORMAT,
         networks: networks.to_vec(),
@@ -428,13 +496,73 @@ pub async fn build(pool: &PgPool, networks: &[String]) -> Result<TimetableSnapsh
         trips,
         services,
         feeds,
+        rail_version,
+        rail_built_at,
+    })
+}
+
+/// Each of `networks`' active feeds over `[start, start + days)`.
+async fn read_feeds(
+    pool: &PgPool,
+    networks: &[String],
+    start: NaiveDate,
+    days: u16,
+) -> Result<Vec<(String, Option<NetworkFeed>)>> {
+    let mut feeds = Vec::with_capacity(networks.len());
+    for network in networks {
+        let feed = transit_planning::read_network_feed(pool, network, start, days)
+            .await
+            .with_context(|| format!("transit feed {network}"))?;
+        feeds.push((network.clone(), feed));
+    }
+    Ok(feeds)
+}
+
+/// `base`'s rail half with `networks`' feeds read again over its span: what
+/// a transit-only change needs. It reads no calling points.
+async fn rebuild_transit(
+    pool: &PgPool,
+    base: &TimetableSnapshot,
+    networks: &[String],
+) -> Result<TimetableSnapshot> {
+    let feeds = read_feeds(pool, networks, base.start, base.days).await?;
+    Ok(TimetableSnapshot {
+        networks: networks.to_vec(),
+        feeds,
+        ..base.clone()
     })
 }
 
 /// The stored version of the snapshot for `marker` and `networks`: what a
-/// process looks the row up by.
+/// process looks the row up by, with the split version off.
 pub fn version_for(marker: &GraphMarker, networks: &[String]) -> String {
     let key = format!("{FORMAT}|{networks:?}|{marker:?}");
+    hex(&Sha256::digest(key.as_bytes()))
+}
+
+/// The rail half's version: the schedule publish.
+pub fn rail_version_for(marker: &GraphMarker) -> String {
+    let key = format!("{FORMAT}|rail|{:?}", marker.schedule);
+    hex(&Sha256::digest(key.as_bytes()))
+}
+
+/// The transit half's version: the networks and each one's feed activation.
+fn transit_version_for(marker: &GraphMarker, networks: &[String]) -> String {
+    let key = format!("{FORMAT}|transit|{networks:?}|{:?}", marker.transit);
+    hex(&Sha256::digest(key.as_bytes()))
+}
+
+/// [`version_for`] with the split off; with it on, the version of the rail
+/// and transit parts together, so a change in either moves it.
+pub fn version_for_mode(marker: &GraphMarker, networks: &[String], split: bool) -> String {
+    if !split {
+        return version_for(marker, networks);
+    }
+    let key = format!(
+        "{FORMAT}|split|{}|{}",
+        rail_version_for(marker),
+        transit_version_for(marker, networks)
+    );
     hex(&Sha256::digest(key.as_bytes()))
 }
 
@@ -532,24 +660,36 @@ fn is_fresh(built_at: DateTime<Utc>, max_age: Duration, now: DateTime<Utc>) -> b
     (now - built_at).to_std().is_ok_and(|age| age < max_age)
 }
 
+/// When `snapshot`'s rail half was read: `built_at` unless the split version
+/// recorded it.
+fn rail_read_at(snapshot: &TimetableSnapshot, built_at: DateTime<Utc>) -> DateTime<Utc> {
+    snapshot.rail_built_at.unwrap_or(built_at)
+}
+
 /// The installed snapshot when it is the one for `marker` and `networks`
-/// (and so matches the graph being built) and younger than `max_age` (the
-/// graph cache's). An older one is not used: a graph built from it would
-/// be cached as fresh for another `max_age`, so whatever the max age is
-/// there to catch (a publish one product of which failed, reference data
-/// no marker covers) could stay stale for twice as long; the graph is read
-/// from Postgres instead until the prewarm refreshes the snapshot.
+/// (and so matches the graph being built) and younger than the snapshot's
+/// max age ([`Settings::max_age`], not the graph cache's). An older one is
+/// not used: a graph built from it would be cached as fresh for another
+/// graph-cache max age, so whatever the max age is there to catch (a publish
+/// one product of which failed) could stay stale for longer; the graph is
+/// read from Postgres instead until the prewarm refreshes the snapshot.
 pub fn current(
     marker: &GraphMarker,
     networks: &[String],
-    max_age: Duration,
+    settings: &Settings,
 ) -> Option<Arc<Installed>> {
     let installed = INSTALLED
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()?;
-    (installed.version == version_for(marker, networks)
-        && is_fresh(installed.built_at, max_age, Utc::now()))
+    let now = Utc::now();
+    (installed.version == version_for_mode(marker, networks, settings.split_version)
+        && is_fresh(installed.built_at, settings.max_age, now)
+        && is_fresh(
+            rail_read_at(&installed.snapshot, installed.built_at),
+            settings.max_age,
+            now,
+        ))
     .then_some(installed)
 }
 
@@ -585,32 +725,108 @@ impl Outcome {
 /// `pg_try_advisory_lock` key for the build: ASCII "plansnap".
 const BUILD_LOCK_KEY: i64 = 0x706c_616e_736e_6170;
 
+/// Why a snapshot was built (`reason` on [`BUILDS_METRIC`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildReason {
+    /// The marker moved (or there was no snapshot): everything is read.
+    Version,
+    /// The stored snapshot for this very version aged past the max age:
+    /// everything is read again.
+    Age,
+    /// Only the transit part moved (the split version): the rail half is
+    /// reused and only the feeds are read.
+    TransitOnly,
+}
+
+impl BuildReason {
+    pub const ALL: [Self; 3] = [Self::Version, Self::Age, Self::TransitOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Version => "version",
+            Self::Age => "age",
+            Self::TransitOnly => "transit_only",
+        }
+    }
+}
+
+/// What a build reads: nothing reused, or the installed rail half kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    Full(BuildReason),
+    TransitOnly,
+}
+
+/// Chooses the build. `stale_row`: a stored row for this very version
+/// exists but is past the max age. `installed` is the snapshot in use with
+/// when it was built. A transit-only build needs the split version on, no
+/// stale row for this version, and an installed snapshot whose rail half is
+/// this marker's and still younger than the max age.
+fn plan_build(
+    settings: &Settings,
+    marker: &GraphMarker,
+    stale_row: bool,
+    installed: Option<(&TimetableSnapshot, DateTime<Utc>)>,
+    now: DateTime<Utc>,
+) -> Plan {
+    if stale_row {
+        return Plan::Full(BuildReason::Age);
+    }
+    if !settings.split_version {
+        return Plan::Full(BuildReason::Version);
+    }
+    let Some((snapshot, built_at)) = installed else {
+        return Plan::Full(BuildReason::Version);
+    };
+    if snapshot.rail_version.as_deref() != Some(rail_version_for(marker).as_str()) {
+        return Plan::Full(BuildReason::Version);
+    }
+    if is_fresh(rail_read_at(snapshot, built_at), settings.max_age, now) {
+        Plan::TransitOnly
+    } else {
+        Plan::Full(BuildReason::Age)
+    }
+}
+
 /// Makes the snapshot for `marker` and `networks` the installed one: keeps
-/// the installed one if current and younger than `max_age`, else loads the
+/// the installed one if current and younger than the max age, else loads the
 /// stored row if that is, else builds one (under the advisory lock), stores
 /// and installs it.
 pub async fn ensure(
     pool: &PgPool,
     marker: &GraphMarker,
     networks: &[String],
-    max_age: Duration,
+    settings: &Settings,
 ) -> Result<Outcome> {
-    let version = version_for(marker, networks);
-    if current(marker, networks, max_age).is_some() {
+    let version = version_for_mode(marker, networks, settings.split_version);
+    if current(marker, networks, settings).is_some() {
         return Ok(Outcome::Current);
     }
-    if let Some(stored) = load(pool, &version).await?
-        && is_fresh(stored.built_at, max_age, Utc::now())
-    {
-        let started = Instant::now();
-        let snapshot = tokio::task::spawn_blocking(move || decode(&stored.bytes)).await??;
-        record_seconds("load", started.elapsed());
-        install(Installed {
-            version,
-            built_at: stored.built_at,
-            snapshot,
-        });
-        return Ok(Outcome::Loaded);
+    let mut stale_row = false;
+    if let Some(stored) = load(pool, &version).await? {
+        if is_fresh(stored.built_at, settings.max_age, Utc::now()) {
+            let started = Instant::now();
+            let snapshot = tokio::task::spawn_blocking(move || {
+                decode(&stored.bytes).map(|snapshot| (stored.built_at, snapshot))
+            })
+            .await??;
+            record_seconds("load", started.elapsed());
+            let (built_at, snapshot) = snapshot;
+            // A transit-only row can be fresh while its rail half is not.
+            if is_fresh(
+                rail_read_at(&snapshot, built_at),
+                settings.max_age,
+                Utc::now(),
+            ) {
+                install(Installed {
+                    version,
+                    built_at,
+                    snapshot,
+                });
+                return Ok(Outcome::Loaded);
+            }
+        }
+        stale_row = true;
     }
     let mut lock = pool.acquire().await.context("a connection for the lock")?;
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
@@ -621,7 +837,7 @@ pub async fn ensure(
     if !locked {
         return Ok(Outcome::Busy);
     }
-    let built = build_store_install(pool, version, networks).await;
+    let built = build_store_install(pool, version, marker, networks, settings, stale_row).await;
     let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(BUILD_LOCK_KEY)
         .execute(&mut *lock)
@@ -634,9 +850,42 @@ pub async fn ensure(
     built.map(|()| Outcome::Built)
 }
 
-async fn build_store_install(pool: &PgPool, version: String, networks: &[String]) -> Result<()> {
+async fn build_store_install(
+    pool: &PgPool,
+    version: String,
+    marker: &GraphMarker,
+    networks: &[String],
+    settings: &Settings,
+    stale_row: bool,
+) -> Result<()> {
     let started = Instant::now();
-    let snapshot = build(pool, networks).await?;
+    let installed = INSTALLED
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let plan = plan_build(
+        settings,
+        marker,
+        stale_row,
+        installed
+            .as_ref()
+            .map(|installed| (&installed.snapshot, installed.built_at)),
+        Utc::now(),
+    );
+    let rail_version = settings.split_version.then(|| rail_version_for(marker));
+    let (snapshot, reason) = match (plan, installed) {
+        (Plan::TransitOnly, Some(installed)) => (
+            rebuild_transit(pool, &installed.snapshot, networks).await?,
+            BuildReason::TransitOnly,
+        ),
+        (Plan::Full(reason), _) => (build_full(pool, networks, rail_version).await?, reason),
+        // `plan_build` reuses only an installed snapshot.
+        (Plan::TransitOnly, None) => (
+            build_full(pool, networks, rail_version).await?,
+            BuildReason::Version,
+        ),
+    };
+    count_build(reason);
     record_seconds("build", started.elapsed());
     let started = Instant::now();
     let (snapshot, bytes) = tokio::task::spawn_blocking(move || {
@@ -649,6 +898,7 @@ async fn build_store_install(pool: &PgPool, version: String, networks: &[String]
     record_size(&snapshot, bytes.len());
     tracing::info!(
         version,
+        reason = reason.label(),
         days = snapshot.days,
         trips = snapshot.trips.len(),
         blocks = snapshot.blocks.len(),
@@ -686,6 +936,31 @@ fn record_size(snapshot: &TimetableSnapshot, bytes: usize) {
         .set(snapshot.calls.len() as f64);
 }
 
+/// `distant_signal_planner_snapshot_builds_total{reason}`: snapshots built,
+/// by [`BuildReason`].
+pub const BUILDS_METRIC: &str = "planner_snapshot_builds_total";
+/// `distant_signal_planner_snapshot_date_loads_total`: service dates whose
+/// calling points a build read from Postgres (about 72 a full build, none
+/// for a transit-only one).
+pub const DATE_LOADS_METRIC: &str = "planner_snapshot_date_loads_total";
+
+static DATE_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn count_date_load() {
+    DATE_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    metrics::counter!(ds_runtime::metrics::metric_name(DATE_LOADS_METRIC)).increment(1);
+}
+
+/// The dates' calling points read by builds in this process so far.
+pub fn date_loads() -> u64 {
+    DATE_LOADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn count_build(reason: BuildReason) {
+    metrics::counter!(ds_runtime::metrics::metric_name(BUILDS_METRIC), "reason" => reason.label())
+        .increment(1);
+}
+
 /// Counts one [`ensure`] outcome (`failed` for an error).
 pub fn count_outcome(outcome: Result<Outcome, ()>) {
     let label = outcome.map_or("failed", Outcome::label);
@@ -693,8 +968,13 @@ pub fn count_outcome(outcome: Result<Outcome, ()>) {
         .increment(1);
 }
 
-/// Registers the outcome series at 0.
+/// Registers the outcome, build and date-load series at 0.
 pub fn register_metrics() {
+    for reason in BuildReason::ALL {
+        metrics::counter!(ds_runtime::metrics::metric_name(BUILDS_METRIC), "reason" => reason.label())
+            .increment(0);
+    }
+    metrics::counter!(ds_runtime::metrics::metric_name(DATE_LOADS_METRIC)).increment(0);
     for outcome in ["current", "loaded", "built", "busy", "failed"] {
         metrics::counter!(ds_runtime::metrics::metric_name(OUTCOMES_METRIC), "outcome" => outcome)
             .increment(0);
@@ -786,6 +1066,8 @@ mod tests {
                 days,
             }],
             feeds: Vec::new(),
+            rail_version: None,
+            rail_built_at: None,
         }
     }
 
@@ -836,30 +1118,57 @@ mod tests {
         );
     }
 
+    fn hours(hours: u64) -> Duration {
+        Duration::from_secs(hours * 3600)
+    }
+
     /// An installed snapshot past the max age is not current, so a graph
     /// built after the max age (before the prewarm refreshes the snapshot)
     /// reads Postgres instead of being cached as fresh from stale inputs.
     #[test]
     fn an_installed_snapshot_past_the_max_age_is_not_current() {
         let marker = GraphMarker::default();
-        let hour = Duration::from_secs(3600);
+        let hour = Settings::with_max_age(hours(1));
         install(Installed {
             version: version_for(&marker, &[]),
             built_at: Utc::now() - chrono::Duration::hours(7),
             snapshot: sample(),
         });
-        assert!(current(&marker, &[], hour).is_none());
-        assert!(current(&marker, &[], Duration::from_secs(8 * 3600)).is_some());
+        assert!(current(&marker, &[], &hour).is_none());
+        assert!(current(&marker, &[], &Settings::with_max_age(hours(8))).is_some());
         install(Installed {
             version: version_for(&marker, &[]),
             built_at: Utc::now(),
             snapshot: sample(),
         });
-        assert!(current(&marker, &[], hour).is_some());
+        assert!(current(&marker, &[], &hour).is_some());
         assert!(
-            current(&marker, &["tfl".to_string()], hour).is_none(),
+            current(&marker, &["tfl".to_string()], &hour).is_none(),
             "another version"
         );
+        uninstall_for_tests();
+    }
+
+    /// The snapshot has its own limit: 7 hours old is past the graph
+    /// cache's 6 but inside the snapshot's default 24, 25 is not.
+    #[test]
+    fn the_snapshot_uses_its_own_max_age_not_the_graph_caches() {
+        assert_eq!(DEFAULT_MAX_AGE_SECS, 24 * 3600);
+        let marker = GraphMarker::default();
+        let default = Settings::with_max_age(Duration::from_secs(DEFAULT_MAX_AGE_SECS));
+        let install_aged = |age: i64| {
+            install(Installed {
+                version: version_for(&marker, &[]),
+                built_at: Utc::now() - chrono::Duration::hours(age),
+                snapshot: sample(),
+            });
+        };
+        install_aged(7);
+        assert!(current(&marker, &[], &default).is_some());
+        install_aged(23);
+        assert!(current(&marker, &[], &default).is_some());
+        install_aged(25);
+        assert!(current(&marker, &[], &default).is_none());
         uninstall_for_tests();
     }
 
@@ -877,5 +1186,155 @@ mod tests {
             version_for(&marker, &["tfl".to_string()])
         );
         assert_eq!(version_for(&marker, &[]).len(), 64);
+        // Off, the split mode's version is the one it always was.
+        assert_eq!(
+            version_for_mode(&other, &[], false),
+            version_for(&other, &[])
+        );
+    }
+
+    fn feed_marker(activated: i64) -> Vec<trip_planning::TransitFeedMarker> {
+        vec![trip_planning::TransitFeedMarker {
+            network: "tfl".to_string(),
+            feed_version: Some("v1".to_string()),
+            activated_at: DateTime::from_timestamp(activated, 0),
+        }]
+    }
+
+    #[test]
+    fn the_split_version_moves_with_either_part_and_the_rail_part_only_with_the_schedule() {
+        let networks = ["tfl".to_string()];
+        let marker = GraphMarker {
+            schedule: DateTime::from_timestamp(1_000, 0),
+            transit: Some(feed_marker(10)),
+        };
+        let reactivated = GraphMarker {
+            transit: Some(feed_marker(20)),
+            ..marker.clone()
+        };
+        let published = GraphMarker {
+            schedule: DateTime::from_timestamp(2_000, 0),
+            ..marker.clone()
+        };
+        let split = |marker: &GraphMarker| version_for_mode(marker, &networks, true);
+        assert_eq!(split(&marker), split(&marker.clone()));
+        assert_ne!(split(&marker), split(&reactivated), "a transit change");
+        assert_ne!(split(&marker), split(&published), "a schedule change");
+        assert_ne!(split(&marker), version_for(&marker, &networks));
+        assert_eq!(split(&marker).len(), 64);
+        assert_eq!(rail_version_for(&marker), rail_version_for(&reactivated));
+        assert_ne!(rail_version_for(&marker), rail_version_for(&published));
+    }
+
+    fn split_settings() -> Settings {
+        Settings {
+            max_age: hours(24),
+            split_version: true,
+        }
+    }
+
+    fn railed(marker: &GraphMarker, rail_age_hours: i64) -> (TimetableSnapshot, DateTime<Utc>) {
+        let read = Utc::now() - chrono::Duration::hours(rail_age_hours);
+        let mut snapshot = sample();
+        snapshot.rail_version = Some(rail_version_for(marker));
+        snapshot.rail_built_at = Some(read);
+        (snapshot, Utc::now())
+    }
+
+    #[test]
+    fn a_transit_only_change_reuses_the_rail_half_only_with_the_split_on() {
+        let marker = GraphMarker {
+            schedule: DateTime::from_timestamp(1_000, 0),
+            transit: Some(feed_marker(10)),
+        };
+        let reactivated = GraphMarker {
+            transit: Some(feed_marker(20)),
+            ..marker.clone()
+        };
+        let published = GraphMarker {
+            schedule: DateTime::from_timestamp(2_000, 0),
+            ..marker.clone()
+        };
+        let (snapshot, built_at) = railed(&marker, 3);
+        let installed = Some((&snapshot, built_at));
+        let now = Utc::now();
+        let split = split_settings();
+        let off = Settings {
+            split_version: false,
+            ..split
+        };
+        // Today's behaviour with the split off: everything is read again.
+        assert_eq!(
+            plan_build(&off, &reactivated, false, installed, now),
+            Plan::Full(BuildReason::Version)
+        );
+        // On, a transit-only change keeps the rail half.
+        assert_eq!(
+            plan_build(&split, &reactivated, false, installed, now),
+            Plan::TransitOnly
+        );
+        // A new schedule publish reads everything.
+        assert_eq!(
+            plan_build(&split, &published, false, installed, now),
+            Plan::Full(BuildReason::Version)
+        );
+        // Nothing installed (a fresh process, nothing stored): everything.
+        assert_eq!(
+            plan_build(&split, &reactivated, false, None, now),
+            Plan::Full(BuildReason::Version)
+        );
+        // A stored row for this version past the max age: age.
+        assert_eq!(
+            plan_build(&split, &marker, true, installed, now),
+            Plan::Full(BuildReason::Age)
+        );
+        // The rail half is past the max age though the snapshot is fresh.
+        let (old_rail, built_at) = railed(&marker, 25);
+        assert_eq!(
+            plan_build(
+                &split,
+                &reactivated,
+                false,
+                Some((&old_rail, built_at)),
+                now
+            ),
+            Plan::Full(BuildReason::Age)
+        );
+        // Built with the split off (no rail version): never reused.
+        let mut unsplit = sample();
+        unsplit.rail_version = None;
+        assert_eq!(
+            plan_build(&split, &reactivated, false, Some((&unsplit, built_at)), now),
+            Plan::Full(BuildReason::Version)
+        );
+    }
+
+    #[test]
+    fn the_rail_half_ages_from_when_it_was_read() {
+        let marker = GraphMarker::default();
+        let settings = split_settings();
+        let (mut snapshot, _) = railed(&marker, 30);
+        let version = version_for_mode(&marker, &[], true);
+        // Built an hour ago from a rail half read 30 hours ago.
+        install(Installed {
+            version: version.clone(),
+            built_at: Utc::now() - chrono::Duration::hours(1),
+            snapshot: snapshot.clone(),
+        });
+        assert!(current(&marker, &[], &settings).is_none());
+        snapshot.rail_built_at = Some(Utc::now() - chrono::Duration::hours(2));
+        install(Installed {
+            version,
+            built_at: Utc::now() - chrono::Duration::hours(1),
+            snapshot,
+        });
+        assert!(current(&marker, &[], &settings).is_some());
+        uninstall_for_tests();
+    }
+
+    #[test]
+    fn a_snapshot_without_the_split_encodes_as_it_always_did() {
+        let json = String::from_utf8(serde_json::to_vec(&sample()).unwrap()).unwrap();
+        assert!(!json.contains("rail_version") && !json.contains("rail_built_at"));
     }
 }

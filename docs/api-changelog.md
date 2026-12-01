@@ -3,6 +3,19 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-01: the trip planner's timetable snapshot has its own max age and an optional split version (DS-866)
+
+No change to any response. With `TRIP_PLAN_SNAPSHOT_ENABLED=true` the
+snapshot is now rebuilt when it is older than
+`TRIP_PLAN_SNAPSHOT_MAX_AGE_SECS` (default `86400`, 24 hours) instead of the
+graph cache's 6 hours, so an unchanged schedule publish and feed set no longer
+re-read every service date's calling points several times a day. The graph
+cache's `TRIP_PLAN_GRAPH_CACHE_MAX_AGE_SECS` is unchanged. New, off by
+default: `TRIP_PLAN_SNAPSHOT_SPLIT_VERSION=true` rebuilds only the transit
+feeds when only a transit feed was activated. New counters
+`distant_signal_planner_snapshot_builds_total{reason}` and
+`distant_signal_planner_snapshot_date_loads_total`. See
+`docs/trip-planner-snapshot.md`.
 ## 2026-12-01: `operatorName` is no longer `null` for `LF`, `TW` and `QC`; Lumo is named correctly (DS-638)
 
 Additive: no field, type or route changes, and the OpenAPI document and

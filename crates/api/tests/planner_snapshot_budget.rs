@@ -161,6 +161,8 @@ fn timetable(days: u16) -> TimetableSnapshot {
         trips,
         services,
         feeds: Vec::new(),
+        rail_version: None,
+        rail_built_at: None,
     }
 }
 

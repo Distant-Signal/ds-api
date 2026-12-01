@@ -177,6 +177,8 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
             ),
         )
         .env(data::planner_snapshot::ENABLED_ENV, None)
+        .env(data::planner_snapshot::MAX_AGE_ENV, None)
+        .env(data::planner_snapshot::SPLIT_VERSION_ENV, None)
         .env(MIGRATE_ON_STARTUP_ENV, None)
         .env(ds_store::migrate::MIGRATION_LOCK_TIMEOUT_ENV, None)
         .env(ds_store::migrate::MIGRATION_STATEMENT_TIMEOUT_ENV, None)
