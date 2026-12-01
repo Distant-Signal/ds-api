@@ -8970,7 +8970,6 @@ mod db_review_guard_and_normalisation_tests {
         upsert_station_samples(
             &pool,
             &[StationSample {
-                truncated_to: None,
                 departures: vec![row("9100001ZQCMAIN1")],
                 ..sample
             }],
