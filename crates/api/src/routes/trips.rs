@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::App;
 use crate::data::station_groups::{self, StationChoice};
+use crate::data::trip_planning_itinerary::LEGACY_DEFAULT_MAX_CHANGES;
 use crate::data::{
     operator_groups, planner_operators, planner_snapshot, tfl_access, transit_planning,
     trip_plan_live, trip_planning, trip_planning_itinerary, tube_link_walks,
@@ -90,9 +91,11 @@ const MAX_VIA_STATIONS: usize = 54;
 /// Without vias it binds only above `maxChanges=10` (18 waypoints at 11,
 /// 17 at 12); with 1 via, `maxChanges` 2/4/6/8/10/12 allow 20/13/9/7/6/5
 /// waypoints; with 3 vias, 8/5/3/2/2/1. A request that leaves `maxChanges`
-/// out gets the default of 4 only where it fits, else the most that does
-/// down to the old default of 2 ([`default_max_changes`]), so no request
-/// valid before the default rose is refused. `fastest` (one CSA sweep, no
+/// out gets the default (8 since 2026-12-04, 4 before) only where it fits,
+/// else the most that does down to the old default of 2
+/// ([`default_max_changes`]), so no request valid before the default rose is
+/// refused: at 8, up to 24 waypoints with no vias (so all 20), 7 with one
+/// via, 4 with two and 2 with three keep the default. `fastest` (one CSA sweep, no
 /// rounds) is not limited beyond [`MAX_WAYPOINTS`] and [`MAX_VIAS`].
 ///
 /// `TRIP_PLAN_MAX_OPTIONS_SEARCH_SIZE` (chart `api.tripPlanMaxOptionsSearchSize`)
@@ -338,8 +341,9 @@ struct TripPlanParams {
     #[serde(default)]
     alternatives: Option<String>,
     /// Optional interchange cap, `?maxChanges=0`..`=12` (inclusive). Absent
-    /// or empty means [`trip_planning_itinerary::DEFAULT_MAX_CHANGES`] (4;
-    /// 2 before 2026-10-24), see [`default_max_changes`]. Kept as
+    /// or empty means the configured default (`TRIP_PLAN_DEFAULT_MAX_CHANGES`,
+    /// [`trip_planning_itinerary::DEFAULT_MAX_CHANGES`] = 8 by default; 4
+    /// before 2026-12-04, 2 before 2026-10-24), see [`default_max_changes`]. Kept as
     /// a raw string and validated by [`parse_max_changes`] rather than
     /// deserialized straight into an integer, so a bad value gets this
     /// route's own clear 400 message rather than axum's generic
@@ -837,9 +841,12 @@ fn default_results() -> String {
 ///   `itineraries[j]`.
 /// - `maxChanges`: integer `0..=`[`trip_planning_itinerary::MAX_CHANGES_LIMIT`]
 ///   (12 since 2026-10-24, 6 from 2026-10-06, 4 before); absent/empty =>
-///   [`trip_planning_itinerary::DEFAULT_MAX_CHANGES`] (4 since 2026-10-24,
-///   2 before), or less where `options`' search-size guard needs it (see
-///   [`default_max_changes`]). Anything else (out
+///   the configured default (`TRIP_PLAN_DEFAULT_MAX_CHANGES`; code default
+///   [`trip_planning_itinerary::DEFAULT_MAX_CHANGES`], 8 since 2026-12-04,
+///   4 from 2026-10-24, 2 before) for `options`, or less where its
+///   search-size guard needs it (see [`default_max_changes`]); with
+///   `fastest` the cap is only the `exceedsRecommendedChanges` threshold and
+///   stays 4. Anything else (out
 ///   of range, negative, non-integer) is a 400 naming the allowed range,
 ///   rejected before any database read. The effective value is echoed back
 ///   as the response's top-level `maxChanges`. With `results=options`, the
@@ -890,7 +897,7 @@ fn default_results() -> String {
 ///    bound how deep and how wide each `options`-mode search can go. RAPTOR
 ///    does one full sweep of the day's connections per round, and runs
 ///    `maxChanges + 2` rounds at most (fewer if a round improves nothing): 14
-///    sweeps at `maxChanges=12`, 6 at the default of 4. On prod's timetable
+///    sweeps at `maxChanges=12`, 10 at the default of 8 (6 at 4). On prod's timetable
 ///    every search measured had stopped improving by its 8th round (DS-85,
 ///    2026-10-24), so a cap above 6 costs only searches that don't converge.
 ///    Each sweep carries one label set per (waypoint stage, via progress)
@@ -3963,26 +3970,53 @@ fn parse_time_bound(
     }
 }
 
-/// The cap for a request that left `?maxChanges=` out:
-/// [`trip_planning_itinerary::DEFAULT_MAX_CHANGES`] (4), or, for an
-/// `options` search too large for the guard at 4 (`limit`, see
+/// The cap for a request that left `?maxChanges=` out, echoed as the
+/// response's `maxChanges`.
+///
+/// `results=options`: the configured default
+/// ([`trip_planning_itinerary::default_max_changes_setting`], code default
+/// [`trip_planning_itinerary::DEFAULT_MAX_CHANGES`] = 8), or, for a search
+/// too large for the guard at that (`limit`, see
 /// [`check_options_search_size`]), the most that fits down to
 /// [`LEGACY_DEFAULT_MAX_CHANGES`]. Every request that omitted `maxChanges`
-/// and fitted before the default rose from 2 (2026-10-24) still fits, and
-/// still gets at least what it got then; one too large even at 2 gets 2 and
-/// its 400, as before. Echoed as the response's `maxChanges`.
+/// and fitted at an earlier default (2 before 2026-10-24, 4 before
+/// 2026-12-04) still fits, and still gets at least that cap; one too large
+/// even at 2 gets 2 and its 400, as before.
+///
+/// `results=fastest` never limits changes: the cap is only the
+/// `exceedsRecommendedChanges` threshold, so it stays at
+/// [`trip_planning_itinerary::RECOMMENDED_CHANGES`] (4) however high the
+/// `options` default is set (or lower, if the setting is).
 fn default_max_changes(results: &str, waypoints: usize, vias: usize, limit: usize) -> u32 {
-    (LEGACY_DEFAULT_MAX_CHANGES..=trip_planning_itinerary::DEFAULT_MAX_CHANGES)
+    default_max_changes_for(
+        trip_planning_itinerary::default_max_changes_setting(),
+        results,
+        waypoints,
+        vias,
+        limit,
+    )
+}
+
+/// [`default_max_changes`] with the configured default given.
+fn default_max_changes_for(
+    configured: u32,
+    results: &str,
+    waypoints: usize,
+    vias: usize,
+    limit: usize,
+) -> u32 {
+    let top = if results == "options" {
+        configured
+    } else {
+        configured.min(trip_planning_itinerary::RECOMMENDED_CHANGES)
+    };
+    (LEGACY_DEFAULT_MAX_CHANGES..=top)
         .rev()
         .find(|&max_changes| {
             check_options_search_size(results, waypoints, vias, max_changes, limit).is_ok()
         })
         .unwrap_or(LEGACY_DEFAULT_MAX_CHANGES)
 }
-
-/// The default `maxChanges` before 2026-10-24: the floor
-/// [`default_max_changes`] steps down to.
-const LEGACY_DEFAULT_MAX_CHANGES: u32 = 2;
 
 /// Validates `?maxChanges=`: absent, empty or whitespace-only is `None`, the
 /// default ([`default_max_changes`], matching how an empty `?waypoints=`
@@ -3994,7 +4028,8 @@ const LEGACY_DEFAULT_MAX_CHANGES: u32 = 2;
 /// plan computed under a different cap than the one asked for answers a
 /// different question.
 fn parse_max_changes(raw: Option<&str>) -> Result<Option<u32>, (StatusCode, String)> {
-    use trip_planning_itinerary::{DEFAULT_MAX_CHANGES, MAX_CHANGES_LIMIT};
+    use trip_planning_itinerary::MAX_CHANGES_LIMIT;
+    let default_max_changes = trip_planning_itinerary::default_max_changes_setting();
 
     let raw = raw.unwrap_or("").trim();
     if raw.is_empty() {
@@ -4006,7 +4041,7 @@ fn parse_max_changes(raw: Option<&str>) -> Result<Option<u32>, (StatusCode, Stri
             StatusCode::BAD_REQUEST,
             format!(
                 "maxChanges must be a whole number from 0 to {MAX_CHANGES_LIMIT} \
-                 (default {DEFAULT_MAX_CHANGES}), not '{raw}'"
+                 (default {default_max_changes}), not '{raw}'"
             ),
         )),
     }
@@ -4516,49 +4551,102 @@ mod tests {
         assert_eq!(parse_max_changes(Some("  ")), Ok(None));
     }
 
-    /// The default is 4 (DS-85, 2026-10-24), stepping down towards the old
-    /// default of 2 only where `options`' search-size guard needs it, so
-    /// every request that left `maxChanges` out and fitted before still fits.
+    /// The code default is 8 (DS-638, 2026-12-04; 4 from DS-85), stepping
+    /// down towards the old default of 2 only where `options`' search-size
+    /// guard needs it, so every request that left `maxChanges` out and
+    /// fitted before still fits. `fastest` stays at the recommended 4.
     #[test]
-    fn the_default_max_changes_is_four_where_the_search_size_guard_allows() {
-        assert_eq!(trip_planning_itinerary::DEFAULT_MAX_CHANGES, 4);
+    fn the_default_max_changes_is_eight_where_the_search_size_guard_allows() {
+        assert_eq!(trip_planning_itinerary::DEFAULT_MAX_CHANGES, 8);
         let limit = DEFAULT_OPTIONS_SEARCH_SIZE;
-        for results in ["fastest", "options"] {
-            assert_eq!(default_max_changes(results, 0, 0, limit), 4, "{results}");
-            assert_eq!(default_max_changes(results, MAX_WAYPOINTS, 0, limit), 4);
-            assert_eq!(default_max_changes(results, 13, 1, limit), 4);
-        }
-        // fastest has no rounds, so its default never steps down.
-        assert_eq!(default_max_changes("fastest", 20, 3, limit), 4);
-        // options: 4 where it fits, else the most that does, never below 2.
+        let default = trip_planning_itinerary::DEFAULT_MAX_CHANGES;
+        // No env var in the unit tests: the setting is the code default.
+        assert_eq!(
+            trip_planning_itinerary::default_max_changes_setting(),
+            default
+        );
+        let options =
+            |waypoints, vias| default_max_changes_for(default, "options", waypoints, vias, limit);
+        // options: 8 with every waypoint count when there are no vias (21 * 10 = 210),
+        // and with one via up to 7 waypoints (8 * 3 * 10 = 240).
+        assert_eq!(options(0, 0), 8);
+        assert_eq!(options(MAX_WAYPOINTS, 0), 8);
+        assert_eq!(options(7, 1), 8);
+        assert_eq!(options(4, 2), 8); // 5 * 5 * 10 = 250
+        assert_eq!(options(2, 3), 8); // 3 * 7 * 10 = 210
+        // options: 8 where it fits, else the most that does, never below 2.
         for (waypoints, vias, expected) in [
-            (14, 1, 3), // 15 * 3 * 6 = 270 > 252; 15 * 3 * 5 = 225
+            (8, 1, 7),  // 9 * 3 * 10 = 270 > 252; 9 * 3 * 9 = 243
+            (9, 1, 6),  // 10 * 3 * 9 = 270; 10 * 3 * 8 = 240
+            (13, 1, 4), // 14 * 3 * 7 = 294; 14 * 3 * 6 = 252
+            (14, 1, 3), // 15 * 3 * 6 = 270; 15 * 3 * 5 = 225
             (20, 1, 2), // 21 * 3 * 5 = 315; 21 * 3 * 4 = 252
+            (5, 2, 6),  // 6 * 5 * 10 = 300; 6 * 5 * 9 = 270; 6 * 5 * 8 = 240
             (5, 3, 4),  // 6 * 7 * 6 = 252
+            (3, 3, 7),  // 4 * 7 * 10 = 280; 4 * 7 * 9 = 252
             (6, 3, 3),  // 7 * 7 * 6 = 294; 7 * 7 * 5 = 245
             (8, 3, 2),  // 9 * 7 * 5 = 315; 9 * 7 * 4 = 252
             (9, 3, 2),  // over even at 2: 2, and its 400 as before
         ] {
             assert_eq!(
-                default_max_changes("options", waypoints, vias, limit),
+                options(waypoints, vias),
                 expected,
                 "{waypoints} waypoints, {vias} vias"
             );
         }
-        // Every combination that fitted at the old default of 2 still fits.
+        // fastest has no rounds, so its default never steps down, and it
+        // stays at the recommended 4 however high the options default is.
+        for (waypoints, vias) in [(0, 0), (MAX_WAYPOINTS, 0), (13, 1), (20, 3)] {
+            assert_eq!(
+                default_max_changes_for(default, "fastest", waypoints, vias, limit),
+                trip_planning_itinerary::RECOMMENDED_CHANGES
+            );
+            assert_eq!(
+                default_max_changes_for(12, "fastest", waypoints, vias, limit),
+                4
+            );
+            assert_eq!(
+                default_max_changes_for(3, "fastest", waypoints, vias, limit),
+                3
+            );
+        }
+        // Every combination that fitted at the old defaults (2, and 4)
+        // still fits, and gets at least what it got.
         for waypoints in 0..=MAX_WAYPOINTS {
             for vias in 0..=MAX_VIAS {
-                let old_fits = check_options_search_size("options", waypoints, vias, 2, limit);
-                let new = default_max_changes("options", waypoints, vias, limit);
+                let new = options(waypoints, vias);
                 assert!(new >= 2);
-                if old_fits.is_ok() {
-                    assert!(
-                        check_options_search_size("options", waypoints, vias, new, limit).is_ok(),
-                        "{waypoints} waypoints, {vias} vias"
-                    );
+                for old in [2, 4] {
+                    if check_options_search_size("options", waypoints, vias, old, limit).is_ok() {
+                        assert!(
+                            check_options_search_size("options", waypoints, vias, new, limit)
+                                .is_ok(),
+                            "{waypoints} waypoints, {vias} vias"
+                        );
+                        assert!(new >= old, "{waypoints} waypoints, {vias} vias");
+                    }
                 }
             }
         }
+    }
+
+    /// The configured default is the ceiling the step-down starts from.
+    #[test]
+    fn a_configured_default_is_the_step_down_start_and_an_explicit_value_is_untouched() {
+        let limit = DEFAULT_OPTIONS_SEARCH_SIZE;
+        for configured in 2..=trip_planning_itinerary::MAX_CHANGES_LIMIT {
+            assert_eq!(
+                default_max_changes_for(configured, "options", 0, 0, limit),
+                configured
+            );
+        }
+        // At 12, one via and 5 waypoints still fit (6 * 3 * 14 = 252), 6 step down to 10.
+        assert_eq!(default_max_changes_for(12, "options", 5, 1, limit), 12);
+        assert_eq!(default_max_changes_for(12, "options", 6, 1, limit), 10);
+        // An explicit value is parsed, never stepped down or clamped to the default.
+        assert_eq!(parse_max_changes(Some("12")), Ok(Some(12)));
+        assert_eq!(parse_max_changes(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_max_changes(Some("3")), Ok(Some(3)));
     }
 
     #[test]
@@ -4589,7 +4677,10 @@ mod tests {
             assert!(
                 message.contains("maxChanges")
                     && message.contains("0 to 12")
-                    && message.contains("default 4"),
+                    && message.contains(&format!(
+                        "default {}",
+                        trip_planning_itinerary::default_max_changes_setting()
+                    )),
                 "the error must name the parameter and its range: {message}"
             );
         }
@@ -6162,7 +6253,10 @@ mod db_tests {
             assert!(
                 message.contains("maxChanges")
                     && message.contains("0 to 12")
-                    && message.contains("default 4"),
+                    && message.contains(&format!(
+                        "default {}",
+                        trip_planning_itinerary::default_max_changes_setting()
+                    )),
                 "the error must name the parameter and its range: {message}"
             );
         }
@@ -6237,8 +6331,9 @@ mod db_tests {
         .await
         .expect("seed stanox_crs");
 
-        let plan = |query: &'static str| {
+        let plan = |query: &str| {
             let router = test_router(test_app(pool.clone()));
+            let query = query.to_string();
             async move {
                 get(
                     router,
@@ -6248,16 +6343,26 @@ mod db_tests {
             }
         };
 
-        // options, omitted => the default of 4: the real 3-change itinerary.
+        // options, omitted => the configured default (8 by code default):
+        // the real 3-change itinerary, echoed as that default.
+        let default = trip_planning_itinerary::default_max_changes_setting();
         let (status, omitted) = plan("&results=options").await;
         assert_eq!(status, StatusCode::OK, "{omitted:?}");
-        assert_eq!(omitted["maxChanges"], 4, "{omitted:?}");
+        assert_eq!(omitted["maxChanges"], default, "{omitted:?}");
         assert_three_change_route(&omitted);
 
-        // options, explicit 4 => identical to omitted.
-        let (status, explicit_four) = plan("&results=options&maxChanges=4").await;
-        assert_eq!(status, StatusCode::OK, "{explicit_four:?}");
-        assert_eq!(explicit_four, omitted);
+        // options, the default given explicitly => identical to omitted.
+        let (status, explicit_default) =
+            plan(&format!("&results=options&maxChanges={default}")).await;
+        assert_eq!(status, StatusCode::OK, "{explicit_default:?}");
+        assert_eq!(explicit_default, omitted);
+
+        // options, an explicit 4 (the previous default) is untouched by the
+        // new default: the same route, echoed as 4.
+        let (status, four) = plan("&results=options&maxChanges=4").await;
+        assert_eq!(status, StatusCode::OK, "{four:?}");
+        assert_eq!(four["maxChanges"], 4, "{four:?}");
+        assert_three_change_route(&four);
 
         // options, the new ceiling of 12 => the same route, echoed as 12.
         let (status, twelve) = plan("&results=options&maxChanges=12").await;
@@ -6283,6 +6388,7 @@ mod db_tests {
         // fastest: the same route either way, flagged against the cap in effect.
         let (status, fastest_default) = plan("").await;
         assert_eq!(status, StatusCode::OK, "{fastest_default:?}");
+        // fastest's default stays the recommended 4 (DS-638).
         assert_eq!(fastest_default["maxChanges"], 4, "{fastest_default:?}");
         let itinerary = &fastest_default["segments"][0]["itineraries"][0];
         assert_eq!(itinerary["changeCount"], 3, "{fastest_default:?}");
