@@ -3,6 +3,44 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-04: `/Trips/plan` default `maxChanges` raised from 4 to 8, and configurable (DS-638)
+
+No new fields and no breaking change. Behaviour only: with `results=options`,
+an omitted or empty `maxChanges` is now 8 (was 4), because real cross-country
+journeys were found that need more than 5 changes. The hard ceiling stays 12
+and an explicit `maxChanges` is used exactly as sent.
+
+- **Same answers where one was found.** A search that already succeeded
+  returns the same itineraries: the Pareto set only adds a change when it
+  arrives strictly earlier. The extra headroom matters only for a journey
+  that found nothing at 4 (`cappedByMaxChanges: true` with no itinerary),
+  or an extra option that is faster for more changes. On prod's timetable
+  measured on 2026-10-24, no answer differed between caps 6 and 16 and the
+  most changes in any answer was 6. A caller that wants the old behaviour
+  sends `maxChanges=4`.
+- **Echoed.** The top-level `maxChanges` is still the value used; an
+  omitted one now echoes 8 (or less, below).
+- **Search-size guard.** The guard is unchanged (`(waypoints + 1) * (2 *
+  vias + 1) * (maxChanges + 2)` at most 252 by default), so an omitted
+  `maxChanges` with many waypoints and vias steps down from 8 towards 2
+  until it fits, and never fails where it fitted before. Waypoints that
+  keep the full default of 8: all 20 with no vias, 7 with 1 via, 4 with 2
+  vias, 2 with 3 vias (at 4: 20, 13, 7 and 5).
+- **`results=fastest` is unchanged.** Its omitted `maxChanges` stays 4: it
+  is only the `exceedsRecommendedChanges` threshold there, so the flag still
+  means "more than 4 changes".
+- **Journey replans** (`plan_suggestions`) search with the larger of the
+  train legs being replaced and the configured default, so they also get 8.
+- **Setting.** `TRIP_PLAN_DEFAULT_MAX_CHANGES` (chart value
+  `api.tripPlanDefaultMaxChanges`, unset means the code default 8) sets the
+  default for an omitted `maxChanges`. It is read once at startup and
+  clamped to 2..=12; an unparseable value logs a warning and uses 8. It is
+  listed in `--print-config-defaults` (default `8`). Setting `4` restores the
+  previous default.
+- **Error text.** The 400 for an out-of-range `maxChanges` names the
+  configured default: `maxChanges must be a whole number from 0 to 12
+  (default 8), not '13'`.
+
 ## 2026-12-01: schedule-ingest downloads the CIF timetable first, and reports what it leaves (DS-638)
 
 No HTTP change, migration, grant or new setting. The bucket source used to

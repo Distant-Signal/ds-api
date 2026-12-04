@@ -189,6 +189,10 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
         .env("SCHEDULE_PROVISIONAL_AFTER_DAYS", None)
         .env("TRIP_PLAN_MAX_WAYPOINTS", None)
         .env("TRIP_PLAN_MAX_OPTIONS_SEARCH_SIZE", None)
+        .env(
+            data::trip_planning_itinerary::DEFAULT_MAX_CHANGES_ENV,
+            Some(&data::trip_planning_itinerary::DEFAULT_MAX_CHANGES.to_string()),
+        )
         .env("TRIP_PLAN_GRAPH_CACHE_DATES", None)
         .env("TRIP_PLAN_GRAPH_CACHE_MAX_AGE_SECS", None)
         .env("TRIP_PLAN_GRAPH_PREWARM_INTERVAL_SECS", None)
@@ -1535,6 +1539,19 @@ mod run_startup_tests {
         for env in ["API_REJECT_NUMERIC_IDS", "TRIP_PLAN_STATION_GROUPS"] {
             assert_eq!(json["env"][env]["default"], "false", "{env}");
         }
+    }
+
+    /// The chart's `api.tripPlanDefaultMaxChanges` is checked against this
+    /// list: the default for an omitted `maxChanges` is the code default.
+    #[test]
+    fn the_default_max_changes_is_listed_with_its_code_default() {
+        let json = super::config_defaults().to_json();
+        let env = super::data::trip_planning_itinerary::DEFAULT_MAX_CHANGES_ENV;
+        assert_eq!(env, "TRIP_PLAN_DEFAULT_MAX_CHANGES");
+        assert_eq!(
+            json["env"][env]["default"],
+            super::data::trip_planning_itinerary::DEFAULT_MAX_CHANGES.to_string()
+        );
     }
 
     #[test]

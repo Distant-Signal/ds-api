@@ -614,6 +614,17 @@ async fn next_departures(
     Ok(found)
 }
 
+/// The change cap a replan searches with: the number of train legs being
+/// replaced (the replacement must be able to carry that many trains), never
+/// below the configured default for an omitted `maxChanges`
+/// (`TRIP_PLAN_DEFAULT_MAX_CHANGES`, 8 by code default), so a long
+/// cross-country journey is replanned with the headroom a fresh plan gets.
+fn replan_max_changes(train_legs_replaced: usize, default_max_changes: u32) -> u32 {
+    u32::try_from(train_legs_replaced)
+        .unwrap_or(0)
+        .max(default_max_changes)
+}
+
 /// Plans and ranks the alternatives from leg `index` of `analysis` (§5.6):
 /// the journey's final rail destination by the options search, the next
 /// booked train leg by a rejoin search, and the replaced trains' operators
@@ -698,9 +709,10 @@ pub(crate) async fn plan_suggestions(
     let train_legs_replaced = (index..=last_train)
         .filter(|&i| analysis.is_train(i))
         .count();
-    let max_changes = u32::try_from(train_legs_replaced)
-        .unwrap_or(0)
-        .max(crate::data::trip_planning_itinerary::DEFAULT_MAX_CHANGES);
+    let max_changes = replan_max_changes(
+        train_legs_replaced,
+        crate::data::trip_planning_itinerary::default_max_changes_setting(),
+    );
     let last_leg_id = legs[last_train].id;
     // A traveller who gave up on a train (missed, cancelled, a connection
     // lost) is offered the next morning's first trains straight away; one
@@ -2822,6 +2834,18 @@ async fn put_operator_filter(
 #[cfg(test)]
 mod wire_tests {
     use super::*;
+
+    /// The floor follows the configured default and only a journey with
+    /// more replaced train legs than that raises it.
+    #[test]
+    fn the_replan_cap_is_the_replaced_legs_with_the_configured_default_as_floor() {
+        assert_eq!(replan_max_changes(1, 8), 8);
+        assert_eq!(replan_max_changes(8, 8), 8);
+        assert_eq!(replan_max_changes(11, 8), 11);
+        assert_eq!(replan_max_changes(1, 4), 4);
+        assert_eq!(replan_max_changes(6, 2), 6);
+        assert_eq!(replan_max_changes(3, 12), 12);
+    }
 
     #[test]
     fn the_alternatives_searches_ask_to_cross_midnight() {

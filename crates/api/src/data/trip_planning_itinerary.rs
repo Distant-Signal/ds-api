@@ -1,7 +1,7 @@
 //! Turns a raw `trip_planner::Journey`/`RaptorJourney` (`TIPLOC`-keyed,
 //! minutes-from-midnight) into the CRS/human-time-keyed shape
 //! `routes::trips` serializes, applies this feature's interchange cap
-//! (≤4 by default, caller-raisable to ≤12 via `?maxChanges=`, see
+//! (≤8 by default, caller-raisable to ≤12 via `?maxChanges=`, see
 //! [`DEFAULT_MAX_CHANGES`] and [`MAX_CHANGES_LIMIT`]; a hard filter in
 //! `options` mode only, a flag in `fastest` mode -- see [`plan_segment`]), and chains ordered waypoints
 //! into independently-solved sub-journeys (design spec §4: "Not a
@@ -18,22 +18,89 @@ use trip_planner::{
     Restrictions,
 };
 
-/// The cap `GET /Trips/plan` uses when the caller omits `?maxChanges=`:
-/// at most 4 interchanges (5 legs) per itinerary -- applied here, in the
-/// presentation layer, never inside `scan_connections`/`raptor_search`
-/// themselves (Phase 3/4's own Judgment Calls: neither algorithm has an
-/// interchange-count concept built in).
+/// The code default for the cap `GET /Trips/plan` uses when the caller omits
+/// `?maxChanges=` with `results=options`: at most 8 changes per itinerary --
+/// applied here, in the presentation layer, never inside
+/// `scan_connections`/`raptor_search` themselves (Phase 3/4's own Judgment
+/// Calls: neither algorithm has an interchange-count concept built in).
+/// `TRIP_PLAN_DEFAULT_MAX_CHANGES` overrides it ([`default_max_changes_setting`]);
+/// the routes use that, not this constant, so tests that need "a cap that is
+/// high enough" use this one.
 ///
-/// It was design spec §4's 2 until 2026-10-24 (DS-85). On prod's timetable
-/// that left a third of `options` searches between rural or cross-country
-/// stations (Pwllheli to Whitby, Stranraer to Cromer, a Tube stop to a
-/// rural station) with no itinerary at all, because their fewest-change
-/// route needs 3 or 4; at 4, every extra change an `options` answer offered
-/// was 21 to 175 minutes faster but one, and a direct or one-change London
-/// trip got the same answer as at 2 (the Pareto set never adds a change that
-/// isn't faster). 4 is also the Distant-Signal-MCP's own default. Measured
-/// in docs/superpowers/specs/2026-10-24-trips-plan-max-changes-12-design.md.
-pub const DEFAULT_MAX_CHANGES: u32 = 4;
+/// It was design spec §4's 2 until 2026-10-24 (DS-85), 4 until 2026-12-04
+/// (DS-638). On prod's timetable at 2, a third of `options` searches between
+/// rural or cross-country stations (Pwllheli to Whitby, Stranraer to Cromer)
+/// found no itinerary, because their fewest-change route needs 3 or 4; at 4,
+/// every extra change an `options` answer offered was 21 to 175 minutes
+/// faster but one, and a direct or one-change London trip got the same
+/// answer as at 2 (the Pareto set never adds a change that isn't faster).
+/// Measured in
+/// docs/superpowers/specs/2026-10-24-trips-plan-max-changes-12-design.md:
+/// no answer differed between caps 6 and 16, the most changes in any
+/// answer was 6 (via and waypoint plans count changes end to end), and the
+/// CPU cost from 6 to 12 was about 1.1x. 8 leaves two changes of headroom
+/// over the most any measured plan needed, for the long cross-country and
+/// multi-stop journeys the service is for, and keeps 7 waypoints with one
+/// via before the default steps down (12 would keep 5).
+pub const DEFAULT_MAX_CHANGES: u32 = 8;
+
+/// The lowest `TRIP_PLAN_DEFAULT_MAX_CHANGES` accepted (the default before
+/// 2026-10-24), and the floor `routes::trips::default_max_changes` steps
+/// down to where `options`' search-size guard needs it.
+pub const LEGACY_DEFAULT_MAX_CHANGES: u32 = 2;
+
+/// The number of changes above which a `results=fastest` itinerary is
+/// flagged `exceedsRecommendedChanges` when the request leaves `maxChanges`
+/// out (4 since 2026-10-24). Separate from [`DEFAULT_MAX_CHANGES`]: `fastest`
+/// never limits changes, so raising the `options` default does not move
+/// this warning.
+pub const RECOMMENDED_CHANGES: u32 = 4;
+
+/// `TRIP_PLAN_DEFAULT_MAX_CHANGES` (chart `api.tripPlanDefaultMaxChanges`):
+/// the cap for an omitted `maxChanges`, default [`DEFAULT_MAX_CHANGES`].
+pub const DEFAULT_MAX_CHANGES_ENV: &str = "TRIP_PLAN_DEFAULT_MAX_CHANGES";
+
+/// The default cap in effect (see [`DEFAULT_MAX_CHANGES_ENV`]), read once.
+pub fn default_max_changes_setting() -> u32 {
+    static SETTING: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        parse_default_max_changes(std::env::var(DEFAULT_MAX_CHANGES_ENV).ok().as_deref())
+    });
+    *SETTING
+}
+
+/// An unset or empty value is [`DEFAULT_MAX_CHANGES`]; a whole number is
+/// clamped to [`LEGACY_DEFAULT_MAX_CHANGES`]`..=`[`MAX_CHANGES_LIMIT`]; anything
+/// else logs a warning and is [`DEFAULT_MAX_CHANGES`].
+fn parse_default_max_changes(raw: Option<&str>) -> u32 {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return DEFAULT_MAX_CHANGES;
+    };
+    // Parse wide so an out-of-range number clamps instead of being garbage;
+    // digits too many even for that are just a very large number.
+    let parsed = match raw.parse::<u64>() {
+        Err(_) if raw.bytes().all(|b| b.is_ascii_digit()) => Ok(u64::MAX),
+        other => other,
+    };
+    let Ok(value) = parsed else {
+        tracing::warn!(
+            raw,
+            "invalid {DEFAULT_MAX_CHANGES_ENV}; using the default ({DEFAULT_MAX_CHANGES})"
+        );
+        return DEFAULT_MAX_CHANGES;
+    };
+    let clamped = value.clamp(
+        u64::from(LEGACY_DEFAULT_MAX_CHANGES),
+        u64::from(MAX_CHANGES_LIMIT),
+    );
+    if clamped != value {
+        tracing::warn!(
+            raw,
+            clamped,
+            "{DEFAULT_MAX_CHANGES_ENV} outside {LEGACY_DEFAULT_MAX_CHANGES}..={MAX_CHANGES_LIMIT}; clamped"
+        );
+    }
+    u32::try_from(clamped).unwrap_or(DEFAULT_MAX_CHANGES)
+}
 
 /// Upper bound on a caller-requested `?maxChanges=`. It was 4 until
 /// 2026-10-06, then 6; raised to 12 on 2026-10-24 (DS-85), when via and
@@ -588,7 +655,7 @@ fn train_leg_count(legs: &[JourneyLeg]) -> u32 {
 /// function assumes it is already one of exactly those two strings.
 ///
 /// `max_changes` is the interchange cap in effect for this request
-/// ([`DEFAULT_MAX_CHANGES`] unless the caller asked otherwise; the route
+/// ([`default_max_changes_setting`] unless the caller asked otherwise; the route
 /// bounds it to at most [`MAX_CHANGES_LIMIT`]). Only `options` enforces it
 /// as a hard limit: it drops every itinerary over the cap (and sizes
 /// RAPTOR's rounds from it, see [`max_rounds`]), reporting via the returned
@@ -3304,6 +3371,56 @@ mod tests {
     }
 
     #[test]
+    fn the_default_max_changes_setting_parses_clamps_and_falls_back() {
+        // Unset, empty and blank: the code default.
+        assert_eq!(parse_default_max_changes(None), DEFAULT_MAX_CHANGES);
+        assert_eq!(parse_default_max_changes(Some("")), DEFAULT_MAX_CHANGES);
+        assert_eq!(parse_default_max_changes(Some("  ")), DEFAULT_MAX_CHANGES);
+        // Valid, with whitespace.
+        for value in LEGACY_DEFAULT_MAX_CHANGES..=MAX_CHANGES_LIMIT {
+            assert_eq!(parse_default_max_changes(Some(&value.to_string())), value);
+        }
+        assert_eq!(parse_default_max_changes(Some(" 6 ")), 6);
+        // Clamped: below the floor, above the hard cap, and beyond u32.
+        assert_eq!(parse_default_max_changes(Some("0")), 2);
+        assert_eq!(parse_default_max_changes(Some("1")), 2);
+        assert_eq!(parse_default_max_changes(Some("13")), 12);
+        assert_eq!(parse_default_max_changes(Some("99")), 12);
+        assert_eq!(parse_default_max_changes(Some("99999999999999999999")), 12);
+        // Garbage: the code default.
+        for bad in ["abc", "-1", "2.5", "4x", "true", "1e1"] {
+            assert_eq!(
+                parse_default_max_changes(Some(bad)),
+                DEFAULT_MAX_CHANGES,
+                "{bad}"
+            );
+        }
+        // The code default is itself inside its own bounds.
+        assert!((LEGACY_DEFAULT_MAX_CHANGES..=MAX_CHANGES_LIMIT).contains(&DEFAULT_MAX_CHANGES));
+        assert_eq!(DEFAULT_MAX_CHANGES, 8);
+    }
+
+    /// Raising the options default must not move `fastest`'s warning: the
+    /// recommended threshold is its own constant.
+    #[test]
+    fn the_recommended_changes_threshold_is_separate_from_the_options_default() {
+        assert_eq!(RECOMMENDED_CHANGES, 4);
+        let (connections, interchange) = three_change_only_network();
+        let (itineraries, _) = plan_segment(
+            &connections,
+            &interchange,
+            date(),
+            "EUS",
+            "MKC",
+            NaiveTime::MIN,
+            "fastest",
+            RECOMMENDED_CHANGES,
+        )
+        .unwrap();
+        assert_eq!(itineraries[0].exceeds_recommended_changes, Some(false));
+    }
+
+    #[test]
     fn fastest_mode_flags_a_result_needing_more_than_the_cap() {
         // Three changes: EUS -> A -> B -> C -> MKC, all changes instant
         // (0-minute change times), so CSA finds this as the only, fastest
@@ -3571,8 +3688,9 @@ mod tests {
         };
         assert_eq!(flag(2), Some(true));
         assert_eq!(flag(3), Some(false));
-        // The default of 4 (DS-85) no longer flags a 3-change route.
+        // The default (4 since DS-85, 8 since DS-638) does not flag a 3-change route.
         assert_eq!(flag(DEFAULT_MAX_CHANGES), Some(false));
+        assert_eq!(flag(RECOMMENDED_CHANGES), Some(false));
     }
 
     #[test]
