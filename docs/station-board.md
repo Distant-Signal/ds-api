@@ -471,6 +471,37 @@ Darwin platform is a forecast. So `strong` is a relative grade, not a promise:
 keep it labelled as a prediction. The window is three service dates and some
 operator samples are small.
 
+### The unit that forms a service: Darwin's live links (DS-914)
+
+The `inbound` basis reads the working that forms a service from
+`schedule_turnarounds`, whose links are all timetable inferences (platform
+sequence); nothing in it comes from Darwin's own `darwin_associations`. With
+`STATION_BOARD_DARWIN_TURNAROUND=on`, a live Darwin next-working (NP) link
+(not cancelled, not deleted, newest message when there are several) replaces
+the timetable's link for that service and adds one where the timetable has
+none. Nothing else changes: the unit's arrival platform is read, vetted and
+labelled exactly as above (`likely`, basis `inbound`, never `confirmed`; a
+hidden or cancelled arrival is never a source; the service's own public
+platform beats it, so a different announced platform overrides the
+prediction at once). A unit that terminates and forms the next service
+leaves from the platform it arrived at ("stays in platform"); a move to
+another platform shows once Darwin announces it. Join (JJ) and divide (VV)
+links are not read (over 2026-12-11 they were 2 of 6,428 links).
+
+Read-only measurement on 2026-12-11 (`darwin_calls` and the associations are
+kept for the current day and the day before; yesterday's rows were already
+pruned, so one day is all there is). Of 6,428 NP links with both calls, the
+arriving unit's platform equalled the departure's final platform 96.7% of
+the time (3,989 of 4,124 where both are public), at the London termini 98.6%
+(821 of 833) against the booked platform's 86.3% (689 of 798), elsewhere
+96.3% (3,175 of 3,298) against 92.3% (2,397 of 2,597). Where Darwin's link
+and the timetable's inference name different units (153 links) Darwin's was
+right 51 of 57 times. 1,854 links (29%) had no timetable link at all and
+so no inbound prediction on the board. The final platforms are a best case:
+see the caveat above (before the stock arrives its Darwin platform is a
+forecast; for arrivals neither confirmed nor arrived it was right 95.6%,
+926 of 969).
+
 ### What is not predicted: the usual platform
 
 A third basis, the platform a service most often uses here, was considered and
@@ -519,7 +550,9 @@ arrivals board's differences follow):
    restricted to this station's TIPLOCs as the turnaround location); then the
    inbound trains' Darwin calls with the same statement as step 2 (the inbound
    `(uid, ssd)`, `darwin_services_uid_ssd`, then `darwin_calls`' primary key; never
-   a scan by station); then, only for inbound workings Darwin has no platform
+   a scan by station); with `STATION_BOARD_DARWIN_TURNAROUND` on or shadow, one
+   more statement first, `darwin_associations` by `assoc_rid` (its index) for
+   those trains' live NP links; then, only for inbound workings Darwin has no platform
    for, the train view's `previous_working_arrivals` (`trains`' unique
    `(train_uid, service_date)`, then `train_movement_events_trains_id`, one
    latest arrival per working). At most three statements, each a key lookup
@@ -598,6 +631,7 @@ distinct URL once per 20 s), `limit` at 30 and the cheap queries above.
 | Setting | Default | |
 | --- | --- | --- |
 | `STATION_BOARD_ENABLED` | `false` | `404` while off. |
+| `STATION_BOARD_DARWIN_TURNAROUND` | `off` | `off`, `shadow` or `on` (DS-914). Where the `inbound` working comes from (see "The unit that forms a service"). `off`: only the timetable's `schedule_turnarounds`. `shadow`: serve `off`'s answer, and count how `on` would differ in `station_board_darwin_turnaround_shadow_total{outcome=agree\|differ\|gained\|lost}` (one info log line per board where it would change anything). `on`: Darwin's live next-working link wins. Anything else stops the api at startup. |
 | `STATION_BOARD_WEAK_PREDICTION_OPERATORS` | `CH,GC,GR,GW,LM,SW,VT` | Comma-separated 2-character ATOC codes whose `booked` predictions are `platformConfidence` `weak` (above). Unset is the default; set and blank means none; a malformed code stops the api at startup. |
 | `STATION_BOARD_WEAK_PREDICTION_CRS` | `EUS,KGX,MYB,PAD,STP,VIC` | Comma-separated 3-letter CRS codes where `booked` predictions are `weak`, with the same rules. |
 | `STATION_BOARD_NO_BOOKED_PLATFORM_CRS` | empty | Comma-separated 3-letter CRS codes whose booked platform is shown only as `likely` (basis `booked`), never as `booked`; set and blank means none; a bad code stops the api at startup. It defaulted to `VIC,EUS,PAD,KGX,MYB,STP` (booked platform withheld) until the owner decision above; kept for emergency use. |

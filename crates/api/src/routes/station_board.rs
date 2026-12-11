@@ -926,9 +926,15 @@ async fn build_board(
             .collect(),
         BoardKind::Arrivals => Vec::new(),
     };
-    let inbound =
-        station_board::inbound_platforms(pool, query.groups, &station, &needs_prediction, &tiplocs)
-            .await?;
+    let inbound = station_board::inbound_platforms(
+        pool,
+        query.groups,
+        &station,
+        &needs_prediction,
+        &tiplocs,
+        settings.darwin_turnaround,
+    )
+    .await?;
 
     let mut kept: Vec<(usize, StationBoardDepartureJson)> = Vec::new();
     for index in on_board {
@@ -3088,6 +3094,221 @@ mod db_tests {
         assert_eq!(booked["platform"], "4");
         assert_eq!(booked["platformStatus"], "booked");
         assert_eq!(booked["platformBasis"], Value::Null);
+    }
+
+    /// A live Darwin association: `main_uid` forms `assoc_uid` at [`TIPLOC`]
+    /// (the arrival is at 10:20, the departure at `assoc_wtd`).
+    async fn association(
+        pool: &PgPool,
+        category: &str,
+        main_uid: &str,
+        assoc_uid: &str,
+        assoc_wtd: &str,
+        cancelled: bool,
+        message_minute: i32,
+    ) {
+        sqlx::query(
+            "INSERT INTO darwin_associations \
+                (main_rid, assoc_rid, tiploc, category, is_cancelled, main_wta, assoc_wtd, \
+                 main_ssd, message_ts) \
+             VALUES ($1, $2, $3, $4, $5, '10:20', $6::time, $7, \
+                     '2099-11-04T09:00:00Z'::timestamptz + make_interval(mins => $8))",
+        )
+        .bind(format!("{DATE}-{main_uid}"))
+        .bind(format!("{DATE}-{assoc_uid}"))
+        .bind(TIPLOC)
+        .bind(category)
+        .bind(cancelled)
+        .bind(assoc_wtd)
+        .bind(date(DATE))
+        .bind(message_minute)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// An outbound with a Darwin call but no public platform yet (`hidden`:
+    /// Darwin flags the platform string it does hold as suppressed).
+    async fn unannounced(pool: &PgPool, uid: &str, wtd: &str, hidden: Option<&str>) {
+        darwin(
+            pool,
+            DATE,
+            uid,
+            wtd,
+            Darwin {
+                platform: hidden,
+                platform_suppressed: hidden.is_some(),
+                ..Darwin::default()
+            },
+        )
+        .await;
+    }
+
+    /// DS-914: the unit that forms a service, by Darwin's live next-working
+    /// association. The case matrix: no timetable link, a different
+    /// platform from the timetable's, a link the timetable has wrongly, a
+    /// hidden or cancelled arrival, a cancelled or deleted association, two
+    /// links (the newest wins), a join (not read) and an announced platform
+    /// (beats it). Off and shadow serve the timetable's answer.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_darwin_association_names_the_unit_that_forms_a_service(pool: PgPool) {
+        use crate::data::station_board::DarwinTurnaround;
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        let arrives = |platform: &'static str| Darwin {
+            platform: Some(platform),
+            ..Darwin::default()
+        };
+        // 1. No timetable link: the unit arrives at 9 (a different platform
+        // from the booked 12), and stays in its platform.
+        timetable(&pool, DATE, "ZB0060", "10:30:00", 0, None, Some("12")).await;
+        unannounced(&pool, "ZB0060", "10:30", Some("9Z")).await;
+        inbound(&pool, "ZB0160", arrives("9")).await;
+        association(&pool, "NP", "ZB0160", "ZB0060", "10:30", false, 0).await;
+        // 2. The timetable's inferred link names another unit (platform 4):
+        // Darwin's live link (platform 12) wins when the switch is on.
+        timetable(&pool, DATE, "ZB0061", "10:35:00", 0, None, Some("4")).await;
+        unannounced(&pool, "ZB0061", "10:35", None).await;
+        turnaround(&pool, "ZB0061", "ZB0161", "inferred").await;
+        inbound(&pool, "ZB0161", arrives("4")).await;
+        inbound(&pool, "ZB0261", arrives("12")).await;
+        association(&pool, "NP", "ZB0261", "ZB0061", "10:35", false, 0).await;
+        // 3. The unit's arrival platform is hidden: never a source.
+        timetable(&pool, DATE, "ZB0062", "10:40:00", 0, None, None).await;
+        unannounced(&pool, "ZB0062", "10:40", None).await;
+        inbound(
+            &pool,
+            "ZB0162",
+            Darwin {
+                platform: Some("8Q"),
+                platform_suppressed: true,
+                ..Darwin::default()
+            },
+        )
+        .await;
+        association(&pool, "NP", "ZB0162", "ZB0062", "10:40", false, 0).await;
+        // 4. A cancelled association, and 5. a deleted-by-cancel arrival.
+        timetable(&pool, DATE, "ZB0063", "10:45:00", 0, None, None).await;
+        unannounced(&pool, "ZB0063", "10:45", None).await;
+        inbound(&pool, "ZB0163", arrives("7")).await;
+        association(&pool, "NP", "ZB0163", "ZB0063", "10:45", true, 0).await;
+        timetable(&pool, DATE, "ZB0064", "10:50:00", 0, None, None).await;
+        unannounced(&pool, "ZB0064", "10:50", None).await;
+        inbound(
+            &pool,
+            "ZB0164",
+            Darwin {
+                platform: Some("6"),
+                cancelled: true,
+                ..Darwin::default()
+            },
+        )
+        .await;
+        association(&pool, "NP", "ZB0164", "ZB0064", "10:50", false, 0).await;
+        // 6. Two live links: the newest message wins.
+        timetable(&pool, DATE, "ZB0065", "10:55:00", 0, None, None).await;
+        unannounced(&pool, "ZB0065", "10:55", None).await;
+        inbound(&pool, "ZB0165", arrives("1")).await;
+        inbound(&pool, "ZB0265", arrives("2")).await;
+        association(&pool, "NP", "ZB0165", "ZB0065", "10:55", false, 0).await;
+        association(&pool, "NP", "ZB0265", "ZB0065", "10:55", false, 5).await;
+        // 7. A join is not read.
+        timetable(&pool, DATE, "ZB0066", "11:00:00", 0, None, None).await;
+        unannounced(&pool, "ZB0066", "11:00", None).await;
+        inbound(&pool, "ZB0166", arrives("3")).await;
+        association(&pool, "JJ", "ZB0166", "ZB0066", "11:00", false, 0).await;
+        // 8. Its own public platform beats the unit's.
+        timetable(&pool, DATE, "ZB0067", "11:05:00", 0, None, Some("5")).await;
+        darwin(
+            &pool,
+            DATE,
+            "ZB0067",
+            "11:05",
+            Darwin {
+                platform: Some("6"),
+                confirmed: true,
+                ..Darwin::default()
+            },
+        )
+        .await;
+        inbound(&pool, "ZB0167", arrives("10")).await;
+        association(&pool, "NP", "ZB0167", "ZB0067", "11:05", false, 0).await;
+
+        // The live read agrees with ds-core's view where both have a link.
+        let in_view: std::collections::BTreeMap<String, String> =
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT uid, prev_uid FROM darwin_previous_workings WHERE service_date = $1",
+            )
+            .bind(date(DATE))
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        let uids: Vec<String> = [
+            "ZB0060", "ZB0061", "ZB0062", "ZB0063", "ZB0064", "ZB0065", "ZB0066", "ZB0067",
+        ]
+        .iter()
+        .map(|u| (*u).to_string())
+        .collect();
+        let dates = vec![date(DATE); uids.len()];
+        let read: std::collections::BTreeMap<String, String> =
+            sqlx::query_as::<_, (String, String)>(&format!(
+                "SELECT uid, prev_uid FROM ({}) q",
+                station_board::DARWIN_TURNAROUND_SQL
+            ))
+            .bind(&uids)
+            .bind(&dates)
+            .bind(vec![TIPLOC.to_string()])
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(read, in_view);
+        assert_eq!(read["ZB0065"], "ZB0265");
+        assert!(!read.contains_key("ZB0063") && !read.contains_key("ZB0066"));
+
+        let with = |mode| Settings {
+            darwin_turnaround: mode,
+            ..enabled(&["ZBA"])
+        };
+        let on = router(pool.clone(), with(DarwinTurnaround::On));
+        let (served, text) = board(&on, "/stations/ZBA/board?limit=30").await;
+        for hidden in ["9Z", "8Q"] {
+            assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+        }
+        let unit = row(&served, "ZB0060");
+        assert_eq!(unit["platform"], "9");
+        assert_eq!(unit["platformStatus"], "likely");
+        assert_eq!(unit["platformBasis"], "inbound");
+        let changed = row(&served, "ZB0061");
+        assert_eq!(changed["platform"], "12");
+        assert_eq!(changed["platformStatus"], "likely");
+        // A hidden or cancelled arrival, a cancelled link and a join: nothing.
+        for uid in ["ZB0062", "ZB0063", "ZB0064", "ZB0066"] {
+            let departure = row(&served, uid);
+            assert_eq!(departure["platform"], Value::Null, "{uid}");
+            assert_eq!(departure["platformStatus"], "toBeAnnounced", "{uid}");
+        }
+        assert_eq!(row(&served, "ZB0065")["platform"], "2");
+        let announced = row(&served, "ZB0067");
+        assert_eq!(announced["platform"], "6");
+        assert_eq!(announced["platformStatus"], "confirmed");
+
+        // Off and shadow: the timetable's answer only.
+        for mode in [DarwinTurnaround::Off, DarwinTurnaround::Shadow] {
+            let router = router(pool.clone(), with(mode));
+            let (board, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+            let unit = row(&board, "ZB0060");
+            assert_eq!(unit["platform"], "12", "{mode:?}");
+            assert_eq!(unit["platformBasis"], "booked", "{mode:?}");
+            let changed = row(&board, "ZB0061");
+            assert_eq!(changed["platform"], "4", "{mode:?}");
+            assert_eq!(changed["platformBasis"], "inbound", "{mode:?}");
+            assert_eq!(row(&board, "ZB0065")["platformStatus"], "toBeAnnounced");
+        }
     }
 
     /// A loop working from `ZLP` back to `ZLP` (10:30 to 11:30), its calling
