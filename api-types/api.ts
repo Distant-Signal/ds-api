@@ -2451,6 +2451,13 @@ export type LegCandidate = { legOriginCrs: string, legDestinationCrs: string,
  */
 legDestinationArrival: string | null, legDestinationArrivalDayOffset: number, legPublicDestinationArrival: string | null, legWorkingDestinationArrival: string | null, 
 /**
+ * Days after the service date's midnight at which `scheduled` falls
+ * (additive, 2026-12-11): `1` for a departure after midnight that is
+ * still the same train day, `0` otherwise. Rows come in train-day
+ * order, so the after-midnight ones are last.
+ */
+dayOffset: number, 
+/**
  * `null` only for a stored row without one, which `schedule-reference`
  * never writes: typed as always set.
  */

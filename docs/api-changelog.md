@@ -14,6 +14,28 @@ Same labelling as before: `likely`, never `confirmed`, and a platform Darwin
 hides is never shown. Clients need nothing; keep labelling `likely` as a
 prediction.
 
+## 2026-12-11: `GET /Journeys/{id}/legs/{legId}/candidates` runs in train-day order and past midnight
+
+Additive field, plus a fix to ordering. Rows (`results` and `earlier`) carry
+`dayOffset`: `0`, or `1` for a departure after the service date's midnight
+that is still the same train day (the same `dayOffset` the other schedule
+rows serve). Pages now run in train-day order, `(dayOffset, scheduled, uid)`,
+as `/public/trains/search` does, so a "later" page carries on past midnight
+instead of stopping (the cursor holds the day offset; a cursor from before
+still works).
+
+- **Before.** The list ordered and paged on the time of day alone, so a
+  00:30 departure of the service date (`dayOffset` 1) sorted before the
+  morning's first train, and a `departAfter` of 22:00 or a cursor after 23:50
+  could never reach it.
+- **Bounds.** `departAfter` bounds the day's own clock (a departure after
+  midnight passes any such bound); `departBefore` ends the day at that time,
+  so a search with an end time never reaches past midnight. With no end time
+  the list runs to the last departure of the service date, never into the
+  next service date.
+- No client change is required: a client that ignores `dayOffset` sees the
+  after-midnight trains last.
+
 ## 2026-12-04: `/Trips/plan` default `maxChanges` raised from 4 to 8, and configurable (DS-638)
 
 No new fields and no breaking change. Behaviour only: with `results=options`,
