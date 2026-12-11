@@ -2217,9 +2217,13 @@ pub async fn search_journey_leg_candidates_filtered(
     let limit = search.limit;
     let fetch = limit.saturating_add(1);
     let mut rows: Vec<LegCandidateRow> = Vec::new();
-    let mut position: Option<(chrono::NaiveTime, String)> = search
-        .after
-        .map(|cursor| (cursor.scheduled, cursor.train_uid.clone()));
+    let mut position: Option<(i16, chrono::NaiveTime, String)> = search.after.map(|cursor| {
+        (
+            cursor.day_offset,
+            cursor.scheduled,
+            cursor.train_uid.clone(),
+        )
+    });
     loop {
         let wanted = fetch - rows.len() as i64;
         if wanted <= 0 {
@@ -2239,12 +2243,13 @@ pub async fn search_journey_leg_candidates_filtered(
             .bind(search.arrive_after)
             .bind(search.arrive_before)
             .bind(search.operators)
-            .bind(position.as_ref().map(|(scheduled, _)| *scheduled))
-            .bind(position.as_ref().map(|(_, uid)| uid.as_str()))
+            .bind(position.as_ref().map(|(_, scheduled, _)| *scheduled))
+            .bind(position.as_ref().map(|(_, _, uid)| uid.as_str()))
             .bind(batch)
             .bind(search.starts_at)
             .bind(search.terminates_at)
             .bind(search.newest_first)
+            .bind(position.as_ref().map_or(0_i16, |(offset, _, _)| *offset))
             .fetch_all(pool)
             .await?;
         let Some(filter) = search.stop_filter else {
@@ -2254,7 +2259,7 @@ pub async fn search_journey_leg_candidates_filtered(
         let exhausted = (band.len() as i64) < batch;
         position = band
             .last()
-            .map(|row| (row.scheduled, row.train_uid.clone()));
+            .map(|row| (row.day_offset, row.scheduled, row.train_uid.clone()));
         let mut uids: Vec<String> = band.iter().map(|row| row.train_uid.clone()).collect();
         uids.sort_unstable();
         uids.dedup();
@@ -2293,7 +2298,7 @@ pub async fn search_journey_leg_candidates_filtered(
 
     let next_cursor = if has_more && !search.newest_first {
         rows.last().map(|row| CallingPointDepartureCursor {
-            day_offset: 0,
+            day_offset: row.day_offset,
             scheduled: row.scheduled,
             train_uid: row.train_uid.clone(),
             previous_service_date: false,
@@ -2334,6 +2339,10 @@ pub async fn search_journey_leg_candidates_filtered(
                 "public_destination_arrival": time(row.public_destination_arrival),
                 "leg_public_destination_arrival": time(row.leg_public_destination_arrival),
                 "headcode": row.headcode,
+                // The departure's working day offset from the service date
+                // (1 after its midnight): the train day's order and the
+                // "after midnight" note read it.
+                "day_offset": row.day_offset,
             })
         })
         .collect();
@@ -2347,7 +2356,13 @@ pub async fn search_journey_leg_candidates_filtered(
 /// [`search_journey_leg_candidates_filtered`]'s query. `$1` date, `$2`
 /// origin, `$3`/`$4` departure bounds, `$5` destination, `$6`/`$7`
 /// arrival bounds, `$8` operators, `$9`/`$10` keyset, `$11` limit, `$12`
-/// starts at, `$13` terminates at, `$14` latest departure first.
+/// starts at, `$13` terminates at, `$14` latest departure first, `$15` the
+/// keyset's day offset. Rows run in train-day order, `(day_offset,
+/// scheduled, train_uid)`, as `/public/trains/search` does: a departure
+/// after the service date's midnight (`day_offset >= 1`) comes after every
+/// departure on its own day, and a time bound is a bound on the day itself
+/// (`departAfter` is passed by any later day, `departBefore` ends the day
+/// at that time).
 const LEG_CANDIDATES_SQL: &str = r"
             SELECT main.train_uid, main.destination_crs, main.true_origin_crs, main.scheduled, main.destination_arrival, main.destination_arrival_day_offset, main.operator_atoc,
                    -- The arrival at the LEG's own destination, which is
@@ -2435,8 +2450,8 @@ const LEG_CANDIDATES_SQL: &str = r"
               AND main.origin_crs = $2
               -- Boarding at a set-down-only call is never offered.
               AND main.can_board IS NOT FALSE
-              AND ($3::time IS NULL OR main.scheduled >= $3)
-              AND ($4::time IS NULL OR main.scheduled <= $4)
+              AND ($3::time IS NULL OR main.day_offset >= 1 OR main.scheduled >= $3)
+              AND ($4::time IS NULL OR (main.day_offset = 0 AND main.scheduled <= $4))
               AND (
                     main.destination_crs = $5
                     OR EXISTS (
@@ -2483,10 +2498,13 @@ const LEG_CANDIDATES_SQL: &str = r"
               AND ($12::text IS NULL OR main.true_origin_crs = $12)
               AND ($13::text IS NULL OR main.destination_crs = $13)
               AND ($9::time IS NULL
-                   OR (NOT $14::bool AND (main.scheduled, main.train_uid) > ($9, $10))
-                   OR ($14::bool AND (main.scheduled, main.train_uid) < ($9, $10)))
-            ORDER BY (CASE WHEN $14::bool THEN main.scheduled END) DESC NULLS LAST,
-                     main.scheduled, main.train_uid
+                   OR (NOT $14::bool
+                       AND (main.day_offset, main.scheduled, main.train_uid) > ($15::int2, $9, $10))
+                   OR ($14::bool
+                       AND (main.day_offset, main.scheduled, main.train_uid) < ($15::int2, $9, $10)))
+            ORDER BY (CASE WHEN $14::bool THEN main.day_offset END) DESC NULLS LAST,
+                     (CASE WHEN $14::bool THEN main.scheduled END) DESC NULLS LAST,
+                     main.day_offset, main.scheduled, main.train_uid
             LIMIT $11
             ";
 

@@ -3437,6 +3437,15 @@ fn leg_candidate_json(
         // e.g. until the next schedule publish.
         leg_public_destination_arrival: hh_mm("leg_public_destination_arrival"),
         leg_working_destination_arrival: hh_mm("leg_destination_arrival"),
+        day_offset: crate::render::public_else_working(
+            row,
+            "public_departure",
+            "scheduled",
+            row.get("day_offset")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        )
+        .1,
         service: crate::data::schedule_services::ServiceModeFields::default(),
     }
 }
@@ -3488,6 +3497,11 @@ pub(crate) struct LegCandidateRow {
     leg_destination_arrival_day_offset: u64,
     leg_public_destination_arrival: Option<String>,
     leg_working_destination_arrival: Option<String>,
+    /// Days after the service date's midnight at which `scheduled` falls
+    /// (additive, 2026-12-11): `1` for a departure after midnight that is
+    /// still the same train day, `0` otherwise. Rows come in train-day
+    /// order, so the after-midnight ones are last.
+    day_offset: u64,
     #[serde(flatten)]
     service: crate::data::schedule_services::ServiceModeFields,
 }
@@ -5630,6 +5644,153 @@ mod db_tests {
         assert!(body.get("earlier").is_none(), "a past day: {body:?}");
 
         cleanup_user(&pool, "TEST-ROUTE-CANDIDATES-EARLIER").await;
+    }
+
+    /// Candidates run in train-day order: a departure after the service
+    /// date's midnight (`dayOffset` 1) comes after every departure on its own
+    /// day, a later page carries on into it, and a time bound is a bound on
+    /// the day itself.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api \
+                get_leg_candidates_run_past_midnight -- --ignored --test-threads=1`"]
+    async fn get_leg_candidates_run_past_midnight_in_train_day_order() {
+        let pool = connect().await;
+        let _trains = crate::test_support::fixture_trains_cleanup(&pool).await;
+        let token = seed_session(&pool, "TEST-ROUTE-CANDIDATES-MIDNIGHT").await;
+        let router = test_router(test_app(pool.clone()));
+        let service_date =
+            chrono::NaiveDate::from_ymd_opt(2099, 6, 12).expect("valid fixture date");
+        let _day = fixture_day_cleanup(&pool, service_date).await;
+        let _now = crate::routes::pin_london_now_for_tests(
+            (service_date - chrono::Duration::days(1))
+                .and_hms_opt(12, 0, 0)
+                .expect("valid time")
+                .and_utc(),
+        );
+
+        let hm = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).expect("valid time");
+        // (uid, departs WAT, day offset, arrives RDG, its day offset): one
+        // at 00:20 on the day itself (sorts first), two late that evening,
+        // and three after midnight (00:10, 03:30 and 04:30).
+        let trains = [
+            ("MID0020", hm(0, 20), 0, hm(0, 50), 0),
+            ("MID2330", hm(23, 30), 0, hm(23, 59), 0),
+            ("MID2350", hm(23, 50), 0, hm(0, 20), 1),
+            ("MID0010", hm(0, 10), 1, hm(0, 40), 1),
+            ("MID0330", hm(3, 30), 1, hm(4, 0), 1),
+            ("MID0430", hm(4, 30), 1, hm(5, 0), 1),
+        ];
+        let mut rows = Vec::new();
+        for (uid, departs, offset, arrives, arrives_offset) in trains {
+            for (origin, scheduled, day_offset) in
+                [("WAT", departs, offset), ("RDG", arrives, arrives_offset)]
+            {
+                rows.push(crate::data::queries::ScheduleDestinationDeparturesRow {
+                    service_date,
+                    destination_crs: "RDG".to_string(),
+                    scheduled,
+                    day_offset,
+                    train_uid: uid.to_string(),
+                    origin_crs: origin.to_string(),
+                    true_origin_crs: Some("WAT".to_string()),
+                    calling_point_arrival: None,
+                    destination_arrival: Some(arrives),
+                    destination_arrival_day_offset: arrives_offset,
+                    operator_atoc: Some("SW".to_string()),
+                    headcode: None,
+                    rsid: None,
+                    ..Default::default()
+                });
+            }
+        }
+        crate::data::queries::upsert_schedule_destination_departures(&pool, &rows)
+            .await
+            .expect("seed fixture schedule_destination_departures rows");
+
+        let (status, created) = post_json(
+            router.clone(),
+            "/Journeys".to_string(),
+            Some(&token),
+            serde_json::json!({
+                "leg": {
+                    "mode": "window",
+                    "originCrs": "WAT",
+                    "destinationCrs": "RDG",
+                    "serviceDate": service_date.to_string(),
+                    "departWindow": { "after": "23:00:00", "before": null }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "create: {created:?}");
+        let journey_id = created["journeyId"].as_i64().expect("journeyId present");
+        let leg_id = created["legId"].as_i64().expect("legId present");
+        let uids = |rows: &Value| -> Vec<String> {
+            rows.as_array()
+                .expect("an array of candidates")
+                .iter()
+                .map(|r| r["uid"].as_str().expect("uid present").to_string())
+                .collect()
+        };
+        let candidates = |query: &str| {
+            let router = router.clone();
+            let uri = format!("/Journeys/{journey_id}/legs/{leg_id}/candidates{query}");
+            let token = token.clone();
+            async move { request(router, uri, Some(&token)).await }
+        };
+
+        // From 23:00 with no end: the evening, then the small hours in
+        // order, each marked with its day offset. The 00:20 train of the
+        // day itself is before the window, not after it.
+        let (status, body) = candidates("").await;
+        assert_eq!(status, StatusCode::OK, "plain: {body:?}");
+        assert_eq!(
+            uids(&body["results"]),
+            ["MID2330", "MID2350", "MID0010", "MID0330", "MID0430"]
+        );
+        let offsets: Vec<u64> = body["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .map(|r| r["dayOffset"].as_u64().expect("dayOffset"))
+            .collect();
+        assert_eq!(offsets, [0, 0, 1, 1, 1]);
+
+        // Paging crosses midnight without repeating or dropping a train.
+        let mut seen = Vec::new();
+        let mut query = "?limit=2".to_string();
+        loop {
+            let (status, page) = candidates(&query).await;
+            assert_eq!(status, StatusCode::OK, "page: {page:?}");
+            seen.extend(uids(&page["results"]));
+            match page["nextCursor"].as_str() {
+                Some(cursor) => query = format!("?limit=2&after={cursor}"),
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            ["MID2330", "MID2350", "MID0010", "MID0330", "MID0430"]
+        );
+
+        // An end time bounds the day itself: it never reaches past midnight.
+        let (_, body) = candidates(
+            "?origin=WAT&destination=RDG&serviceDate=2099-06-12&departAfter=23:00&departBefore=23:59",
+        )
+        .await;
+        assert_eq!(uids(&body["results"]), ["MID2330", "MID2350"]);
+
+        // A start time bounds the day's own clock only: 00:30 has passed
+        // for MID0020, but never hides a train after the day's midnight.
+        let (_, body) =
+            candidates("?origin=WAT&destination=RDG&serviceDate=2099-06-12&departAfter=00:30")
+                .await;
+        assert_eq!(
+            uids(&body["results"]),
+            ["MID2330", "MID2350", "MID0010", "MID0330", "MID0430"]
+        );
+
+        cleanup_user(&pool, "TEST-ROUTE-CANDIDATES-MIDNIGHT").await;
     }
 
     /// `?earlier=N` after another leg: only trains that leave once the
