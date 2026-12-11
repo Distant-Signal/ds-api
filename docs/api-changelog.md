@@ -3,6 +3,17 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-11: station board `inbound` platforms can come from Darwin's live links (DS-914)
+
+No new fields, values or breaking change. Behind `STATION_BOARD_DARWIN_TURNAROUND`
+(default `off`; `shadow` only counts): a `likely` platform with `platformBasis`
+`inbound` may now rest on Darwin's own next-working association, so more
+unannounced departures get a predicted platform (the unit's arrival platform),
+and a unit arriving at a different platform from the timetable's is followed.
+Same labelling as before: `likely`, never `confirmed`, and a platform Darwin
+hides is never shown. Clients need nothing; keep labelling `likely` as a
+prediction.
+
 ## 2026-12-04: `/Trips/plan` default `maxChanges` raised from 4 to 8, and configurable (DS-638)
 
 No new fields and no breaking change. Behaviour only: with `results=options`,

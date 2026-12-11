@@ -176,6 +176,10 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
                     .to_string(),
             ),
         )
+        .env(
+            data::station_board::DARWIN_TURNAROUND_ENV,
+            Some(data::station_board::DarwinTurnaround::default().as_str()),
+        )
         .env(data::planner_snapshot::ENABLED_ENV, None)
         .env(data::planner_snapshot::MAX_AGE_ENV, None)
         .env(data::planner_snapshot::SPLIT_VERSION_ENV, None)
@@ -373,10 +377,12 @@ async fn server_main() -> anyhow::Result<()> {
     tracing::info!(
         enabled = station_board.enabled,
         no_booked_platform_crs = ?station_board.no_booked_platform_crs,
+        darwin_turnaround = station_board.darwin_turnaround.as_str(),
         weak_prediction_operators = ?station_board.confidence.weak_operators,
         weak_prediction_crs = ?station_board.confidence.weak_crs,
-        "public station board ({}, {}, {}, {})",
+        "public station board ({}, {}, {}, {}, {})",
         data::station_board::ENABLED_ENV,
+        data::station_board::DARWIN_TURNAROUND_ENV,
         data::station_board::NO_BOOKED_PLATFORM_CRS_ENV,
         data::station_board_confidence::WEAK_OPERATORS_ENV,
         data::station_board_confidence::WEAK_CRS_ENV
@@ -1552,6 +1558,15 @@ mod run_startup_tests {
             json["env"][env]["default"],
             super::data::trip_planning_itinerary::DEFAULT_MAX_CHANGES.to_string()
         );
+    }
+
+    /// The Darwin turnaround switch is listed, off (DS-914).
+    #[test]
+    fn the_darwin_turnaround_switch_is_listed_off() {
+        let json = super::config_defaults().to_json();
+        let env = super::data::station_board::DARWIN_TURNAROUND_ENV;
+        assert_eq!(env, "STATION_BOARD_DARWIN_TURNAROUND");
+        assert_eq!(json["env"][env]["default"], "off");
     }
 
     #[test]

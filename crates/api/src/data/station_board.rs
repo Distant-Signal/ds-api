@@ -15,7 +15,9 @@
 //!    call: `expected`.
 //! 4. A prediction from independent data, `likely`, always labelled by
 //!    `platformBasis`: `inbound` (the platform the working that forms this
-//!    service arrives at, [`inbound_platforms`]), else `booked` (the CIF
+//!    service arrives at, [`inbound_platforms`]; the link is the timetable's
+//!    inferred turnaround, or with [`DarwinTurnaround::On`] Darwin's live
+//!    next-working association first), else `booked` (the CIF
 //!    platform) where Darwin hides this call's platform or the station is
 //!    in [`Settings::no_booked_platform_crs`].
 //! 5. The CIF booked platform, `booked`.
@@ -61,6 +63,48 @@ pub const NO_BOOKED_PLATFORM_CRS_ENV: &str = "STATION_BOARD_NO_BOOKED_PLATFORM_C
 /// was the six London termini, where the booked platform was withheld.)
 pub const DEFAULT_NO_BOOKED_PLATFORM_CRS: [&str; 0] = [];
 
+/// Where the working that forms a service comes from
+/// ([`DarwinTurnaround`]; chart `api.stationBoard.darwinTurnaround`).
+pub const DARWIN_TURNAROUND_ENV: &str = "STATION_BOARD_DARWIN_TURNAROUND";
+
+/// Whether the inbound working (the `inbound` platform basis) comes from
+/// Darwin's live next-working (NP) associations as well as the timetable's
+/// inferred `schedule_turnarounds`. Default `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DarwinTurnaround {
+    /// Only `schedule_turnarounds` (the behaviour before DS-914).
+    #[default]
+    Off,
+    /// Serve the `off` result, but also work out the `on` one and count
+    /// how they differ ([`SHADOW_METRIC`]), to compare before enabling.
+    Shadow,
+    /// A live Darwin NP link replaces the timetable's for that service and
+    /// adds one where the timetable has none.
+    On,
+}
+
+impl DarwinTurnaround {
+    /// `off`, `shadow` or `on` (any case); blank is `off`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "off" => Ok(Self::Off),
+            "shadow" => Ok(Self::Shadow),
+            "on" => Ok(Self::On),
+            other => bail!("{DARWIN_TURNAROUND_ENV}: {other:?} is not off, shadow or on"),
+        }
+    }
+
+    /// The setting's value as the chart writes it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::On => "on",
+        }
+    }
+}
+
 /// How old a station's LDBWS board may be and still name a platform.
 pub const LDBWS_MAX_AGE_MINUTES: i64 = 10;
 
@@ -71,6 +115,8 @@ pub struct Settings {
     pub no_booked_platform_crs: BTreeSet<String>,
     /// What makes a `likely` platform `weak` (`platformConfidence`).
     pub confidence: ConfidenceSettings,
+    /// [`DARWIN_TURNAROUND_ENV`].
+    pub darwin_turnaround: DarwinTurnaround,
 }
 
 impl Default for Settings {
@@ -82,6 +128,7 @@ impl Default for Settings {
                 .map(|crs| (*crs).to_string())
                 .collect(),
             confidence: ConfidenceSettings::default(),
+            darwin_turnaround: DarwinTurnaround::Off,
         }
     }
 }
@@ -102,6 +149,10 @@ impl Settings {
             enabled,
             no_booked_platform_crs,
             confidence: ConfidenceSettings::from_env()?,
+            darwin_turnaround: match std::env::var(DARWIN_TURNAROUND_ENV) {
+                Err(_) => DarwinTurnaround::Off,
+                Ok(raw) => DarwinTurnaround::parse(&raw)?,
+            },
         })
     }
 
@@ -738,18 +789,59 @@ pub async fn inbound_platforms(
     crs: &str,
     trains: &[(String, NaiveDate)],
     tiplocs: &[String],
+    mode: DarwinTurnaround,
 ) -> Result<HashMap<(String, NaiveDate), String>> {
     if trains.is_empty() || tiplocs.is_empty() {
         return Ok(HashMap::new());
     }
     let uids: Vec<&str> = trains.iter().map(|(uid, _)| uid.as_str()).collect();
     let dates: Vec<NaiveDate> = trains.iter().map(|(_, date)| *date).collect();
-    let turnarounds: Vec<Turnaround> = sqlx::query_as(TURNAROUND_SQL)
+    let timetable: Vec<Turnaround> = sqlx::query_as(TURNAROUND_SQL)
         .bind(&uids)
         .bind(&dates)
         .bind(tiplocs)
         .fetch_all(pool)
         .await?;
+    if mode == DarwinTurnaround::Off {
+        return platforms_for(pool, groups, crs, &timetable, tiplocs).await;
+    }
+    let live: Vec<Turnaround> = sqlx::query_as(DARWIN_TURNAROUND_SQL)
+        .bind(&uids)
+        .bind(&dates)
+        .bind(tiplocs)
+        .fetch_all(pool)
+        .await?;
+    let merged = merge_turnarounds(&timetable, live);
+    if mode == DarwinTurnaround::On {
+        return platforms_for(pool, groups, crs, &merged, tiplocs).await;
+    }
+    // Shadow: serve the timetable's, count how the live links differ.
+    let served = platforms_for(pool, groups, crs, &timetable, tiplocs).await?;
+    let shadow = platforms_for(pool, groups, crs, &merged, tiplocs).await?;
+    let outcomes = shadow_outcomes(&served, &shadow);
+    outcomes.record();
+    if outcomes.differ > 0 || outcomes.gained > 0 || outcomes.lost > 0 {
+        tracing::info!(
+            station = crs,
+            agree = outcomes.agree,
+            differ = outcomes.differ,
+            gained = outcomes.gained,
+            lost = outcomes.lost,
+            "station board: the Darwin turnaround would change the inbound platforms"
+        );
+    }
+    Ok(served)
+}
+
+/// The inbound platforms of `turnarounds` ([`inbound_platforms`]'s two
+/// reads after the links): Darwin's arrival platform, else TRUST's.
+async fn platforms_for(
+    pool: &PgPool,
+    groups: &StationGroups,
+    crs: &str,
+    turnarounds: &[Turnaround],
+    tiplocs: &[String],
+) -> Result<HashMap<(String, NaiveDate), String>> {
     if turnarounds.is_empty() {
         return Ok(HashMap::new());
     }
@@ -762,7 +854,7 @@ pub async fn inbound_platforms(
     let darwin = darwin_calls_at(pool, &previous, tiplocs).await?;
     let mut out = HashMap::new();
     let mut ask_trust: Vec<(String, NaiveDate)> = Vec::new();
-    for t in &turnarounds {
+    for t in turnarounds {
         let calls = darwin
             .get(&(t.prev_uid.clone(), t.prev_service_date))
             .map_or(&[][..], Vec::as_slice);
@@ -782,6 +874,93 @@ pub async fn inbound_platforms(
         }
     }
     Ok(out)
+}
+
+/// A live Darwin NP (next working) link for each train that has one at the
+/// station: the same link `darwin_previous_workings` (ds-core) holds, read
+/// by the train's own key so it is an index lookup, not a scan of the view.
+/// A train with several live links takes the newest message's.
+pub const DARWIN_TURNAROUND_SQL: &str = "\
+SELECT DISTINCT ON (nxt.uid, nxt.ssd) \
+       nxt.uid, nxt.ssd AS service_date, prv.uid AS prev_uid, \
+       prv.ssd AS prev_service_date, a.tiploc AS origin_tiploc \
+FROM UNNEST($1::text[], $2::date[]) AS k(uid, ssd) \
+JOIN darwin_services nxt ON nxt.uid = k.uid AND nxt.ssd = k.ssd AND NOT nxt.is_deleted \
+JOIN darwin_associations a ON a.assoc_rid = nxt.rid \
+     AND a.category = 'NP' AND NOT a.is_cancelled AND NOT a.is_deleted \
+     AND a.main_wta IS NOT NULL AND a.assoc_wtd IS NOT NULL \
+     AND a.tiploc = ANY($3::text[]) \
+JOIN darwin_services prv ON prv.rid = a.main_rid \
+ORDER BY nxt.uid, nxt.ssd, a.message_ts DESC";
+
+/// The links to read the inbound platforms from: each live Darwin link
+/// replaces the timetable's for its train, and trains with no live link keep
+/// the timetable's. A Darwin NP link is the railway's own current word on
+/// which unit forms the service, so it wins over the inference.
+#[must_use]
+pub fn merge_turnarounds(timetable: &[Turnaround], live: Vec<Turnaround>) -> Vec<Turnaround> {
+    let replaced: std::collections::HashSet<(&str, NaiveDate)> = live
+        .iter()
+        .map(|t| (t.uid.as_str(), t.service_date))
+        .collect();
+    let mut out: Vec<Turnaround> = timetable
+        .iter()
+        .filter(|t| !replaced.contains(&(t.uid.as_str(), t.service_date)))
+        .cloned()
+        .collect();
+    out.extend(live);
+    out
+}
+
+/// How the shadow's inbound platforms compare with the served ones, by train.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShadowOutcomes {
+    /// Both name the same platform.
+    pub agree: u64,
+    /// Both name a platform, and they differ.
+    pub differ: u64,
+    /// Only the shadow names one (a prediction that would appear).
+    pub gained: u64,
+    /// Only the served one names one (a prediction that would go).
+    pub lost: u64,
+}
+
+/// Counts how `shadow` differs from `served`.
+#[must_use]
+fn shadow_outcomes(
+    served: &HashMap<(String, NaiveDate), String>,
+    shadow: &HashMap<(String, NaiveDate), String>,
+) -> ShadowOutcomes {
+    let mut out = ShadowOutcomes::default();
+    for (key, platform) in served {
+        match shadow.get(key) {
+            Some(other) if other.eq_ignore_ascii_case(platform) => out.agree += 1,
+            Some(_) => out.differ += 1,
+            None => out.lost += 1,
+        }
+    }
+    out.gained = shadow.keys().filter(|k| !served.contains_key(*k)).count() as u64;
+    out
+}
+
+/// The shadow's counter, by `outcome` (`agree`, `differ`, `gained`, `lost`).
+pub const SHADOW_METRIC: &str = "station_board_darwin_turnaround_shadow_total";
+
+impl ShadowOutcomes {
+    /// Adds this board's counts to [`SHADOW_METRIC`].
+    pub fn record(&self) {
+        for (outcome, n) in [
+            ("agree", self.agree),
+            ("differ", self.differ),
+            ("gained", self.gained),
+            ("lost", self.lost),
+        ] {
+            if n > 0 {
+                metrics::counter!(ds_runtime::metrics::metric_name(SHADOW_METRIC), "outcome" => outcome)
+                    .increment(n);
+            }
+        }
+    }
 }
 
 /// The calling pattern of each train, in stopping order, for the loop
@@ -1494,6 +1673,86 @@ mod tests {
         };
         assert!(listed.no_booked_platform(" PAD "));
         assert!(!listed.no_booked_platform("RDG"));
+    }
+
+    #[test]
+    fn the_darwin_turnaround_switch_is_off_by_default_and_rejects_typos() {
+        assert_eq!(Settings::default().darwin_turnaround, DarwinTurnaround::Off);
+        assert_eq!(DarwinTurnaround::parse("").unwrap(), DarwinTurnaround::Off);
+        assert_eq!(
+            DarwinTurnaround::parse("off").unwrap(),
+            DarwinTurnaround::Off
+        );
+        assert_eq!(
+            DarwinTurnaround::parse(" Shadow ").unwrap(),
+            DarwinTurnaround::Shadow
+        );
+        assert_eq!(DarwinTurnaround::parse("ON").unwrap(), DarwinTurnaround::On);
+        assert!(DarwinTurnaround::parse("true").is_err());
+        for mode in [
+            DarwinTurnaround::Off,
+            DarwinTurnaround::Shadow,
+            DarwinTurnaround::On,
+        ] {
+            assert_eq!(DarwinTurnaround::parse(mode.as_str()).unwrap(), mode);
+        }
+    }
+
+    fn link(uid: &str, prev: &str) -> Turnaround {
+        let date = NaiveDate::from_ymd_opt(2099, 11, 4).unwrap();
+        Turnaround {
+            uid: uid.to_string(),
+            service_date: date,
+            prev_uid: prev.to_string(),
+            prev_service_date: date,
+            origin_tiploc: "EUSTON".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_live_link_replaces_the_timetables_and_adds_where_it_has_none() {
+        let timetable = [link("A", "A0"), link("B", "B0")];
+        let merged = merge_turnarounds(&timetable, vec![link("B", "B1"), link("C", "C1")]);
+        let pairs: BTreeSet<(String, String)> = merged
+            .iter()
+            .map(|t| (t.uid.clone(), t.prev_uid.clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            BTreeSet::from([
+                ("A".to_string(), "A0".to_string()),
+                ("B".to_string(), "B1".to_string()),
+                ("C".to_string(), "C1".to_string()),
+            ])
+        );
+        // No live links: the timetable's, unchanged.
+        assert_eq!(merge_turnarounds(&timetable, Vec::new()).len(), 2);
+    }
+
+    #[test]
+    fn the_shadow_counts_agreement_difference_gain_and_loss() {
+        let date = NaiveDate::from_ymd_opt(2099, 11, 4).unwrap();
+        let map = |rows: &[(&str, &str)]| -> HashMap<(String, NaiveDate), String> {
+            rows.iter()
+                .map(|(uid, p)| (((*uid).to_string(), date), (*p).to_string()))
+                .collect()
+        };
+        let served = map(&[("A", "4"), ("B", "5"), ("D", "7")]);
+        let shadow = map(&[("A", "4"), ("B", "9"), ("C", "2")]);
+        assert_eq!(
+            shadow_outcomes(&served, &shadow),
+            ShadowOutcomes {
+                agree: 1,
+                differ: 1,
+                gained: 1,
+                lost: 1,
+            }
+        );
+        // Case alone is not a difference.
+        assert_eq!(
+            shadow_outcomes(&map(&[("A", "4a")]), &map(&[("A", "4A")])).agree,
+            1
+        );
     }
 
     #[test]
