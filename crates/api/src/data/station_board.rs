@@ -44,6 +44,7 @@ use crate::data::platform_confirmation::{
     EARLY_ARRIVAL_SLACK, LATE_ARRIVAL_LIMIT, PreviousWorkingArrival, previous_working_arrivals,
 };
 use crate::data::station_board_confidence::ConfidenceSettings;
+use crate::data::station_board_live::LiveNoteSettings;
 use crate::data::station_tiploc_aliases;
 use anyhow::{Result, bail};
 use chrono::{NaiveDate, NaiveTime, Timelike};
@@ -117,6 +118,8 @@ pub struct Settings {
     pub confidence: ConfidenceSettings,
     /// [`DARWIN_TURNAROUND_ENV`].
     pub darwin_turnaround: DarwinTurnaround,
+    /// The stale-Darwin note (`liveDataAvailable`), off by default.
+    pub live_note: LiveNoteSettings,
 }
 
 impl Default for Settings {
@@ -129,6 +132,7 @@ impl Default for Settings {
                 .collect(),
             confidence: ConfidenceSettings::default(),
             darwin_turnaround: DarwinTurnaround::Off,
+            live_note: LiveNoteSettings::default(),
         }
     }
 }
@@ -153,6 +157,7 @@ impl Settings {
                 Err(_) => DarwinTurnaround::Off,
                 Ok(raw) => DarwinTurnaround::parse(&raw)?,
             },
+            live_note: LiveNoteSettings::from_env()?,
         })
     }
 
