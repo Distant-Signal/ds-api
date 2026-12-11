@@ -626,6 +626,32 @@ GET reads are unclassified by the rate limiter, and this route adds no tier.
 What caps abuse is the cache (`s-maxage=20`, so a shared cache serves each
 distinct URL once per 20 s), `limit` at 30 and the cheap queries above.
 
+## Live data note
+
+When the Darwin Push Port feed stalls, every row falls back to `booked` and a
+stalled feed looks like quiet trains. With `STATION_BOARD_LIVE_STALE_NOTE` on,
+the response says so:
+
+- `liveDataAvailable` (boolean, always present): `false` when the Darwin
+  freshness marker (`ingest_freshness`, source `darwin-pushport`, `fetched_at`:
+  the newest Darwin message time, clamped by the writer to its clock plus two
+  minutes) is older than `STATION_BOARD_LIVE_STALE_SECS` (900). While the
+  clock is inside the quiet window (`STATION_BOARD_LIVE_QUIET_WINDOW`, default
+  02:00-03:00 UTC, the feed's normal nightly gap of about 02:08 to 02:48) the
+  limit is `STATION_BOARD_LIVE_QUIET_STALE_SECS` (5400) instead.
+- `liveDataAsOf` (RFC 3339 UTC, optional): the marker time, so a client can
+  say "last live update at HH:MM". Absent with the note off and when there is
+  no marker.
+- A missing marker (Darwin never reported) is unavailable, but only with the
+  note on.
+- With the note off, `liveDataAvailable` is always `true` and `liveDataAsOf`
+  absent, and the marker is not read.
+
+No row's status, times or platform changes. The marker is one primary-key read
+of `ingest_freshness` per board built (not cached: the board itself is cached
+at the edge for 20 s and the read is a single-row index lookup). The
+`api` role already has `SELECT` on `ingest_freshness`.
+
 ## Operating it
 
 | Setting | Default | |
@@ -634,9 +660,13 @@ distinct URL once per 20 s), `limit` at 30 and the cheap queries above.
 | `STATION_BOARD_DARWIN_TURNAROUND` | `off` | `off`, `shadow` or `on` (DS-914). Where the `inbound` working comes from (see "The unit that forms a service"). `off`: only the timetable's `schedule_turnarounds`. `shadow`: serve `off`'s answer, and count how `on` would differ in `station_board_darwin_turnaround_shadow_total{outcome=agree\|differ\|gained\|lost}` (one info log line per board where it would change anything). `on`: Darwin's live next-working link wins. Anything else stops the api at startup. |
 | `STATION_BOARD_WEAK_PREDICTION_OPERATORS` | `CH,GC,GR,GW,LM,SW,VT` | Comma-separated 2-character ATOC codes whose `booked` predictions are `platformConfidence` `weak` (above). Unset is the default; set and blank means none; a malformed code stops the api at startup. |
 | `STATION_BOARD_WEAK_PREDICTION_CRS` | `EUS,KGX,MYB,PAD,STP,VIC` | Comma-separated 3-letter CRS codes where `booked` predictions are `weak`, with the same rules. |
+| `STATION_BOARD_LIVE_STALE_NOTE` | `false` | Turns on `liveDataAvailable` / `liveDataAsOf` (see "Live data note"). Off: always `true`, no `liveDataAsOf`, and the marker is not read. |
+| `STATION_BOARD_LIVE_STALE_SECS` | `900` | Seconds of Darwin silence after which live times are unavailable. A positive whole number; anything else stops the api at startup. |
+| `STATION_BOARD_LIVE_QUIET_WINDOW` | `02:00-03:00` | The nightly quiet window, `HH:MM-HH:MM` UTC (start inclusive, end exclusive, may wrap midnight). |
+| `STATION_BOARD_LIVE_QUIET_STALE_SECS` | `5400` | The longer silence tolerated while inside the quiet window. |
 | `STATION_BOARD_NO_BOOKED_PLATFORM_CRS` | empty | Comma-separated 3-letter CRS codes whose booked platform is shown only as `likely` (basis `booked`), never as `booked`; set and blank means none; a bad code stops the api at startup. It defaulted to `VIC,EUS,PAD,KGX,MYB,STP` (booked platform withheld) until the owner decision above; kept for emergency use. |
 
-All four are in `--print-config-defaults`. The chart values (ds-deploy) are a later
+All of them are in `--print-config-defaults`. The chart values (ds-deploy) are a later
 change, after the image that reads them.
 
 **Rollback**: set `STATION_BOARD_ENABLED=false` (or unset it) and restart the

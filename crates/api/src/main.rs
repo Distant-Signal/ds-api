@@ -272,6 +272,19 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
             data::station_board::NO_BOOKED_PLATFORM_CRS_ENV,
             Some(&data::station_board::DEFAULT_NO_BOOKED_PLATFORM_CRS.join(",")),
         )
+        .env(data::station_board_live::NOTE_ENV, Some("false"))
+        .env(
+            data::station_board_live::STALE_SECS_ENV,
+            Some(&data::station_board_live::DEFAULT_STALE_SECS.to_string()),
+        )
+        .env(
+            data::station_board_live::QUIET_WINDOW_ENV,
+            Some(data::station_board_live::DEFAULT_QUIET_WINDOW),
+        )
+        .env(
+            data::station_board_live::QUIET_STALE_SECS_ENV,
+            Some(&data::station_board_live::DEFAULT_QUIET_STALE_SECS.to_string()),
+        )
         .env(
             data::station_board_confidence::WEAK_OPERATORS_ENV,
             Some(&data::station_board_confidence::DEFAULT_WEAK_OPERATORS.join(",")),
@@ -380,12 +393,14 @@ async fn server_main() -> anyhow::Result<()> {
         darwin_turnaround = station_board.darwin_turnaround.as_str(),
         weak_prediction_operators = ?station_board.confidence.weak_operators,
         weak_prediction_crs = ?station_board.confidence.weak_crs,
-        "public station board ({}, {}, {}, {}, {})",
+        live_stale_note = station_board.live_note.enabled,
+        "public station board ({}, {}, {}, {}, {}, {})",
         data::station_board::ENABLED_ENV,
         data::station_board::DARWIN_TURNAROUND_ENV,
         data::station_board::NO_BOOKED_PLATFORM_CRS_ENV,
         data::station_board_confidence::WEAK_OPERATORS_ENV,
-        data::station_board_confidence::WEAK_CRS_ENV
+        data::station_board_confidence::WEAK_CRS_ENV,
+        data::station_board_live::NOTE_ENV
     );
 
     let calendar_feed = data::calendar_feed::init_from_env();
@@ -1567,6 +1582,22 @@ mod run_startup_tests {
         let env = super::data::station_board::DARWIN_TURNAROUND_ENV;
         assert_eq!(env, "STATION_BOARD_DARWIN_TURNAROUND");
         assert_eq!(json["env"][env]["default"], "off");
+    }
+
+    /// The stale-Darwin note's switch and limits are listed with the code
+    /// defaults (the switch off).
+    #[test]
+    fn the_station_board_live_note_settings_are_listed_with_their_defaults() {
+        use super::data::station_board_live as live;
+        let json = super::config_defaults().to_json();
+        for (env, default) in [
+            (live::NOTE_ENV, "false"),
+            (live::STALE_SECS_ENV, "900"),
+            (live::QUIET_WINDOW_ENV, "02:00-03:00"),
+            (live::QUIET_STALE_SECS_ENV, "5400"),
+        ] {
+            assert_eq!(json["env"][env]["default"], default, "{env}");
+        }
     }
 
     #[test]
