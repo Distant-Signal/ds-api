@@ -796,6 +796,13 @@
             ],
             "description": "The journey's currently-active unlisted share link, if any --\n`Some` only when `is_owner` is `true` (see `build_journey_detail_response`).\nA non-owner (a fellow group member, or a visitor who reached this\njourney via the share link itself) never sees a live, usable token\nthis way -- design doc §4."
           },
+          "sharedWithGroups": {
+            "description": "The groups this journey is shared into, alphabetically: the owner's\nown view, so the share menu can show where it already is and offer\nto stop. Empty for everyone but the owner (a fellow group member\nmust not learn which OTHER groups the owner shared it into), for a\nshare-link visitor and for a delegated caller, and only ever lists\ngroups the owner is a member of. Additive (2026-12-11).",
+            "items": {
+              "$ref": "#/components/schemas/LineGroupRef"
+            },
+            "type": "array"
+          },
           "sourceTemplateId": {
             "description": "The regular journey (`journey_templates.id`) this journey was made\nfrom: the page links to it and offers \"Skip\". Owner only; `null`\nfor anyone else, when it wasn't made from one, or when that was\ndeleted. Additive (2026-11-06).",
             "format": "int64",
@@ -836,6 +843,7 @@
           "isOwner",
           "revisionCount",
           "disrupted",
+          "sharedWithGroups",
           "canFollow"
         ],
         "type": "object"
@@ -2502,6 +2510,22 @@
           "state",
           "calls",
           "notices"
+        ],
+        "type": "object"
+      },
+      "LineGroupRef": {
+        "description": "A group a custom line is shared into, as the line's OWNER sees it on\ntheir own edit page (\"Shared with: Family, Commute Buddies\").",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
         ],
         "type": "object"
       },

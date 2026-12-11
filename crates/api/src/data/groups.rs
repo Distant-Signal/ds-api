@@ -3549,7 +3549,7 @@ pub async fn list_shared_custom_lines_for_user(
 
 /// A group a custom line is shared into, as the line's OWNER sees it on
 /// their own edit page ("Shared with: Family, Commute Buddies").
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LineGroupRef {
     pub id: String,
@@ -3592,6 +3592,42 @@ pub async fn groups_shared_with_line(
          ORDER BY g.name, g.id",
     )
     .bind(line_id)
+    .bind(caller_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name)| LineGroupRef { id, name })
+        .collect())
+}
+
+/// Every group `journey_id` is currently shared into that `caller_id` is
+/// still a member of, alphabetically -- **empty unless `caller_id` owns the
+/// journey.**
+///
+/// Same rule as [`groups_shared_with_line`], and for the same reason: the
+/// owner-only check is in the query, not only in the route. The member
+/// join keeps the list to groups the caller can name and unshare through
+/// (`DELETE /groups/{id}/journeys/{journeyId}` needs membership), so it
+/// never describes a group the caller is not in. Leaving a group already
+/// removes the caller's own shares ([`remove_member`]'s cleanup), so in
+/// practice the join drops nothing.
+pub async fn groups_journey_shared_with(
+    pool: &PgPool,
+    journey_id: i64,
+    caller_id: &str,
+) -> Result<Vec<LineGroupRef>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT g.id, g.name FROM group_journeys gj \
+         JOIN groups g ON g.id = gj.group_id \
+         JOIN group_members gm ON gm.group_id = gj.group_id AND gm.user_id = $2 \
+         WHERE gj.journey_id = $1 \
+           AND EXISTS ( \
+             SELECT 1 FROM journeys j WHERE j.id = gj.journey_id AND j.user_id = $2 \
+           ) \
+         ORDER BY g.name, g.id",
+    )
+    .bind(journey_id)
     .bind(caller_id)
     .fetch_all(pool)
     .await?;
@@ -7718,6 +7754,114 @@ mod db_tests {
             &["TEST-GRANT-LIST-OWNER", "TEST-GRANT-LIST-MEMBER"],
         )
         .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p api \
+                groups_journey_shared_with_is_owner_only_and_member_scoped -- --ignored \
+                --test-threads=1`"]
+    async fn groups_journey_shared_with_is_owner_only_and_member_scoped() {
+        let owner = "TEST-JOURNEY-SHARED-WITH-OWNER";
+        let member = "TEST-JOURNEY-SHARED-WITH-MEMBER";
+        let pool = connect().await;
+        seed_user(&pool, owner).await;
+        seed_user(&pool, member).await;
+        let group_b = create_group(&pool, "Journey Shared B", owner)
+            .await
+            .expect("create group B");
+        let group_a = create_group(&pool, "Journey Shared A", owner)
+            .await
+            .expect("create group A");
+        let unshared = create_group(&pool, "Journey Not Shared", owner)
+            .await
+            .expect("create unshared group");
+        sqlx::query(
+            "INSERT INTO group_members (group_id, user_id, role) VALUES ($1, $2, 'member')",
+        )
+        .bind(&group_a)
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("seed member");
+        let journey_id: i64 =
+            sqlx::query_scalar("INSERT INTO journeys (user_id) VALUES ($1) RETURNING id")
+                .bind(owner)
+                .fetch_one(&pool)
+                .await
+                .expect("seed journey");
+        for group in [&group_b, &group_a] {
+            assert!(
+                add_journey_to_group(&pool, group, journey_id, owner)
+                    .await
+                    .expect("share")
+            );
+        }
+        // Sharing twice is a no-op, so the list still has each group once.
+        assert!(
+            add_journey_to_group(&pool, &group_a, journey_id, owner)
+                .await
+                .expect("share again")
+        );
+
+        let names: Vec<String> = groups_journey_shared_with(&pool, journey_id, owner)
+            .await
+            .expect("owner list")
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(names, vec!["Journey Shared A", "Journey Shared B"]);
+
+        // Owner-only in the query: a fellow member of one group learns
+        // nothing, not even that group.
+        assert!(
+            groups_journey_shared_with(&pool, journey_id, member)
+                .await
+                .expect("member list")
+                .is_empty(),
+            "a fellow member must get nothing back from this query"
+        );
+
+        // Unsharing drops it from the list.
+        assert!(
+            remove_journey_from_group(&pool, &group_a, journey_id, owner, false)
+                .await
+                .expect("unshare")
+        );
+        let names: Vec<String> = groups_journey_shared_with(&pool, journey_id, owner)
+            .await
+            .expect("owner list")
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(names, vec!["Journey Shared B"]);
+
+        // A group the owner is no longer in is not listed.
+        sqlx::query("DELETE FROM group_members WHERE group_id = $1 AND user_id = $2")
+            .bind(&group_b)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .expect("owner leaves B without the share cleanup");
+        assert!(
+            groups_journey_shared_with(&pool, journey_id, owner)
+                .await
+                .expect("owner list")
+                .is_empty(),
+            "a group the owner has left must not be listed"
+        );
+
+        sqlx::query("DELETE FROM group_journeys WHERE journey_id = $1")
+            .bind(journey_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup shares");
+        sqlx::query("DELETE FROM journeys WHERE id = $1")
+            .bind(journey_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup journey");
+        cleanup_lines_groups_and_users(&pool, &[&group_a, &group_b, &unshared], &[owner, member])
+            .await;
     }
 
     /// The role predicates live in the mutating statements: a caller who

@@ -1661,6 +1661,13 @@ pub(crate) struct JourneyDetailResponse {
     /// journey via the share link itself) never sees a live, usable token
     /// this way -- design doc §4.
     share_link: Option<ShareLinkResponse>,
+    /// The groups this journey is shared into, alphabetically: the owner's
+    /// own view, so the share menu can show where it already is and offer
+    /// to stop. Empty for everyone but the owner (a fellow group member
+    /// must not learn which OTHER groups the owner shared it into), for a
+    /// share-link visitor and for a delegated caller, and only ever lists
+    /// groups the owner is a member of. Additive (2026-12-11).
+    shared_with_groups: Vec<crate::data::groups::LineGroupRef>,
     /// Set when the caller follows this journey (DS-146): who shared it and
     /// how. Session callers only; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1956,6 +1963,7 @@ async fn get_journey_inner(
     let mut response = build_journey_detail_response(app, journey_id, is_owner).await?;
     if user.is_bearer() {
         response.share_link = None;
+        response.shared_with_groups.clear();
         // The owner's own change time setting is theirs to read with their
         // session (DS-757), as `GET /preferences` withholds it from a
         // delegated caller; the judged states and times still use it.
@@ -2761,6 +2769,15 @@ async fn build_journey_detail_response(
         None
     };
 
+    // Owner only, enforced by the query too (`groups_journey_shared_with`).
+    let shared_with_groups = if is_owner {
+        crate::data::groups::groups_journey_shared_with(&app.database, journey_id, &summary.user_id)
+            .await
+            .map_err(internal_error("read the groups a journey is shared with"))?
+    } else {
+        Vec::new()
+    };
+
     // The owner's own: a group member or a share-link visitor gets none.
     let own_leave_by = if is_owner {
         crate::data::leave_by::for_journeys(&app.database, &[journey_id], &summary.user_id)
@@ -2782,6 +2799,7 @@ async fn build_journey_detail_response(
         is_owner,
         replan,
         share_link,
+        shared_with_groups,
         followed_from: None,
         can_follow: false,
         source_template_id: summary.source_template_id.filter(|_| is_owner),
@@ -8823,6 +8841,87 @@ mod db_tests {
         cleanup_group(&pool, &group_id).await;
         cleanup_user(&pool, "TEST-ROUTE-SHARE-LINK-EMBED-OWNER").await;
         cleanup_user(&pool, "TEST-ROUTE-SHARE-LINK-EMBED-MEMBER").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api \
+                get_journey_lists_the_groups_it_is_shared_with_for_the_owner_only -- --ignored \
+                --test-threads=1`"]
+    async fn get_journey_lists_the_groups_it_is_shared_with_for_the_owner_only() {
+        let pool = connect().await;
+        let _trains = crate::test_support::fixture_trains_cleanup(&pool).await;
+        let owner = "TEST-ROUTE-SHARED-WITH-OWNER";
+        let member = "TEST-ROUTE-SHARED-WITH-MEMBER";
+        let owner_token = seed_session(&pool, owner).await;
+        let member_token = seed_session(&pool, member).await;
+        let router = test_router(test_app(pool.clone()));
+
+        let (_, created) = post_json(
+            router.clone(),
+            "/Journeys".to_string(),
+            Some(&owner_token),
+            serde_json::json!({
+                "leg": { "mode": "knownTrain", "trainUid": "SHARE7", "serviceDate": "2026-09-22" }
+            }),
+        )
+        .await;
+        let journey_id = created["journeyId"].as_i64().expect("journeyId present");
+
+        let (_, body) = request(
+            router.clone(),
+            format!("/Journeys/{journey_id}"),
+            Some(&owner_token),
+        )
+        .await;
+        assert_eq!(body["sharedWithGroups"], serde_json::json!([]));
+
+        let group_id = crate::data::groups::create_group(&pool, "Shared With Test", owner)
+            .await
+            .expect("create group");
+        let other_group_id = crate::data::groups::create_group(&pool, "Not Shared Test", owner)
+            .await
+            .expect("create group");
+        sqlx::query(
+            "INSERT INTO group_members (group_id, user_id, role) VALUES ($1, $2, 'member')",
+        )
+        .bind(&group_id)
+        .bind(member)
+        .execute(&pool)
+        .await
+        .expect("seed member");
+        crate::data::groups::add_journey_to_group(&pool, &group_id, journey_id, owner)
+            .await
+            .expect("share journey");
+
+        let (status, body) = request(
+            router.clone(),
+            format!("/Journeys/{journey_id}"),
+            Some(&owner_token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "owner get journey: {body:?}");
+        assert_eq!(
+            body["sharedWithGroups"],
+            serde_json::json!([{ "id": group_id, "name": "Shared With Test" }])
+        );
+
+        let (status, body) = request(
+            router,
+            format!("/Journeys/{journey_id}"),
+            Some(&member_token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "member get journey: {body:?}");
+        assert_eq!(
+            body["sharedWithGroups"],
+            serde_json::json!([]),
+            "a group member must not learn which groups the owner shared it into"
+        );
+
+        cleanup_group(&pool, &group_id).await;
+        cleanup_group(&pool, &other_group_id).await;
+        cleanup_user(&pool, owner).await;
+        cleanup_user(&pool, member).await;
     }
 
     /// L10 (2026-09-26 review): `POST /Journeys` refuses a new journey once

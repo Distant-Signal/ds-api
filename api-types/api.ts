@@ -1610,6 +1610,15 @@ disrupted: boolean,
  */
 shareLink: ShareLinkResponse | null, 
 /**
+ * The groups this journey is shared into, alphabetically: the owner's
+ * own view, so the share menu can show where it already is and offer
+ * to stop. Empty for everyone but the owner (a fellow group member
+ * must not learn which OTHER groups the owner shared it into), for a
+ * share-link visitor and for a delegated caller, and only ever lists
+ * groups the owner is a member of. Additive (2026-12-11).
+ */
+sharedWithGroups: Array<LineGroupRef>, 
+/**
  * Set when the caller follows this journey (DS-146): who shared it and
  * how. Session callers only; absent otherwise.
  */

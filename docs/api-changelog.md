@@ -60,6 +60,21 @@ the search's service date (a future day, a train not yet running).
   `lateMinutes`; show it as a hedged "might start late", never as an
   expected time. One batched read per page (`predict_for_trains`).
 
+## 2026-12-11: `GET /Journeys/{id}` lists the groups the journey is shared into (DS-638)
+
+Additive. `JourneyDetailResponse` gains `sharedWithGroups`, an array of
+`{ id, name }` (the same `LineGroupRef` as a custom line's), alphabetical.
+
+- **Owner only.** Empty (`[]`, never absent) for a fellow group member, a
+  share-link visitor and a delegated caller, so nobody learns which other
+  groups the owner shared the journey into. It lists only groups the owner
+  is still a member of.
+- **Nothing else changed.** Sharing is still `POST /groups/{id}/journeys`
+  (idempotent, `204`) and unsharing `DELETE /groups/{id}/journeys/{journeyId}`
+  (the sharer or a group admin or owner, `204`, `404` when not shared); both
+  take the journey's `publicId`. A client can now offer only the groups not
+  in `sharedWithGroups` and an unshare for each that is.
+
 ## 2026-12-04: `/Trips/plan` default `maxChanges` raised from 4 to 8, and configurable (DS-638)
 
 No new fields and no breaking change. Behaviour only: with `results=options`,
