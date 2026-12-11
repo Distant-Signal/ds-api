@@ -689,8 +689,8 @@ mod leg_candidate_json_tests {
             for names in [&names, &HashMap::new()] {
                 let mut new =
                     serde_json::to_value(leg_candidate_json(&row, "YRK", "NCL", names)).unwrap();
-                // The service mode the route fills in after.
-                for key in ["serviceMode", "liveTracking"] {
+                // The service mode and live state the route fills in after.
+                for key in ["serviceMode", "liveTracking", "live", "predictedStart"] {
                     new.as_object_mut().unwrap().remove(key);
                 }
                 assert_eq!(new, legacy_leg_candidate_json(&row, "YRK", "NCL", names));
@@ -5970,6 +5970,13 @@ mod db_tests {
         let service_date =
             chrono::NaiveDate::from_ymd_opt(2099, 5, 23).expect("valid fixture date");
         let _day = fixture_day_cleanup(&pool, service_date).await;
+        // The day before: the traveller is planning ahead.
+        let _now = crate::routes::pin_london_now_for_tests(
+            (service_date - chrono::Duration::days(1))
+                .and_hms_opt(12, 0, 0)
+                .expect("valid time")
+                .and_utc(),
+        );
         // `train_current_state` first: its `trains_id` is `ON DELETE SET NULL`.
         let _live = crate::test_support::FixtureCleanup::new(
             &pool,
