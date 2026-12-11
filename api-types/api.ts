@@ -2458,6 +2458,24 @@ legDestinationArrival: string | null, legDestinationArrivalDayOffset: number, le
  */
 dayOffset: number, 
 /**
+ * The train's live state on the search's service date, as on
+ * `/public/trains/search` rows: its status, delay (in minutes, at its
+ * last report, not at this leg's stations) and whether it is
+ * cancelled. `null` with no live state: a future day, a train not yet
+ * running, or a failed read.
+ */
+live: LineTrainSummaryLive | null, 
+/**
+ * A predicted late start from the incoming working (DS-127), as the
+ * train view serves it: `null` unless the train has no TRUST report
+ * yet, is within three hours of departure, its previous working's
+ * delay is more than the booked turnaround absorbs, and Darwin has no
+ * forecast for this departure of its own (Darwin's supersedes it).
+ * Medium or high confidence carries `lateMinutes`; show it hedged,
+ * never as an expected time.
+ */
+predictedStart: PredictedStart | null, 
+/**
  * `null` only for a stored row without one, which `schedule-reference`
  * never writes: typed as always set.
  */

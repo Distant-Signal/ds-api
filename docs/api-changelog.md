@@ -36,6 +36,30 @@ still works).
 - No client change is required: a client that ignores `dayOffset` sees the
   after-midnight trains last.
 
+## 2026-12-11: `GET /Journeys/{id}/legs/{leg}/candidates` rows carry `live` (DS-915)
+
+Additive. Each row of `results` and `earlier` has a new `live` field, the same
+object `/public/trains/search` rows carry (`LineTrainSummaryLive`: `status`,
+`delayMinutes`, `delayProvisional`, `cancelled`, `cancelReason`,
+`lastReportedLocation`), or `null` when nothing live is known for the train on
+the search's service date (a future day, a train not yet running).
+
+- **The delay is the train's own**, as at its last report, not a forecast for
+  this leg's stations: a client that shows an expected time adds it to the
+  booked one and should call it expected.
+- **No platform or per-station times yet.** The row still has booked times
+  only; a platform and Darwin's forecast at the leg's stations are a later
+  addition.
+- A failed live read leaves `live` `null`; the list is never refused for it.
+- **`predictedStart`** (same object as the train view's, DS-127), on the same
+  rows: a late start predicted from the incoming working, `null` unless the
+  train has no TRUST report yet, is within 3 hours of departure, and the
+  previous working's delay exceeds the booked turnaround. Unlike the train
+  view it is also `null` when Darwin already forecasts this departure (its
+  forecast supersedes it). With `confidence` medium or high it has
+  `lateMinutes`; show it as a hedged "might start late", never as an
+  expected time. One batched read per page (`predict_for_trains`).
+
 ## 2026-12-04: `/Trips/plan` default `maxChanges` raised from 4 to 8, and configurable (DS-638)
 
 No new fields and no breaking change. Behaviour only: with `results=options`,

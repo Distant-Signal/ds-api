@@ -3369,6 +3369,8 @@ async fn candidate_rows(
         })
         .collect();
     annotate_candidate_modes(app, search.service_date, &mut results).await;
+    annotate_candidate_live(app, search.service_date, &mut results).await;
+    annotate_candidate_predicted_starts(app, search.service_date, &mut results).await;
     Ok(results)
 }
 
@@ -3474,6 +3476,126 @@ fn leg_candidate_json(
         )
         .1,
         service: crate::data::schedule_services::ServiceModeFields::default(),
+        live: None,
+        predicted_start: None,
+    }
+}
+
+/// Sets each candidate's `predictedStart` (DS-127) from one batched
+/// [`ds_store::trains::predicted_start::predict_for_trains`] for the page,
+/// leaving it `null` for a train whose departure Darwin already forecasts
+/// (its forecast supersedes ours, as on the train view). Best effort: a
+/// failed read is logged and predicts nothing.
+async fn annotate_candidate_predicted_starts(
+    app: &App,
+    service_date: NaiveDate,
+    results: &mut [LegCandidateRow],
+) {
+    let mut keys: Vec<(String, NaiveDate)> = results
+        .iter()
+        .filter_map(|row| row.departure.uid.clone())
+        .map(|uid| (uid, service_date))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.is_empty() {
+        return;
+    }
+    let mut predictions = match ds_store::trains::predicted_start::predict_for_trains(
+        &app.database,
+        &keys,
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(predictions) => predictions,
+        Err(err) => {
+            tracing::warn!(error = ?err, %service_date, "could not predict late starts for leg candidates");
+            return;
+        }
+    };
+    if predictions.is_empty() {
+        return;
+    }
+    // Darwin's own forecast for the departure supersedes a prediction.
+    let predicted: Vec<(String, NaiveDate)> = predictions.keys().cloned().collect();
+    let mut stations: Vec<String> = results
+        .iter()
+        .map(|row| row.departure.station_crs.clone())
+        .collect();
+    stations.sort_unstable();
+    stations.dedup();
+    let darwin = async {
+        let tiplocs = crate::data::station_board::tiplocs_for_crs(&app.database, &stations).await?;
+        crate::data::station_board::darwin_calls_at(&app.database, &predicted, &tiplocs).await
+    }
+    .await;
+    match darwin {
+        Ok(calls) => {
+            for (key, calls) in calls {
+                let forecast = calls.iter().any(|call| {
+                    let times = call.times(crate::data::station_board::BoardKind::Departures);
+                    !times.cancelled && times.expected_minute.is_some()
+                });
+                if forecast {
+                    predictions.remove(&key);
+                }
+            }
+        }
+        Err(err) => {
+            // Without Darwin's word, a prediction could contradict it: show none.
+            tracing::warn!(error = ?err, %service_date, "could not read Darwin calls for leg candidate predictions");
+            return;
+        }
+    }
+    for row in results {
+        row.predicted_start = row
+            .departure
+            .uid
+            .as_ref()
+            .and_then(|uid| predictions.get(&(uid.clone(), service_date)))
+            .cloned();
+    }
+}
+
+/// Sets each candidate's `live` from the train's live state on
+/// `service_date`, with one batched read for the page. A failed read is
+/// logged and leaves every `live` `null`, so live status never breaks the
+/// candidate list (the posture of `schedule_rows::attach_live`).
+async fn annotate_candidate_live(
+    app: &App,
+    service_date: NaiveDate,
+    results: &mut [LegCandidateRow],
+) {
+    let mut uids: Vec<String> = results
+        .iter()
+        .filter_map(|row| row.departure.uid.clone())
+        .collect();
+    uids.sort_unstable();
+    uids.dedup();
+    if uids.is_empty() {
+        return;
+    }
+    let live = match crate::routes::line_trains_summary::live_summaries(
+        &app.database,
+        &uids,
+        service_date,
+    )
+    .await
+    {
+        Ok(live) => live,
+        Err(err) => {
+            tracing::warn!(error = ?err, %service_date, "could not read live state for leg candidates");
+            return;
+        }
+    };
+    for row in results {
+        row.live = row
+            .departure
+            .uid
+            .as_deref()
+            .and_then(|uid| live.get(uid))
+            .cloned();
     }
 }
 
@@ -3531,6 +3653,20 @@ pub(crate) struct LegCandidateRow {
     day_offset: u64,
     #[serde(flatten)]
     service: crate::data::schedule_services::ServiceModeFields,
+    /// The train's live state on the search's service date, as on
+    /// `/public/trains/search` rows: its status, delay (in minutes, at its
+    /// last report, not at this leg's stations) and whether it is
+    /// cancelled. `null` with no live state: a future day, a train not yet
+    /// running, or a failed read.
+    live: Option<crate::routes::line_trains_summary::LiveSummary>,
+    /// A predicted late start from the incoming working (DS-127), as the
+    /// train view serves it: `null` unless the train has no TRUST report
+    /// yet, is within three hours of departure, its previous working's
+    /// delay is more than the booked turnaround absorbs, and Darwin has no
+    /// forecast for this departure of its own (Darwin's supersedes it).
+    /// Medium or high confidence carries `lateMinutes`; show it hedged,
+    /// never as an expected time.
+    predicted_start: Option<ds_store::trains::predicted_start::PredictedStart>,
 }
 
 /// `GET .../legs/{legId}/candidates`'s body.
@@ -5818,6 +5954,127 @@ mod db_tests {
         );
 
         cleanup_user(&pool, "TEST-ROUTE-CANDIDATES-MIDNIGHT").await;
+    }
+
+    /// Each candidate carries the train's live state (`live`), as a
+    /// `/public/trains/search` row does: a delayed train its delay, a
+    /// cancelled one `cancelled`, and a train nothing is known of `null`.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api \
+                get_leg_candidates_carry_live -- --ignored --test-threads=1`"]
+    async fn get_leg_candidates_carry_live_state() {
+        let pool = connect().await;
+        let _trains = crate::test_support::fixture_trains_cleanup(&pool).await;
+        let token = seed_session(&pool, "TEST-ROUTE-CANDIDATES-LIVE").await;
+        let router = test_router(test_app(pool.clone()));
+        let service_date =
+            chrono::NaiveDate::from_ymd_opt(2099, 5, 23).expect("valid fixture date");
+        let _day = fixture_day_cleanup(&pool, service_date).await;
+        // `train_current_state` first: its `trains_id` is `ON DELETE SET NULL`.
+        let _live = crate::test_support::FixtureCleanup::new(
+            &pool,
+            [
+                "DELETE FROM train_current_state WHERE trains_id IN \
+                 (SELECT id FROM trains WHERE service_date = '2099-05-23' \
+                  AND train_uid LIKE 'LGL%')"
+                    .to_string(),
+                "DELETE FROM trains WHERE service_date = '2099-05-23' \
+                 AND train_uid LIKE 'LGL%'"
+                    .to_string(),
+            ],
+        )
+        .await;
+        let hm = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).expect("valid time");
+        let mut rows = Vec::new();
+        for (uid, departs, arrives) in [
+            ("LGL0800", hm(8, 0), hm(8, 30)),
+            ("LGL0900", hm(9, 0), hm(9, 30)),
+            ("LGL1000", hm(10, 0), hm(10, 30)),
+        ] {
+            for (origin, scheduled) in [("WAT", departs), ("RDG", arrives)] {
+                rows.push(crate::data::queries::ScheduleDestinationDeparturesRow {
+                    service_date,
+                    destination_crs: "RDG".to_string(),
+                    scheduled,
+                    day_offset: 0,
+                    train_uid: uid.to_string(),
+                    origin_crs: origin.to_string(),
+                    true_origin_crs: Some("WAT".to_string()),
+                    calling_point_arrival: None,
+                    destination_arrival: Some(arrives),
+                    destination_arrival_day_offset: 0,
+                    operator_atoc: Some("SW".to_string()),
+                    headcode: None,
+                    rsid: None,
+                    ..Default::default()
+                });
+            }
+        }
+        crate::data::queries::upsert_schedule_destination_departures(&pool, &rows)
+            .await
+            .expect("seed fixture schedule_destination_departures rows");
+        // LGL0800 runs 7 minutes late; LGL0900 has a state but is not
+        // cancelled or late; LGL1000 has none.
+        for (uid, delay) in [("LGL0800", 7), ("LGL0900", 0)] {
+            let (trains_id,): (i64,) = sqlx::query_as(
+                "INSERT INTO trains (train_uid, service_date, train_id) VALUES ($1, $2, $1) \
+                 RETURNING id",
+            )
+            .bind(uid)
+            .bind(service_date)
+            .fetch_one(&pool)
+            .await
+            .expect("seed trains row");
+            sqlx::query(
+                "INSERT INTO train_current_state (trains_id, status, last_reported_location, \
+                     delay_minutes, updated_at) VALUES ($1, 'en_route', 'Staines', $2, NOW())",
+            )
+            .bind(trains_id)
+            .bind(delay)
+            .execute(&pool)
+            .await
+            .expect("seed train_current_state row");
+        }
+
+        let (status, created) = post_json(
+            router.clone(),
+            "/Journeys".to_string(),
+            Some(&token),
+            serde_json::json!({
+                "leg": {
+                    "mode": "window",
+                    "originCrs": "WAT",
+                    "destinationCrs": "RDG",
+                    "serviceDate": service_date.to_string(),
+                    "departWindow": { "after": "08:00:00", "before": "10:30:00" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "create: {created:?}");
+        let journey_id = created["journeyId"].as_i64().expect("journeyId present");
+        let leg_id = created["legId"].as_i64().expect("legId present");
+        let (status, body) = request(
+            router.clone(),
+            format!("/Journeys/{journey_id}/legs/{leg_id}/candidates"),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "candidates: {body:?}");
+        let results = body["results"].as_array().expect("an array of candidates");
+        assert_eq!(results.len(), 3, "{body:?}");
+        assert_eq!(results[0]["uid"], "LGL0800");
+        assert_eq!(results[0]["live"]["delayMinutes"], 7, "{body:?}");
+        assert_eq!(results[0]["live"]["cancelled"], false);
+        assert_eq!(results[1]["live"]["delayMinutes"], 0, "{body:?}");
+        assert!(results[2]["live"].is_null(), "no live state: {body:?}");
+        // Served on every row, `null` with no prediction (a 2099 date is
+        // beyond the prediction's three hour horizon).
+        for row in results {
+            assert!(row["predictedStart"].is_null(), "{body:?}");
+        }
+
+        cleanup_user(&pool, "TEST-ROUTE-CANDIDATES-LIVE").await;
     }
 
     /// `?earlier=N` after another leg: only trains that leave once the
