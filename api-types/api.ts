@@ -4894,6 +4894,18 @@ arrivals?: Array<StationBoardArrival>,
  */
 hasMore: boolean, 
 /**
+ * Whether the board's live times can be trusted: `false` when the
+ * Darwin feed has been silent past the stale limit (outside its normal
+ * nightly gap), so `booked` rows mean "no live word", not "on time".
+ * Always `true` while `STATION_BOARD_LIVE_STALE_NOTE` is off.
+ */
+liveDataAvailable: boolean, 
+/**
+ * When the newest live message was received, RFC 3339 UTC; present
+ * only with the note on and a marker to report.
+ */
+liveDataAsOf?: string, 
+/**
  * The credits the data needs; republish them with it.
  */
 attribution: Array<TransitAttribution>, };
