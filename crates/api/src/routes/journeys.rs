@@ -525,6 +525,18 @@ mod leg_candidate_json_tests {
                 "legWorkingDestinationArrival".to_string(),
                 working_arrival.map_or(serde_json::Value::Null, serde_json::Value::String),
             );
+            let (_, departure_offset) = crate::render::public_else_working(
+                row,
+                "public_departure",
+                "scheduled",
+                row.get("day_offset")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            );
+            object.insert(
+                "dayOffset".to_string(),
+                serde_json::Value::from(departure_offset),
+            );
         }
         json
     }
@@ -645,6 +657,21 @@ mod leg_candidate_json_tests {
             json.get("destinationName").is_some(),
             "must be explicit null, not omitted"
         );
+    }
+
+    /// A departure after the service date's midnight says so: `dayOffset` is
+    /// the row's working day offset.
+    #[test]
+    fn day_offset_is_served_for_an_after_midnight_departure() {
+        let mut after = row();
+        after["scheduled"] = json!("00:30:00");
+        after["day_offset"] = json!(1);
+        let json = serde_json::to_value(leg_candidate_json(&after, "YRK", "NCL", &HashMap::new()))
+            .unwrap();
+        assert_eq!(json["dayOffset"], 1);
+        let json = serde_json::to_value(leg_candidate_json(&row(), "YRK", "NCL", &HashMap::new()))
+            .unwrap();
+        assert_eq!(json["dayOffset"], 0);
     }
 
     /// A candidate row serves what the patched row did, across the stored
