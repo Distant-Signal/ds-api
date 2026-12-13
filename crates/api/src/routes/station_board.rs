@@ -42,6 +42,7 @@ use crate::data::station_board::{
     LDBWS_MAX_AGE_MINUTES, LdbwsKey, Settings,
 };
 use crate::data::station_board_confidence::{self, PlatformConfidence};
+use crate::data::station_board_live;
 use crate::data::{crs_groups, journey_alternatives, queries, train_reasons};
 use crate::render::{NATIONAL_RAIL_CREDIT, RDM_LICENCE, public_else_working};
 use crate::routes::departures::board_depart_from;
@@ -235,6 +236,16 @@ pub(crate) struct StationBoardResponse {
     /// window asked for (the board's rows after the last one shown). A
     /// larger `limit` (at most 30) shows more of them; there is no cursor.
     has_more: bool,
+    /// Whether the board's live times can be trusted: `false` when the
+    /// Darwin feed has been silent past the stale limit (outside its normal
+    /// nightly gap), so `booked` rows mean "no live word", not "on time".
+    /// Always `true` while `STATION_BOARD_LIVE_STALE_NOTE` is off.
+    live_data_available: bool,
+    /// When the newest live message was received, RFC 3339 UTC; present
+    /// only with the note on and a marker to report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    live_data_as_of: Option<String>,
     /// The credits the data needs; republish them with it.
     attribution: Vec<TransitAttribution>,
 }
@@ -326,7 +337,7 @@ async fn get_station_board(
         kind,
         groups: &groups,
     };
-    let board = build_board(&app.database, &settings, &query)
+    let mut board = build_board(&app.database, &settings, &query)
         .await
         .map_err(internal_error)?
         .ok_or_else(|| {
@@ -335,6 +346,13 @@ async fn get_station_board(
                 format!("no timetable data for station: {crs}"),
             )
         })?;
+    let live = station_board_live::live_data(&app.database, &settings.live_note, now.to_utc())
+        .await
+        .map_err(internal_error)?;
+    board.live_data_available = live.available;
+    board.live_data_as_of = live
+        .as_of
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CACHE_CONTROL,
@@ -1098,6 +1116,8 @@ async fn build_board(
         departures,
         arrivals,
         has_more,
+        live_data_available: true,
+        live_data_as_of: None,
         attribution: vec![TransitAttribution {
             licence: RDM_LICENCE.to_string(),
             text: NATIONAL_RAIL_CREDIT.to_string(),
@@ -1851,6 +1871,64 @@ mod db_tests {
         let router = router(pool, Settings::default());
         let (status, _, _) = get(&router, "/stations/ZBA/board").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    async fn darwin_marker(pool: &PgPool, fetched_at: &str) {
+        sqlx::query(
+            "INSERT INTO ingest_freshness (source, fetched_at) VALUES ($1, $2::timestamptz) \
+             ON CONFLICT (source) DO UPDATE SET fetched_at = EXCLUDED.fetched_at",
+        )
+        .bind(common::darwin::FRESHNESS_SOURCE)
+        .bind(fetched_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn live_note() -> Settings {
+        Settings {
+            live_note: station_board_live::LiveNoteSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..enabled(&[])
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_live_data_note_follows_the_darwin_marker_and_is_inert_when_off(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        seed_board(&pool).await;
+        let uri = "/stations/ZBA/board?limit=30";
+
+        // Off: always true, no marker field, even with no marker at all.
+        let (json, _) = board(&router(pool.clone(), enabled(&[])), uri).await;
+        assert_eq!(json["liveDataAvailable"], true);
+        assert!(json.get("liveDataAsOf").is_none(), "{json}");
+
+        // On, no marker ever: unavailable.
+        let router = router(pool.clone(), live_note());
+        let (json, _) = board(&router, uri).await;
+        assert_eq!(json["liveDataAvailable"], false);
+        assert!(json.get("liveDataAsOf").is_none(), "{json}");
+
+        // On, a fresh marker (5 minutes old).
+        darwin_marker(&pool, "2099-11-04T09:55:00Z").await;
+        let (json, _) = board(&router, uri).await;
+        assert_eq!(json["liveDataAvailable"], true);
+        assert_eq!(json["liveDataAsOf"], "2099-11-04T09:55:00Z");
+
+        // On, a stale marker (20 minutes old): the rows are unchanged.
+        let fresh_uids = uids(&json)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        darwin_marker(&pool, "2099-11-04T09:40:00Z").await;
+        let (json, _) = board(&router, uri).await;
+        assert_eq!(json["liveDataAvailable"], false);
+        assert_eq!(json["liveDataAsOf"], "2099-11-04T09:40:00Z");
+        assert_eq!(uids(&json), fresh_uids);
     }
 
     #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]

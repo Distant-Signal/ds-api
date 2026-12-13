@@ -3,6 +3,21 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-11: station board `liveDataAvailable` and `liveDataAsOf` (DS-921)
+
+Additive. `GET /public/stations/{crs}/board` gains two fields:
+
+- `liveDataAvailable` (boolean, always present): `false` when the Darwin feed
+  has been silent past a limit (15 minutes; 90 minutes inside the 02:00-03:00
+  UTC nightly quiet window), so `booked` rows mean "no live word" rather than
+  "nothing wrong". Always `true` until the owner turns
+  `STATION_BOARD_LIVE_STALE_NOTE` on. A client built against an older api
+  treats an absent field as `true`.
+- `liveDataAsOf` (optional RFC 3339 UTC string): the newest Darwin message time,
+  present only with the note on and a marker to report.
+
+No row changes. See docs/station-board.md, "Live data note".
+
 ## 2026-12-11: station board `inbound` platforms can come from Darwin's live links (DS-914)
 
 No new fields, values or breaking change. Behind `STATION_BOARD_DARWIN_TURNAROUND`
