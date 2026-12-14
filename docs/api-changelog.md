@@ -3,6 +3,15 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-14: planner station groups can run in shadow (DS-937)
+
+No new fields, values or breaking change. `TRIP_PLAN_STATION_GROUPS` (off by
+default) now also takes `shadow`: `GET /Trips/plan` is answered exactly as
+with the flag off, and for a sampled fraction of requests
+(`TRIP_PLAN_STATION_GROUPS_SHADOW_SAMPLE`, default 0, so none) the api plans
+again in the background with the groups and only counts how the two differ.
+Clients need nothing. See docs/trip-planner-station-groups.md.
+
 ## 2026-12-11: station board `liveDataAvailable` and `liveDataAsOf` (DS-921)
 
 Additive. `GET /public/stations/{crs}/board` gains two fields:

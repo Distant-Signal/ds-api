@@ -267,7 +267,11 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
         .env(api::auth::logout_everywhere::ENABLED_ENV, Some("false"))
         .env(data::station_board::ENABLED_ENV, Some("false"))
         .env(api::numeric_ids::REJECT_NUMERIC_IDS_ENV, Some("false"))
+        // `false` is `off`; the switch also takes `shadow` and `on` (DS-937).
         .env(data::trip_planning::STATION_GROUPS_ENV, Some("false"))
+        .env(data::trip_plan_shadow::SAMPLE_ENV, Some("0"))
+        .env(data::trip_plan_shadow::CONCURRENCY_ENV, Some("1"))
+        .env(data::trip_plan_shadow::TIMEOUT_MS_ENV, Some("3000"))
         .env(
             data::station_board::NO_BOOKED_PLATFORM_CRS_ENV,
             Some(&data::station_board::DEFAULT_NO_BOOKED_PLATFORM_CRS.join(",")),
@@ -623,6 +627,8 @@ async fn server_main() -> anyhow::Result<()> {
         routes::trips::register_replan_metrics();
         // Plans whose live times Darwin filled in where TRUST had none (DS-591).
         data::trip_plan_darwin::register_metrics();
+        // The planner station groups shadow's series at 0 (DS-937).
+        data::trip_plan_shadow::register_metrics();
         // "I missed this train" confirmations, by what the train had done.
         routes::journey_replan::register_metrics();
         // Usage analytics' feature and event counters at 0 (DS-190).
@@ -1572,6 +1578,25 @@ mod run_startup_tests {
         assert_eq!(
             json["env"][env]["default"],
             super::data::trip_planning_itinerary::DEFAULT_MAX_CHANGES.to_string()
+        );
+    }
+
+    /// The shadow's settings are listed with the code defaults: no sampling.
+    #[test]
+    fn the_station_groups_shadow_settings_are_listed_with_their_defaults() {
+        let json = super::config_defaults().to_json();
+        let defaults = super::data::trip_plan_shadow::Settings::default();
+        assert_eq!(
+            json["env"][super::data::trip_plan_shadow::SAMPLE_ENV]["default"],
+            defaults.sample.to_string()
+        );
+        assert_eq!(
+            json["env"][super::data::trip_plan_shadow::CONCURRENCY_ENV]["default"],
+            defaults.concurrency.to_string()
+        );
+        assert_eq!(
+            json["env"][super::data::trip_plan_shadow::TIMEOUT_MS_ENV]["default"],
+            defaults.timeout.as_millis().to_string()
         );
     }
 
