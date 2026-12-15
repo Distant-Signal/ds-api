@@ -4,10 +4,11 @@
 //! `schedule-ingest`, the Network Rail CORPUS extract `schedule-ingest`
 //! loads, and the three island-of-Ireland feeds (the Republic timetable
 //! and live boards, the Northern Ireland stations), which are `null` on an
-//! install that does not run them. Unauthenticated, read-only, same
-//! `public_router()` pattern as `reference.rs`. Two queries, run together:
+//! install that does not run them, and the Darwin Push Port's newest message. Unauthenticated, read-only, same
+//! `public_router()` pattern as `reference.rs`. Three reads, run together:
 //! `queries::data_freshness` for the GB sources and
-//! `island_of_ireland_freshness` (below) for the Irish ones. GB
+//! `island_of_ireland_freshness` (below) for the Irish ones, plus the Darwin
+//! marker (`station_board_live::darwin_marker`). GB
 //! station-samples is deliberately omitted: it's per-station polling data,
 //! not one of the sources this endpoint reports on.
 
@@ -18,7 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::app::{App, Router};
-use crate::data::queries;
+use crate::data::{queries, station_board_live};
 
 pub fn router() -> Router {
     Router::new().route("/freshness", axum::routing::get(get_freshness))
@@ -61,6 +62,13 @@ pub struct DataFreshness {
     /// `irish_rail_timetable`. `None` until the first delivery, and while
     /// the feed is off.
     pub northern_ireland_stations: Option<DateTime<Utc>>,
+    /// When live train data last arrived from the Darwin Push Port: the
+    /// newest Darwin message time across its topics, from the
+    /// `ingest_freshness` marker (source `common::darwin::FRESHNESS_SOURCE`,
+    /// clamped by the writer to its clock plus two minutes), the same marker
+    /// the station board's live data note reads. `None` until the feed first
+    /// reports, and while it is off.
+    pub darwin_pushport: Option<DateTime<Utc>>,
 }
 
 async fn get_freshness(
@@ -73,9 +81,11 @@ async fn get_freshness(
             irish_rail_live,
             northern_ireland_stations,
         ],
+        darwin_pushport,
     ) = tokio::try_join!(
         queries::data_freshness(&app.database),
         island_of_ireland_freshness(&app.database),
+        station_board_live::darwin_marker(&app.database),
     )
     .map_err(internal_error)?;
     Ok(Json(DataFreshness {
@@ -88,6 +98,7 @@ async fn get_freshness(
         irish_rail_timetable,
         irish_rail_live,
         northern_ireland_stations,
+        darwin_pushport,
     }))
 }
 
@@ -159,6 +170,7 @@ mod tests {
             irish_rail_timetable: None,
             irish_rail_live: None,
             northern_ireland_stations: None,
+            darwin_pushport: None,
         };
         let json = serde_json::to_value(&freshness).unwrap();
         assert!(json["stations"].is_null());
@@ -170,6 +182,7 @@ mod tests {
         assert!(json["irish_rail_timetable"].is_null());
         assert!(json["irish_rail_live"].is_null());
         assert!(json["northern_ireland_stations"].is_null());
+        assert!(json["darwin_pushport"].is_null());
     }
 
     #[test]
@@ -185,6 +198,7 @@ mod tests {
             irish_rail_timetable: None,
             irish_rail_live: Some(ts),
             northern_ireland_stations: None,
+            darwin_pushport: Some(ts),
         };
         let json = serde_json::to_value(&freshness).unwrap();
         let roundtripped: DateTime<Utc> = json["stations"].as_str().unwrap().parse().unwrap();
@@ -197,6 +211,9 @@ mod tests {
         let live_roundtripped: DateTime<Utc> =
             json["irish_rail_live"].as_str().unwrap().parse().unwrap();
         assert_eq!(live_roundtripped, ts);
+        let darwin_roundtripped: DateTime<Utc> =
+            json["darwin_pushport"].as_str().unwrap().parse().unwrap();
+        assert_eq!(darwin_roundtripped, ts);
     }
 }
 
@@ -356,6 +373,46 @@ mod db_tests {
                 .unwrap(),
             Some(newer)
         );
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn darwin_pushport_is_null_until_the_feed_reports(pool: PgPool) {
+        let json = get_freshness_json(&pool).await;
+        assert!(
+            json.get("darwin_pushport").is_some(),
+            "darwin_pushport key must always be present: {json}"
+        );
+        assert!(json["darwin_pushport"].is_null(), "no marker yet: {json}");
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn darwin_pushport_reports_the_marker_and_leaves_the_rest(pool: PgPool) {
+        let marker = Utc.with_ymd_and_hms(2026, 12, 14, 9, 30, 0).unwrap();
+        sqlx::query("INSERT INTO ingest_freshness (source, fetched_at) VALUES ($1, $2)")
+            .bind(common::darwin::FRESHNESS_SOURCE)
+            .bind(marker)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let json = get_freshness_json(&pool).await;
+        let darwin: DateTime<Utc> = json["darwin_pushport"].as_str().unwrap().parse().unwrap();
+        assert_eq!(darwin, marker);
+        for key in [
+            "stations",
+            "tocs",
+            "incidents",
+            "tfl",
+            "schedule_feed",
+            "corpus",
+            "irish_rail_timetable",
+            "irish_rail_live",
+            "northern_ireland_stations",
+        ] {
+            assert!(json[key].is_null(), "{key} untouched: {json}");
+        }
     }
 
     #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
