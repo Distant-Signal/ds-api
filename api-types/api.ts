@@ -630,7 +630,8 @@ northern_ireland_stations: string | null,
  * `ingest_freshness` marker (source `common::darwin::FRESHNESS_SOURCE`,
  * clamped by the writer to its clock plus two minutes), the same marker
  * the station board's live data note reads. `None` until the feed first
- * reports, and while it is off.
+ * reports; after that the last message time, however old (at most two
+ * minutes in the future: treat a future value as "just now").
  */
 darwin_pushport: string | null, };
 

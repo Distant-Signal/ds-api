@@ -4,8 +4,9 @@
 //! `schedule-ingest`, the Network Rail CORPUS extract `schedule-ingest`
 //! loads, and the three island-of-Ireland feeds (the Republic timetable
 //! and live boards, the Northern Ireland stations), which are `null` on an
-//! install that does not run them, and the Darwin Push Port's newest message. Unauthenticated, read-only, same
-//! `public_router()` pattern as `reference.rs`. Three reads, run together:
+//! install that does not run them, and the Darwin Push Port's newest
+//! message. Unauthenticated, read-only, same `public_router()` pattern as
+//! `reference.rs`. Three reads, run together:
 //! `queries::data_freshness` for the GB sources and
 //! `island_of_ireland_freshness` (below) for the Irish ones, plus the Darwin
 //! marker (`station_board_live::darwin_marker`). GB
@@ -67,7 +68,8 @@ pub struct DataFreshness {
     /// `ingest_freshness` marker (source `common::darwin::FRESHNESS_SOURCE`,
     /// clamped by the writer to its clock plus two minutes), the same marker
     /// the station board's live data note reads. `None` until the feed first
-    /// reports, and while it is off.
+    /// reports; after that the last message time, however old (at most two
+    /// minutes in the future: treat a future value as "just now").
     pub darwin_pushport: Option<DateTime<Utc>>,
 }
 
