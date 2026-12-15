@@ -6,18 +6,28 @@
 //! owner wants to see how the plans differ on real requests. In `shadow` mode
 //! the served plan is the `off` one, exactly as before. For a sampled
 //! fraction of `/Trips/plan` requests (`TRIP_PLAN_STATION_GROUPS_SHADOW_SAMPLE`,
-//! 0 to 1, default 0 so nothing runs) the route then, after the response is
-//! built, hands a background task the request's search inputs: it plans the
+//! 0 to 1, default 0 so nothing runs) the route, after the response body is
+//! built, hands a background task the request's search inputs. On the
+//! request's path that costs a sampling decision, a few atomic reads and a
+//! spawn; everything else, including the copy of the graph's interchange
+//! data with the groups applied, happens in the task. The task plans the
 //! same request twice on the same cached graph, once as served (groups off)
-//! and once on a copy of the graph's interchange data with the groups
-//! applied, and records how the two compare ([`compare`]).
+//! and once on that copy (groups on), and records how the two compare
+//! ([`compare`]).
 //!
-//! What it never does: change, delay or fail the response (the task starts
-//! after the body is built and its result goes nowhere but the metrics),
-//! write anything (it reads the cached graph and the in-memory groups; no
-//! database access at all), run more than [`Settings::concurrency`] at a
-//! time or while the planner's slots are busy, run longer than
-//! [`Settings::timeout`], or record who asked (see [`Sample`]).
+//! What it never does: change, delay or fail the response (its result goes
+//! nowhere but the metrics and logs), write anything (it reads the cached
+//! graph and the in-memory groups; no database access at all), take a
+//! permit from the planner's slots (it has its own gate, and only reads the
+//! slots' free count to skip when real requests are busy), or record who
+//! asked (see [`Sample`]).
+//!
+//! The gate ([`Settings::concurrency`]) is held by the blocking closure of
+//! each search, so it is released only when the search ends. The time limit
+//! ([`Settings::timeout`]) only stops the comparison waiting: a search that
+//! is past it runs to completion (a blocking task cannot be cancelled),
+//! counted as `timeout`, and the gate stays taken until it returns, so
+//! comparisons never overlap beyond the cap.
 //!
 //! Both runs plan the timetable only (no live overlay, no leg details):
 //! what differs between them is the groups and nothing else. Requests the
@@ -39,7 +49,8 @@
 //!   for an arrive-by request, leaves later (earlier);
 //! - `api_trip_plan_groups_shadow_member_legs_total{scope="best"|"any"}`:
 //!   comparisons whose `on` best itinerary (`best`) or any itinerary (`any`)
-//!   calls at a member CRS (`SPL`, not `STP`).
+//!   calls at a member CRS (`SPL`, not `STP`) and is not one the `off` plan
+//!   also has: new exposure to member legs.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -136,12 +147,24 @@ pub fn settings() -> &'static Settings {
     &SETTINGS
 }
 
-/// Bounds the comparisons running at once ([`Settings::concurrency`]).
+/// A gate admitting `concurrency` comparisons.
+#[must_use]
+pub fn make_gate(concurrency: usize) -> tokio::sync::Semaphore {
+    tokio::sync::Semaphore::new(concurrency)
+}
+
+/// Bounds the comparisons running at once ([`Settings::concurrency`]). Its
+/// permits are held by the searches' blocking closures, not the task.
 pub fn gate() -> &'static tokio::sync::Semaphore {
     static GATE: LazyLock<tokio::sync::Semaphore> =
-        LazyLock::new(|| tokio::sync::Semaphore::new(settings().concurrency));
+        LazyLock::new(|| make_gate(settings().concurrency));
     &GATE
 }
+
+/// A comparison starts only while the planner's slots (`PLAN_SLOTS`, 4)
+/// have at least this many free. The shadow takes none of them; this is a
+/// load heuristic, read without a lock, so it is approximate by design.
+pub const MIN_FREE_PLAN_SLOTS: usize = 3;
 
 /// Whether a request is sampled: `roll` is a uniform draw from `[0, 1)`.
 /// A sample of 0 never is, whatever the roll.
@@ -157,10 +180,14 @@ pub enum Outcome {
     /// The same best itinerary, and the same itineraries.
     Same,
     /// The groups find a journey, or an earlier arrival (a later departure
-    /// for arrive-by), or the same time with fewer changes.
+    /// for arrive-by), or the same time with fewer changes, or the same
+    /// again with a later departure (an earlier arrival for arrive-by).
     Better,
     /// The groups lose a journey, or arrive later (leave earlier), or the
-    /// same time with more changes.
+    /// same time with more changes, or the same again with an earlier
+    /// departure (a later arrival for arrive-by). Some is correct by design:
+    /// a 1 minute walk between members replaced by the boarded TIPLOC's
+    /// change time.
     Worse,
     /// The same best time and changes, but a different set of itineraries.
     Different,
@@ -203,9 +230,11 @@ pub enum SkipReason {
     Unsupported,
     /// The station groups table is empty or was not read.
     NoGroups,
-    /// [`Settings::concurrency`] comparisons are already running.
+    /// [`Settings::concurrency`] comparisons are already running (or a
+    /// timed out one's search has not returned).
     Busy,
-    /// The planner's slots are busy with real requests.
+    /// Fewer than [`MIN_FREE_PLAN_SLOTS`] planner slots are free: real
+    /// requests are busy.
     Load,
 }
 
@@ -236,14 +265,26 @@ pub struct Comparison {
     /// Minutes the groups' best is better (positive) or worse (negative)
     /// than the other's; 0 when equal or either has no journey.
     pub delta_minutes: i64,
-    /// The `on` best itinerary calls at a member CRS.
+    /// The `on` best itinerary calls at a member CRS and the `off` plan has
+    /// no such itinerary.
     pub member_legs_in_best: bool,
-    /// Any `on` itinerary does.
+    /// Any `on` itinerary does, likewise.
     pub member_legs_in_any: bool,
 }
 
-/// `(time, changes)`: lower is better, with the time as minutes of
-/// arrival, or, for arrive-by, the negated departure.
+/// What decides between itineraries after the changes: for depart-after a
+/// later departure (a shorter journey), for arrive-by an earlier arrival.
+/// Lower is better.
+fn tie(itinerary: &PlannedItinerary, bound: TimeBound) -> i64 {
+    match bound {
+        TimeBound::DepartAfter(_) => -i64::from(itinerary.departure_min),
+        TimeBound::ArriveBy(_) => i64::from(itinerary.arrival_min),
+    }
+}
+
+/// The best itinerary as `(time, changes, itinerary)`: lower time is
+/// better, with the time as minutes of arrival, or, for arrive-by, the
+/// negated departure; then fewer changes, then [`tie`].
 fn best(
     itineraries: &[PlannedItinerary],
     bound: TimeBound,
@@ -257,7 +298,7 @@ fn best(
             };
             (time, itinerary.change_count, itinerary)
         })
-        .min_by_key(|(time, changes, _)| (*time, *changes))
+        .min_by_key(|(time, changes, itinerary)| (*time, *changes, tie(itinerary, bound)))
 }
 
 /// An itinerary's legs as text, to tell two sets of itineraries apart.
@@ -340,21 +381,31 @@ pub fn compare(
             TimeBound::ArriveBy(_) => itinerary.departure_min,
         })
     };
+    // New exposure only: an itinerary the `off` plan has too is no change.
+    let off_signatures = signatures(off);
+    let new_member_leg = |itinerary: &PlannedItinerary| {
+        uses_member(itinerary, is_member) && !off_signatures.contains(&signature(itinerary))
+    };
     let member_legs_in_best = on_best
         .as_ref()
-        .is_some_and(|(_, _, itinerary)| uses_member(itinerary, is_member));
-    let member_legs_in_any = on.iter().any(|itinerary| uses_member(itinerary, is_member));
+        .is_some_and(|(_, _, itinerary)| new_member_leg(itinerary));
+    let member_legs_in_any = on.iter().any(new_member_leg);
     let (outcome, delta_minutes) = match (&off_best, &on_best) {
         (None, None) => (Outcome::Same, 0),
         (None, Some(_)) => (Outcome::Better, 0),
         (Some(_), None) => (Outcome::Worse, 0),
-        (Some((off_time, off_changes, _)), Some((on_time, on_changes, _))) => {
-            match (on_time.cmp(off_time), on_changes.cmp(off_changes)) {
-                (std::cmp::Ordering::Less, _) => (Outcome::Better, off_time - on_time),
-                (std::cmp::Ordering::Greater, _) => (Outcome::Worse, off_time - on_time),
-                (_, std::cmp::Ordering::Less) => (Outcome::Better, 0),
-                (_, std::cmp::Ordering::Greater) => (Outcome::Worse, 0),
-                _ if signatures(off) == signatures(on) => (Outcome::Same, 0),
+        (Some((off_time, off_changes, off_it)), Some((on_time, on_changes, on_it))) => {
+            use std::cmp::Ordering::{Equal, Greater, Less};
+            match (
+                on_time.cmp(off_time),
+                on_changes.cmp(off_changes),
+                tie(on_it, bound).cmp(&tie(off_it, bound)),
+            ) {
+                (Less, ..) => (Outcome::Better, off_time - on_time),
+                (Greater, ..) => (Outcome::Worse, off_time - on_time),
+                (_, Less, _) | (Equal, Equal, Less) => (Outcome::Better, 0),
+                (_, Greater, _) | (Equal, Equal, Greater) => (Outcome::Worse, 0),
+                _ if off_signatures == signatures(on) => (Outcome::Same, 0),
                 _ => (Outcome::Different, 0),
             }
         }
@@ -372,47 +423,50 @@ pub fn compare(
 }
 
 /// What a sampled comparison keeps of its request: the two stations as the
-/// caller asked (public codes) and a half-hour time bucket on the clock.
-/// Never who asked: the shadow has no user, token or address in reach.
+/// caller asked (public codes) and whether it was `departAfter` or
+/// `arriveBy`. Never who asked, and no time: the shadow has no user, token
+/// or address in reach. It is logged only when a station asked about is in a
+/// group (`in_group`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sample {
     pub origin: String,
     pub destination: String,
     /// `departAfter` or `arriveBy`.
     pub bound: &'static str,
-    /// The asked time, floored to 30 minutes, `HH:MM` on the service day's
-    /// own clock (a day offset is dropped).
-    pub bucket: String,
+    /// The origin or the destination is in a station group (public or
+    /// member): the only requests whose stations a log line names.
+    pub in_group: bool,
 }
 
 impl Sample {
     #[must_use]
-    pub fn new(origin: &str, destination: &str, bound: TimeBound) -> Self {
-        let (name, minutes) = match bound {
-            TimeBound::DepartAfter(minutes) => ("departAfter", minutes),
-            TimeBound::ArriveBy(minutes) => ("arriveBy", minutes),
-        };
+    pub fn new(origin: &str, destination: &str, bound: TimeBound, in_group: bool) -> Self {
         Self {
             origin: origin.to_string(),
             destination: destination.to_string(),
-            bound: name,
-            bucket: clock_bucket(minutes),
+            bound: match bound {
+                TimeBound::DepartAfter(_) => "departAfter",
+                TimeBound::ArriveBy(_) => "arriveBy",
+            },
+            in_group,
         }
     }
 }
 
-/// `minutes` from midnight, past a day wrapped, floored to 30: `HH:MM`.
-fn clock_bucket(minutes: u32) -> String {
-    let of_day = minutes % 1440;
-    let floored = of_day - of_day % 30;
-    format!("{:02}:{:02}", floored / 60, floored % 60)
-}
-
-/// `HH:MM` of a time in minutes, a day offset dropped.
+/// `HH:MM` of a time in minutes from service-day midnight, with `+Nd` for
+/// the days past it (`01:05+1d`); `none` for no journey.
 fn clock(minutes: Option<u32>) -> String {
     minutes.map_or_else(
         || "none".to_string(),
-        |minutes| format!("{:02}:{:02}", minutes % 1440 / 60, minutes % 60),
+        |minutes| {
+            let (days, of_day) = (minutes / 1440, minutes % 1440);
+            let days = if days == 0 {
+                String::new()
+            } else {
+                format!("+{days}d")
+            };
+            format!("{:02}:{:02}{days}", of_day / 60, of_day % 60)
+        },
     )
 }
 
@@ -470,9 +524,9 @@ pub struct Timings {
     pub on: Duration,
 }
 
-/// Records a finished comparison: the metrics and, at most one a minute per
-/// outcome other than `same`, a log line with the [`Sample`] and the two
-/// best times.
+/// Records a finished comparison: the metrics and, for a request with a
+/// station in a group, at most one log line a minute per outcome other than
+/// `same`, with the [`Sample`] and the two best times.
 pub fn record(sample: &Sample, comparison: &Comparison, timings: Option<Timings>) {
     let outcome = comparison.outcome;
     metrics::counter!(name("total"), "outcome" => outcome.label()).increment(1);
@@ -495,13 +549,15 @@ pub fn record(sample: &Sample, comparison: &Comparison, timings: Option<Timings>
     if comparison.member_legs_in_any {
         metrics::counter!(name("member_legs_total"), "scope" => "any").increment(1);
     }
-    if outcome != Outcome::Same && allow_log(log_slot(outcome), unix_now(), LOG_EVERY_SECS) {
+    if sample.in_group
+        && outcome != Outcome::Same
+        && allow_log(log_slot(outcome), unix_now(), LOG_EVERY_SECS)
+    {
         tracing::info!(
             outcome = outcome.label(),
             origin = %sample.origin,
             destination = %sample.destination,
             bound = sample.bound,
-            bucket = %sample.bucket,
             off_best = %clock(comparison.off_best),
             on_best = %clock(comparison.on_best),
             off_changes = ?comparison.off_changes,
@@ -516,13 +572,12 @@ pub fn record(sample: &Sample, comparison: &Comparison, timings: Option<Timings>
 pub fn record_failure(sample: &Sample, outcome: Outcome) {
     debug_assert!(matches!(outcome, Outcome::Error | Outcome::Timeout));
     metrics::counter!(name("total"), "outcome" => outcome.label()).increment(1);
-    if allow_log(log_slot(outcome), unix_now(), LOG_EVERY_SECS) {
+    if sample.in_group && allow_log(log_slot(outcome), unix_now(), LOG_EVERY_SECS) {
         tracing::info!(
             outcome = outcome.label(),
             origin = %sample.origin,
             destination = %sample.destination,
             bound = sample.bound,
-            bucket = %sample.bucket,
             "trip plan station groups shadow did not finish"
         );
     }
@@ -880,16 +935,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_sample_keeps_stations_and_a_half_hour_bucket_and_nothing_else() {
-        let sample = Sample::new("STP", "GTW", TimeBound::DepartAfter(1440 + 8 * 60 + 47));
-        assert_eq!(sample.bucket, "08:30");
-        assert_eq!(sample.bound, "departAfter");
-        let sample = Sample::new("STP", "GTW", TimeBound::ArriveBy(17 * 60 + 5));
-        assert_eq!(
-            (sample.bucket.as_str(), sample.bound),
-            ("17:00", "arriveBy")
+    fn a_sample_keeps_stations_and_the_direction_and_no_time() {
+        let sample = Sample::new(
+            "STP",
+            "GTW",
+            TimeBound::DepartAfter(1440 + 8 * 60 + 47),
+            true,
         );
-        assert_eq!(clock(Some(1440 + 65)), "01:05");
+        assert_eq!(sample.bound, "departAfter");
+        assert!(sample.in_group);
+        let sample = Sample::new("STP", "GTW", TimeBound::ArriveBy(17 * 60 + 5), false);
+        assert_eq!(sample.bound, "arriveBy");
+        assert!(!sample.in_group);
+        // A time past midnight keeps its day.
+        assert_eq!(clock(Some(1440 + 65)), "01:05+1d");
+        assert_eq!(clock(Some(9 * 60 + 5)), "09:05");
         assert_eq!(clock(None), "none");
     }
 
@@ -936,11 +996,112 @@ pub(crate) mod tests {
 
     #[test]
     fn the_gate_admits_the_configured_number() {
-        // Unset in the test environment: one at a time.
-        let held = gate().try_acquire().unwrap();
-        assert!(gate().try_acquire().is_err());
-        drop(held);
-        assert!(gate().try_acquire().is_ok());
+        // A local gate: the global one follows the environment.
+        let gate = make_gate(2);
+        let (one, two) = (gate.try_acquire().unwrap(), gate.try_acquire().unwrap());
+        assert!(gate.try_acquire().is_err());
+        drop(one);
+        assert!(gate.try_acquire().is_ok());
+        drop(two);
+        assert_eq!(
+            make_gate(Settings::default().concurrency).available_permits(),
+            1
+        );
+    }
+
+    /// With the same time and changes, the later departure is better for
+    /// depart-after and the earlier arrival for arrive-by.
+    #[test]
+    fn the_same_arrival_and_changes_with_a_later_departure_is_better() {
+        let on = grouped();
+        let plain = plan(&on, "SLO", "OXF", depart(470));
+        let mut later = plain.clone();
+        later[0].itineraries[0].departure_min += 5;
+        let mut earlier = plain.clone();
+        earlier[0].itineraries[0].departure_min -= 5;
+        let is_member = member_of(&on);
+        assert_eq!(
+            compare(&earlier, &later, depart(470), &is_member).outcome,
+            Outcome::Better
+        );
+        assert_eq!(
+            compare(&later, &earlier, depart(470), &is_member).outcome,
+            Outcome::Worse
+        );
+        // Arrive-by: the same departure, an earlier arrival is better.
+        let by = TimeBound::ArriveBy(700);
+        let mut sooner = plain.clone();
+        sooner[0].itineraries[0].arrival_min -= 5;
+        let mut later_in = plain.clone();
+        later_in[0].itineraries[0].arrival_min += 5;
+        assert_eq!(
+            compare(&later_in, &sooner, by, &is_member).outcome,
+            Outcome::Better
+        );
+        assert_eq!(
+            compare(&sooner, &later_in, by, &is_member).outcome,
+            Outcome::Worse
+        );
+        assert_eq!(
+            compare(&plain, &plain, by, &is_member).outcome,
+            Outcome::Same
+        );
+    }
+
+    /// A member leg both plans have is not new exposure.
+    #[test]
+    fn member_legs_count_only_when_the_off_plan_lacks_them() {
+        // From the member itself: both plans ride the Thameslink train.
+        let (found, off, on) = both("SPL", "GTW", depart(540));
+        assert_eq!(first_segment(&off).len(), 1);
+        assert_eq!(first_segment(&on).len(), 1);
+        assert_eq!(found.outcome, Outcome::Same);
+        assert!(!found.member_legs_in_best && !found.member_legs_in_any);
+        // From the public CRS only the groups' plan has it.
+        let (found, ..) = both("STP", "GTW", depart(540));
+        assert!(found.member_legs_in_best && found.member_legs_in_any);
+    }
+
+    /// A timed out comparison's search is still running: its blocking
+    /// closure holds the gate until it returns, so a second comparison is
+    /// refused (`busy`) until then.
+    #[tokio::test]
+    async fn a_timed_out_comparison_holds_the_gate_until_its_search_returns() {
+        let gate: &'static tokio::sync::Semaphore = Box::leak(Box::new(make_gate(1)));
+        let permit = std::sync::Arc::new(gate.try_acquire().unwrap());
+        let on = grouped();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let result = run(
+            Duration::from_millis(100),
+            depart(470),
+            &member_of(&on),
+            || async move {
+                // The shape of a search: the blocking closure owns the permit.
+                let held = permit.clone();
+                drop(permit);
+                tokio::task::spawn_blocking(move || {
+                    let _held = held;
+                    wait.recv().ok();
+                    (Ok(Vec::new()), Duration::ZERO)
+                })
+                .await
+                .unwrap()
+            },
+            || async { ok_plan(Vec::new()) },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), Outcome::Timeout);
+        // Timed out and the future dropped, yet the search has not returned.
+        assert_eq!(gate.available_permits(), 0);
+        assert!(gate.try_acquire().is_err());
+        release.send(()).unwrap();
+        for _ in 0..100 {
+            if gate.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate.available_permits(), 1);
     }
 
     fn ok_plan(segments: Vec<SegmentResult>) -> Planned {

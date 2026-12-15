@@ -39,14 +39,30 @@ data with the groups applied (`apply_station_groups`, the same call the
 graph build makes for `on`). It then compares the two
 (`data::trip_plan_shadow::compare`) and records aggregates.
 
-Bounds: no database access (the cached graph and the in-memory groups
-only), at most `..._CONCURRENCY` comparisons at once, none unless a planner
-slot is free besides the one it takes (real requests come first), a time
-limit, and a failed, panicked or timed out comparison only counts. It never
-writes. A sampled request with avoid lists, vias, waypoints, a `TfL` or tram
-stop end, transit, an operator rule, `count` or `acrossMidnight` is counted
-as skipped (`unsupported`): those searches carry state built from the
-graph's own interchange data. `on` also changes the operator-running set
+Bounds:
+
+- On the request's path a sampled request costs a sampling decision, a few
+  reads and a spawn. The copy of the interchange data and both searches run
+  in the task, on the blocking pool.
+- No database access (the cached graph and the in-memory groups only), and
+  it never writes.
+- Its own gate admits `..._CONCURRENCY` comparisons at once (default 1). The
+  gate permit is held by each search's blocking closure, so it is released
+  only when the search ends.
+- It takes no permit from the planner's slots (`PLAN_SLOTS`, which real
+  requests and re-plans need and answer 503 without). It only reads their
+  free count, without a lock, as a load heuristic: fewer than 3 of 4 free
+  skips as `load`. The read is approximate by design.
+- The time limit is reporting only: a blocking search cannot be cancelled,
+  so a search past the limit runs to completion, the comparison counts as
+  `timeout`, and the gate stays taken until the search returns (a request
+  sampled meanwhile is skipped `busy`).
+- A failed, panicked or timed out comparison only counts.
+
+A sampled request with avoid lists, vias, waypoints, a `TfL` or tram stop
+end, transit, an operator rule, `count` or `acrossMidnight` is counted as
+skipped (`unsupported`): those searches carry state built from the graph's
+own interchange data. `on` also changes the operator-running set
 (`running`), which an operator filter reads; the shadow does not cover that.
 
 ### Reading the metrics
@@ -57,7 +73,9 @@ All carry the `distant_signal_` prefix.
   `same`: same best itinerary and itineraries; `better`: with the groups a
   journey is found, or the best arrives earlier (arrive-by: leaves later),
   or the same time with fewer changes; `worse`: the opposite; `different`:
-  same best time and changes, other itineraries (an extra option, say);
+  same best time, changes and departure, other itineraries (an extra
+  option, say). With the same arrival and changes, a later departure
+  (arrive-by: an earlier arrival) is `better` and the opposite `worse`;
   `error` and `timeout`: a plan failed or the comparison ran out of time.
 - `api_trip_plan_groups_shadow_skipped_total{reason}`: sampled but not
   compared: `unsupported`, `no_groups` (the table is empty or unread),
@@ -72,13 +90,15 @@ All carry the `distant_signal_` prefix.
   how many minutes.
 - `api_trip_plan_groups_shadow_member_legs_total{scope="best"|"any"}`:
   comparisons where the groups' best (or any) itinerary has a leg that
-  calls at a member CRS (`SPL`, not `STP`): the legs the frontend then
-  shows by their member CRS.
+  calls at a member CRS (`SPL`, not `STP`) and is not an itinerary the `off`
+  plan also has: new exposure to the legs the frontend then shows by their
+  member CRS.
 
-Logs: at most one line a minute per outcome other than `same`, with the
-origin and destination as asked, `departAfter` or `arriveBy`, the time
-rounded down to 30 minutes on the service day's clock, the two best times
-and changes. No user, token or address is in reach of the task.
+Logs: at most one line a minute per outcome other than `same`, and only
+when the origin or the destination is in a station group. A line has the
+origin and destination as asked, `departAfter` or `arriveBy`, the two best
+times (`HH:MM`, `+1d` past midnight) and changes. No time bucket, user,
+token or address.
 
 ### Rollout
 
@@ -88,10 +108,21 @@ and changes. No user, token or address is in reach of the task.
 2. Leave it a few days. Check `skipped_total{reason="no_groups"}` stays 0
    (else the groups table is unread), then the outcomes, the delta
    histograms, the two search-time histograms and the log lines.
-3. Decide. A reasonable rule for `on`: no `worse` or `error` outcomes (or
-   each `worse` explained from its log line), `timeout` near 0, the `on`
-   search p95 within 1.5 times `off`'s, and `better` seen at the group
-   stations the groups exist for. Then set `on`.
+3. Decide. A rule for `on`:
+   - At least 200 compared requests (`total` summed over `better`, `worse`,
+     `same` and `different`), with some `better` at each group station the
+     groups exist for (the log lines and `member_legs_total` show which).
+   - `skipped_total{reason="no_groups"}` 0, `error` 0, `timeout` near 0.
+   - The on-search p95 within 1.5 times off's (and the `ratio` p95 below
+     about 2).
+   - `worse` is not a blocker by itself: some is correct by design, such as
+     the 1 minute walk from the international platforms to `STP` replaced by
+     `STPANCI`'s 35 minute change time. Logs are capped at one a minute per
+     outcome, so not every `worse` can be read: review the `worse` lines that
+     are logged and the `delta_minutes{outcome="worse"}` distribution, and
+     look for a large or common delta, or `worse` where no group change time
+     explains it.
+   Then set `on`.
 4. Rollback at any step: unset the value (or set `off`) and restart; nothing
    persists.
 
@@ -143,3 +174,22 @@ the empty-groups data equals the flag-off data);
 `station_groups_sqlx_tests` reads the migrated schema;
 `crates/trip-planner/tests/differential.rs` keeps covering the flag-off
 searches.
+
+## Deploying the settings (ds-deploy order)
+
+`config_defaults()` lists three env vars the image now reads:
+`TRIP_PLAN_STATION_GROUPS_SHADOW_SAMPLE`, `..._CONCURRENCY` and
+`..._TIMEOUT_MS`. ds-deploy's `check-config-defaults-chart.py` (`unwired`:
+every variable a service reads must be set on its container in at least one
+render, or listed in `UNWIRED`) fails the bump to an image that lists them
+unless ds-deploy knows them first. Order: a ds-deploy PR first, then the api
+bump.
+
+Recommended: wire all three as optional values
+(`api.tripPlanStationGroupsShadowSample`, `...ShadowConcurrency`,
+`...ShadowTimeoutMs`, set only when given), listed in `UNWIRED` with
+`ahead_of_image(value, "ds-api#177")` until the pinned image reads them
+(then the entry is removed). The sample value is needed anyway to use the
+shadow. Fallback if only the switch is wired for now: list the three with
+`no_value("api")` in `UNWIRED`. `api.tripPlanStationGroups` itself takes
+`off`, `shadow` or `on`.

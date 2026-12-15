@@ -2848,11 +2848,12 @@ async fn run_plan(
 /// `TRIP_PLAN_STATION_GROUPS=shadow` (DS-937, [`trip_plan_shadow`]): for a
 /// sampled fraction of requests, plans `request` again in the background,
 /// with and without the station groups, and counts how the plans differ.
-/// Called after the response body is built and returns at once; the
-/// comparison never touches the response, reads no database and only counts.
-/// `comparable` is [`DateInputs::shadow_comparable`] and the request's
-/// shape. With the sample at its default of 0 (or the mode not `shadow`)
-/// this does nothing.
+/// Called after the response body is built and returns at once: on the
+/// request's path it costs the sampling decision and a spawn. The
+/// comparison never touches the response, reads no database and only
+/// counts. `comparable` is [`DateInputs::shadow_comparable`] and the
+/// request's shape. With the sample at its default of 0 (or the mode not
+/// `shadow`) this does nothing.
 fn shadow_station_groups(
     graph: &Arc<trip_planning::PlanningGraph>,
     request: &Arc<PlanRequest>,
@@ -2885,18 +2886,24 @@ fn shadow_station_groups(
 }
 
 /// The sampled, comparable request's shadow: starts the background
-/// comparison, or counts why not (`Err`). `gate` bounds the comparisons at
-/// once and `slots` is the planner's slot pool: one is held for the two
-/// searches, and none is taken unless another stays free for a real request.
-/// The task's result is the comparison, for the tests; it has been recorded
-/// by then.
+/// comparison, or counts why not (`Err`). Nothing heavy runs here: the checks
+/// and a spawn.
+///
+/// `gate` bounds the comparisons at once. Its permit goes to the blocking
+/// closure of every search the task runs, so it is released only when the
+/// last of them returns, even after the comparison timed out. `slots` is the
+/// planner's slot pool (`PLAN_SLOTS`): only its free count is read, to skip
+/// while real requests are busy ([`shadow::MIN_FREE_PLAN_SLOTS`]); the
+/// shadow takes no permit from it, so it can never make a real request
+/// fail. The task's result is the comparison, for the tests; it has been
+/// recorded by then.
 fn start_station_groups_shadow(
     graph: &Arc<trip_planning::PlanningGraph>,
     request: &Arc<PlanRequest>,
-    groups: &ds_store::station_groups::StationGroups,
+    groups: &Arc<ds_store::station_groups::StationGroups>,
     settings: &crate::data::trip_plan_shadow::Settings,
     gate: &'static tokio::sync::Semaphore,
-    slots: &'static tokio::sync::Semaphore,
+    slots: &tokio::sync::Semaphore,
 ) -> Result<
     tokio::task::JoinHandle<
         Result<crate::data::trip_plan_shadow::Comparison, crate::data::trip_plan_shadow::Outcome>,
@@ -2912,26 +2919,47 @@ fn start_station_groups_shadow(
     if crate::data::crs_groups::is_empty(groups) {
         return skip(shadow::SkipReason::NoGroups);
     }
+    if slots.available_permits() < shadow::MIN_FREE_PLAN_SLOTS {
+        return skip(shadow::SkipReason::Load);
+    }
     let Ok(gate) = gate.try_acquire() else {
         return skip(shadow::SkipReason::Busy);
     };
-    if slots.available_permits() < 2 {
-        return skip(shadow::SkipReason::Load);
-    }
-    let Ok(slot) = slots.try_acquire() else {
-        return skip(shadow::SkipReason::Load);
-    };
-    let (graph, request) = (graph.clone(), request.clone());
+    let (graph, request, groups) = (graph.clone(), request.clone(), groups.clone());
     let timeout = settings.timeout;
-    // Built here, off the response's path but before the clock starts: a
-    // copy of the graph's interchange data with the groups applied.
-    let mut grouped = graph.interchange.clone();
-    trip_planning::apply_station_groups(&mut grouped, groups);
-    let grouped = Arc::new(grouped);
     Ok(tokio::spawn(async move {
-        let _gate = gate;
-        let slot: PlanPermit = Arc::new(slot);
-        let sample = shadow::Sample::new(&request.origin, &request.destination, request.time);
+        let permit: PlanPermit = Arc::new(gate);
+        // A copy of the graph's interchange data with the groups applied,
+        // on the blocking pool (it is a few thousand entries, not free).
+        let grouped = {
+            let (graph, permit) = (graph.clone(), permit.clone());
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut grouped = graph.interchange.clone();
+                trip_planning::apply_station_groups(&mut grouped, &groups);
+                Arc::new(grouped)
+            })
+            .await
+        };
+        let Ok(grouped) = grouped else {
+            let sample =
+                shadow::Sample::new(&request.origin, &request.destination, request.time, false);
+            shadow::record_failure(&sample, shadow::Outcome::Error);
+            return Err(shadow::Outcome::Error);
+        };
+        let in_group = [&request.origin, &request.destination]
+            .into_iter()
+            .any(|crs| {
+                grouped
+                    .station_of_crs
+                    .contains_key(&crs.to_ascii_uppercase())
+            });
+        let sample = shadow::Sample::new(
+            &request.origin,
+            &request.destination,
+            request.time,
+            in_group,
+        );
         let is_member = |crs: &str| {
             grouped
                 .station_of_crs
@@ -2940,9 +2968,9 @@ fn start_station_groups_shadow(
         };
         let timed = |graph: Arc<trip_planning::PlanningGraph>,
                      request: Arc<PlanRequest>,
-                     slot: PlanPermit| async move {
+                     permit: PlanPermit| async move {
             let started = std::time::Instant::now();
-            let planned = match run_plan(graph, request, None, slot).await {
+            let planned = match run_plan(graph, request, None, permit).await {
                 Ok(planned) => planned,
                 Err((_, message)) => Err(message),
             };
@@ -2953,8 +2981,8 @@ fn start_station_groups_shadow(
             timeout,
             request.time,
             &is_member,
-            || timed(graph.clone(), request.clone(), slot.clone()),
-            || timed(graph.clone(), on_request, slot.clone()),
+            || timed(graph.clone(), request.clone(), permit.clone()),
+            || timed(graph.clone(), on_request, permit.clone()),
         )
         .await;
         match result {
@@ -8985,6 +9013,10 @@ mod station_groups_shadow_tests {
         serde_json::to_string(&itineraries).unwrap()
     }
 
+    fn held_groups() -> Arc<ds_store::station_groups::StationGroups> {
+        Arc::new(groups())
+    }
+
     #[test]
     fn without_the_shadow_mode_nothing_starts() {
         // The mode is off in the test environment, so this returns before
@@ -8994,26 +9026,28 @@ mod station_groups_shadow_tests {
 
     #[tokio::test]
     async fn the_shadow_never_changes_what_is_served_or_the_graph() {
-        let (graph, request) = (graph(), request("ABW", "SWA"));
-        let before = served(&graph, &request).await;
-        let handle = start_station_groups_shadow(
-            &graph,
-            &request,
-            &groups(),
-            &Settings::default(),
-            semaphore(1),
-            semaphore(4),
-        )
-        .unwrap();
-        let found = handle.await.unwrap().unwrap();
-        // The groups find the Elizabeth line to Great Western change.
-        assert_eq!(found.outcome, Outcome::Better);
-        assert!(found.member_legs_in_best);
-        // The same bytes before and after, and the graph is untouched.
-        assert_eq!(served(&graph, &request).await, before);
-        assert!(graph.interchange.station_of_crs.is_empty());
-        assert_eq!(graph.interchange.crs_to_tiplocs["PAD"], ["PADTON"]);
-        assert_eq!(before, "[[]]");
+        for (from, to, expect) in [("SLO", "OXF", "D1"), ("ABW", "SWA", "")] {
+            let (graph, request) = (graph(), request(from, to));
+            let before = served(&graph, &request).await;
+            // The served plan is a real one (or, with no change allowed
+            // across the Paddington group, an empty one).
+            assert!(before.contains(expect), "{before}");
+            assert_eq!(before.contains("trainUid"), !expect.is_empty(), "{before}");
+            let handle = start_station_groups_shadow(
+                &graph,
+                &request,
+                &held_groups(),
+                &Settings::default(),
+                semaphore(1),
+                semaphore(4),
+            )
+            .unwrap();
+            handle.await.unwrap().unwrap();
+            // The same bytes before and after, and the graph is untouched.
+            assert_eq!(served(&graph, &request).await, before);
+            assert!(graph.interchange.station_of_crs.is_empty());
+            assert_eq!(graph.interchange.crs_to_tiplocs["PAD"], ["PADTON"]);
+        }
     }
 
     #[tokio::test]
@@ -9022,7 +9056,7 @@ mod station_groups_shadow_tests {
         let handle = start_station_groups_shadow(
             &graph(),
             &request("ZZZ", "SWA"),
-            &groups(),
+            &held_groups(),
             &Settings::default(),
             semaphore(1),
             semaphore(4),
@@ -9034,7 +9068,7 @@ mod station_groups_shadow_tests {
     #[tokio::test]
     async fn the_concurrency_cap_load_and_missing_groups_skip() {
         let (graph, request) = (graph(), request("ABW", "SWA"));
-        let start = |groups: &ds_store::station_groups::StationGroups,
+        let start = |groups: &Arc<ds_store::station_groups::StationGroups>,
                      gate: &'static tokio::sync::Semaphore,
                      slots: &'static tokio::sync::Semaphore| {
             start_station_groups_shadow(&graph, &request, groups, &Settings::default(), gate, slots)
@@ -9043,42 +9077,74 @@ mod station_groups_shadow_tests {
         // One comparison at a time: a second is skipped while one is held.
         let gate = semaphore(1);
         let held = gate.try_acquire().unwrap();
-        assert_eq!(start(&groups(), gate, semaphore(4)), Err(SkipReason::Busy));
+        assert_eq!(
+            start(&held_groups(), gate, semaphore(4)),
+            Err(SkipReason::Busy)
+        );
         drop(held);
-        // Real requests come first: a pool with one slot left is not used,
-        // and none is left behind by a skipped comparison.
-        let slots = semaphore(1);
-        assert_eq!(start(&groups(), semaphore(1), slots), Err(SkipReason::Load));
-        assert_eq!(slots.available_permits(), 1);
+        // Fewer than three free planner slots: real requests are busy.
+        let slots = semaphore(2);
+        assert_eq!(
+            start(&held_groups(), semaphore(1), slots),
+            Err(SkipReason::Load)
+        );
+        assert_eq!(slots.available_permits(), 2);
         // No groups read yet.
-        let none = ds_store::station_groups::StationGroups::default();
+        let none = Arc::new(ds_store::station_groups::StationGroups::default());
         assert_eq!(
             start(&none, semaphore(1), semaphore(4)),
             Err(SkipReason::NoGroups)
         );
-        // And the slot and the gate come back after a comparison.
-        let (gate, slots) = (semaphore(1), semaphore(2));
+    }
+
+    /// A running shadow takes nothing from the planner's slots: every one
+    /// is still there for a real request, before, during and after.
+    #[tokio::test]
+    async fn a_running_shadow_never_reduces_the_permits_real_requests_can_take() {
+        let (gate, slots) = (semaphore(1), semaphore(4));
         let handle = start_station_groups_shadow(
-            &graph,
-            &request,
-            &groups(),
+            &graph(),
+            &request("ABW", "SWA"),
+            &held_groups(),
             &Settings::default(),
             gate,
             slots,
         )
         .unwrap();
+        // Started, not finished: all four are free and can all be taken.
+        assert_eq!(slots.available_permits(), 4);
+        drop(slots.try_acquire_many(4).expect("all four slots are free"));
         handle.await.unwrap().unwrap();
-        // The searches' blocking tasks drop their clones as they finish.
-        for _ in 0..50 {
-            if slots.available_permits() == 2 && gate.available_permits() == 1 {
+        assert_eq!(slots.available_permits(), 4);
+        // The gate is the shadow's own, and comes back when the searches end.
+        for _ in 0..100 {
+            if gate.available_permits() == 1 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert_eq!(
-            (slots.available_permits(), gate.available_permits()),
-            (2, 1)
-        );
+        assert_eq!(gate.available_permits(), 1);
+    }
+
+    /// What the response path pays: the checks and a spawn. On the test's
+    /// single-threaded runtime the spawned task cannot have run when the
+    /// function returns, so nothing of the comparison (the interchange copy
+    /// included) was done synchronously; the gate is already held for it.
+    #[tokio::test]
+    async fn starting_the_shadow_does_no_work_before_it_returns() {
+        let gate = semaphore(1);
+        let handle = start_station_groups_shadow(
+            &graph(),
+            &request("ABW", "SWA"),
+            &held_groups(),
+            &Settings::default(),
+            gate,
+            semaphore(4),
+        )
+        .unwrap();
+        assert!(!handle.is_finished());
+        assert_eq!(gate.available_permits(), 0);
+        handle.await.unwrap().unwrap();
     }
 
     #[test]
