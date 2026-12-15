@@ -1379,6 +1379,12 @@ async fn plan_trip_request(
         direct: direct.then_some("all"),
         applied_extra_change_minutes: (change_extra_minutes > 0).then_some(change_extra_minutes),
     };
+    // DS-937: after the body is built, so nothing below can change it.
+    shadow_station_groups(
+        &graph,
+        &request,
+        inputs.shadow_comparable() && count.is_none() && !across_midnight,
+    );
     Ok(Json(body))
 }
 
@@ -1613,6 +1619,22 @@ struct DateInputs {
     /// [`change_extra_for_request`]); 0 for none, and for a journey's own
     /// alternatives (`plan_for_journey`), which apply it themselves.
     change_extra_minutes: u32,
+}
+
+impl DateInputs {
+    /// Whether the station groups shadow ([`shadow_station_groups`]) can
+    /// compare this request: plain origin to destination, nothing built
+    /// from the graph's own interchange data (avoid lists, vias, waypoints,
+    /// access ends, transit) and no operator rule.
+    fn shadow_comparable(&self) -> bool {
+        self.waypoints.is_empty()
+            && self.vias.is_empty()
+            && self.avoid.is_empty()
+            && self.access.is_none()
+            && !self.transit
+            && self.operator_rule.is_none()
+            && self.prefer.is_none()
+    }
 }
 
 /// One service date's finished plan: searched, live-checked (when asked)
@@ -2752,6 +2774,29 @@ impl PlanRequest {
     }
 }
 
+impl PlanRequest {
+    /// This request planned on `interchange` instead.
+    fn with_interchange(&self, interchange: Arc<schedule_query::InterchangeData>) -> PlanRequest {
+        PlanRequest {
+            interchange: Some(interchange),
+            date: self.date,
+            origin: self.origin.clone(),
+            destination: self.destination.clone(),
+            waypoints: self.waypoints.clone(),
+            waypoint_codes: self.waypoint_codes.clone(),
+            time: self.time,
+            avoid: self.avoid.clone(),
+            restrictions: self.restrictions.clone(),
+            vias: self.vias.clone(),
+            via_search: self.via_search.clone(),
+            results: self.results.clone(),
+            alternatives: self.alternatives,
+            max_changes: self.max_changes,
+            prefer: self.prefer.clone(),
+        }
+    }
+}
+
 type PlanPermit = Arc<tokio::sync::SemaphorePermit<'static>>;
 
 /// One planning pass on the blocking pool, holding a clone of the permit.
@@ -2798,6 +2843,159 @@ async fn run_plan(
             "failed to plan trip".to_string(),
         )
     })
+}
+
+/// `TRIP_PLAN_STATION_GROUPS=shadow` (DS-937, [`trip_plan_shadow`]): for a
+/// sampled fraction of requests, plans `request` again in the background,
+/// with and without the station groups, and counts how the plans differ.
+/// Called after the response body is built and returns at once: on the
+/// request's path it costs the sampling decision and a spawn. The
+/// comparison never touches the response, reads no database and only
+/// counts. `comparable` is [`DateInputs::shadow_comparable`] and the
+/// request's shape. With the sample at its default of 0 (or the mode not
+/// `shadow`) this does nothing.
+fn shadow_station_groups(
+    graph: &Arc<trip_planning::PlanningGraph>,
+    request: &Arc<PlanRequest>,
+    comparable: bool,
+) {
+    use crate::data::trip_plan_shadow as shadow;
+    use rand::Rng as _;
+
+    if trip_planning::station_groups_mode() != trip_planning::StationGroupsMode::Shadow {
+        return;
+    }
+    let settings = shadow::settings();
+    if !shadow::sampled(settings.sample, rand::thread_rng().gen_range(0.0..1.0)) {
+        return;
+    }
+    if !comparable {
+        shadow::record_skip(shadow::SkipReason::Unsupported);
+        return;
+    }
+    // The task's handle is dropped: it runs on its own and reports only
+    // through the metrics.
+    drop(start_station_groups_shadow(
+        graph,
+        request,
+        &crate::data::crs_groups::current(),
+        settings,
+        shadow::gate(),
+        &PLAN_SLOTS,
+    ));
+}
+
+/// The sampled, comparable request's shadow: starts the background
+/// comparison, or counts why not (`Err`). Nothing heavy runs here: the checks
+/// and a spawn.
+///
+/// `gate` bounds the comparisons at once. Its permit goes to the blocking
+/// closure of every search the task runs, so it is released only when the
+/// last of them returns, even after the comparison timed out. `slots` is the
+/// planner's slot pool (`PLAN_SLOTS`): only its free count is read, to skip
+/// while real requests are busy ([`shadow::MIN_FREE_PLAN_SLOTS`]); the
+/// shadow takes no permit from it, so it can never make a real request
+/// fail. The task's result is the comparison, for the tests; it has been
+/// recorded by then.
+fn start_station_groups_shadow(
+    graph: &Arc<trip_planning::PlanningGraph>,
+    request: &Arc<PlanRequest>,
+    groups: &Arc<ds_store::station_groups::StationGroups>,
+    settings: &crate::data::trip_plan_shadow::Settings,
+    gate: &'static tokio::sync::Semaphore,
+    slots: &tokio::sync::Semaphore,
+) -> Result<
+    tokio::task::JoinHandle<
+        Result<crate::data::trip_plan_shadow::Comparison, crate::data::trip_plan_shadow::Outcome>,
+    >,
+    crate::data::trip_plan_shadow::SkipReason,
+> {
+    use crate::data::trip_plan_shadow as shadow;
+
+    let skip = |reason: shadow::SkipReason| {
+        shadow::record_skip(reason);
+        Err(reason)
+    };
+    if crate::data::crs_groups::is_empty(groups) {
+        return skip(shadow::SkipReason::NoGroups);
+    }
+    if slots.available_permits() < shadow::MIN_FREE_PLAN_SLOTS {
+        return skip(shadow::SkipReason::Load);
+    }
+    let Ok(gate) = gate.try_acquire() else {
+        return skip(shadow::SkipReason::Busy);
+    };
+    let (graph, request, groups) = (graph.clone(), request.clone(), groups.clone());
+    let timeout = settings.timeout;
+    Ok(tokio::spawn(async move {
+        let permit: PlanPermit = Arc::new(gate);
+        // A copy of the graph's interchange data with the groups applied,
+        // on the blocking pool (it is a few thousand entries, not free).
+        let grouped = {
+            let (graph, permit) = (graph.clone(), permit.clone());
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut grouped = graph.interchange.clone();
+                trip_planning::apply_station_groups(&mut grouped, &groups);
+                Arc::new(grouped)
+            })
+            .await
+        };
+        let Ok(grouped) = grouped else {
+            let sample =
+                shadow::Sample::new(&request.origin, &request.destination, request.time, false);
+            shadow::record_failure(&sample, shadow::Outcome::Error);
+            return Err(shadow::Outcome::Error);
+        };
+        let in_group = [&request.origin, &request.destination]
+            .into_iter()
+            .any(|crs| {
+                grouped
+                    .station_of_crs
+                    .contains_key(&crs.to_ascii_uppercase())
+            });
+        let sample = shadow::Sample::new(
+            &request.origin,
+            &request.destination,
+            request.time,
+            in_group,
+        );
+        let is_member = |crs: &str| {
+            grouped
+                .station_of_crs
+                .get(crs)
+                .is_some_and(|station| station != crs)
+        };
+        let timed = |graph: Arc<trip_planning::PlanningGraph>,
+                     request: Arc<PlanRequest>,
+                     permit: PlanPermit| async move {
+            let started = std::time::Instant::now();
+            let planned = match run_plan(graph, request, None, permit).await {
+                Ok(planned) => planned,
+                Err((_, message)) => Err(message),
+            };
+            (planned, started.elapsed())
+        };
+        let on_request = Arc::new(request.with_interchange(grouped.clone()));
+        let result = shadow::run(
+            timeout,
+            request.time,
+            &is_member,
+            || timed(graph.clone(), request.clone(), permit.clone()),
+            || timed(graph.clone(), on_request, permit.clone()),
+        )
+        .await;
+        match result {
+            Ok((comparison, timings)) => {
+                shadow::record(&sample, &comparison, Some(timings));
+                Ok(comparison)
+            }
+            Err(outcome) => {
+                shadow::record_failure(&sample, outcome);
+                Err(outcome)
+            }
+        }
+    }))
 }
 
 /// What the live overlay did, for the response's top-level `live`.
@@ -8754,5 +8952,229 @@ mod db_tests {
         );
 
         cleanup_live(&pool, &uids, "TWKNET").await;
+    }
+}
+
+/// `TRIP_PLAN_STATION_GROUPS=shadow` (DS-937): the background comparison on
+/// the St Pancras, Paddington and Reading network of
+/// `data::trip_plan_shadow`'s tests.
+#[cfg(test)]
+mod station_groups_shadow_tests {
+    use super::*;
+    use crate::data::trip_plan_shadow::tests::{base, date, groups, network};
+    use crate::data::trip_plan_shadow::{Outcome, Settings, SkipReason};
+
+    fn graph() -> Arc<trip_planning::PlanningGraph> {
+        Arc::new(trip_planning::PlanningGraph {
+            connections: network(),
+            interchange: base(),
+            passes: schedule_query::PassIndex::default(),
+            transit: None,
+            operators: planner_operators::OperatorTable::default(),
+            running: schedule_query::OperatorMask::default(),
+        })
+    }
+
+    fn request(origin: &str, destination: &str) -> Arc<PlanRequest> {
+        Arc::new(PlanRequest {
+            interchange: None,
+            date: date(),
+            origin: origin.to_string(),
+            destination: destination.to_string(),
+            waypoints: Vec::new(),
+            waypoint_codes: None,
+            time: trip_planning_itinerary::TimeBound::DepartAfter(470),
+            avoid: trip_planning_itinerary::AvoidLists::default(),
+            restrictions: None,
+            vias: Vec::new(),
+            via_search: None,
+            results: "fastest".to_string(),
+            alternatives: false,
+            max_changes: 4,
+            prefer: None,
+        })
+    }
+
+    fn semaphore(permits: usize) -> &'static tokio::sync::Semaphore {
+        Box::leak(Box::new(tokio::sync::Semaphore::new(permits)))
+    }
+
+    async fn served(
+        graph: &Arc<trip_planning::PlanningGraph>,
+        request: &Arc<PlanRequest>,
+    ) -> String {
+        let slots = semaphore(1);
+        let permit: PlanPermit = Arc::new(slots.try_acquire().unwrap());
+        let segments = run_plan(graph.clone(), request.clone(), None, permit)
+            .await
+            .unwrap()
+            .unwrap();
+        let itineraries: Vec<_> = segments.iter().map(|s| &s.itineraries).collect();
+        serde_json::to_string(&itineraries).unwrap()
+    }
+
+    fn held_groups() -> Arc<ds_store::station_groups::StationGroups> {
+        Arc::new(groups())
+    }
+
+    #[test]
+    fn without_the_shadow_mode_nothing_starts() {
+        // The mode is off in the test environment, so this returns before
+        // sampling: no runtime is needed to spawn anything.
+        shadow_station_groups(&graph(), &request("ABW", "SWA"), true);
+    }
+
+    #[tokio::test]
+    async fn the_shadow_never_changes_what_is_served_or_the_graph() {
+        for (from, to, expect) in [("SLO", "OXF", "D1"), ("ABW", "SWA", "")] {
+            let (graph, request) = (graph(), request(from, to));
+            let before = served(&graph, &request).await;
+            // The served plan is a real one (or, with no change allowed
+            // across the Paddington group, an empty one).
+            assert!(before.contains(expect), "{before}");
+            assert_eq!(before.contains("trainUid"), !expect.is_empty(), "{before}");
+            let handle = start_station_groups_shadow(
+                &graph,
+                &request,
+                &held_groups(),
+                &Settings::default(),
+                semaphore(1),
+                semaphore(4),
+            )
+            .unwrap();
+            handle.await.unwrap().unwrap();
+            // The same bytes before and after, and the graph is untouched.
+            assert_eq!(served(&graph, &request).await, before);
+            assert!(graph.interchange.station_of_crs.is_empty());
+            assert_eq!(graph.interchange.crs_to_tiplocs["PAD"], ["PADTON"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_plan_is_swallowed_and_counted() {
+        // An unknown origin: both plans fail validation.
+        let handle = start_station_groups_shadow(
+            &graph(),
+            &request("ZZZ", "SWA"),
+            &held_groups(),
+            &Settings::default(),
+            semaphore(1),
+            semaphore(4),
+        )
+        .unwrap();
+        assert_eq!(handle.await.unwrap().unwrap_err(), Outcome::Error);
+    }
+
+    #[tokio::test]
+    async fn the_concurrency_cap_load_and_missing_groups_skip() {
+        let (graph, request) = (graph(), request("ABW", "SWA"));
+        let start = |groups: &Arc<ds_store::station_groups::StationGroups>,
+                     gate: &'static tokio::sync::Semaphore,
+                     slots: &'static tokio::sync::Semaphore| {
+            start_station_groups_shadow(&graph, &request, groups, &Settings::default(), gate, slots)
+                .map(|_| ())
+        };
+        // One comparison at a time: a second is skipped while one is held.
+        let gate = semaphore(1);
+        let held = gate.try_acquire().unwrap();
+        assert_eq!(
+            start(&held_groups(), gate, semaphore(4)),
+            Err(SkipReason::Busy)
+        );
+        drop(held);
+        // Fewer than three free planner slots: real requests are busy.
+        let slots = semaphore(2);
+        assert_eq!(
+            start(&held_groups(), semaphore(1), slots),
+            Err(SkipReason::Load)
+        );
+        assert_eq!(slots.available_permits(), 2);
+        // No groups read yet.
+        let none = Arc::new(ds_store::station_groups::StationGroups::default());
+        assert_eq!(
+            start(&none, semaphore(1), semaphore(4)),
+            Err(SkipReason::NoGroups)
+        );
+    }
+
+    /// A running shadow takes nothing from the planner's slots: every one
+    /// is still there for a real request, before, during and after.
+    #[tokio::test]
+    async fn a_running_shadow_never_reduces_the_permits_real_requests_can_take() {
+        let (gate, slots) = (semaphore(1), semaphore(4));
+        let handle = start_station_groups_shadow(
+            &graph(),
+            &request("ABW", "SWA"),
+            &held_groups(),
+            &Settings::default(),
+            gate,
+            slots,
+        )
+        .unwrap();
+        // Started, not finished: all four are free and can all be taken.
+        assert_eq!(slots.available_permits(), 4);
+        drop(slots.try_acquire_many(4).expect("all four slots are free"));
+        handle.await.unwrap().unwrap();
+        assert_eq!(slots.available_permits(), 4);
+        // The gate is the shadow's own, and comes back when the searches end.
+        for _ in 0..100 {
+            if gate.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate.available_permits(), 1);
+    }
+
+    /// What the response path pays: the checks and a spawn. On the test's
+    /// single-threaded runtime the spawned task cannot have run when the
+    /// function returns, so nothing of the comparison (the interchange copy
+    /// included) was done synchronously; the gate is already held for it.
+    #[tokio::test]
+    async fn starting_the_shadow_does_no_work_before_it_returns() {
+        let gate = semaphore(1);
+        let handle = start_station_groups_shadow(
+            &graph(),
+            &request("ABW", "SWA"),
+            &held_groups(),
+            &Settings::default(),
+            gate,
+            semaphore(4),
+        )
+        .unwrap();
+        assert!(!handle.is_finished());
+        assert_eq!(gate.available_permits(), 0);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn only_plain_requests_are_comparable() {
+        let inputs = |tweak: fn(&mut DateInputs)| {
+            let mut inputs = DateInputs {
+                origin: "ABW".to_string(),
+                destination: "SWA".to_string(),
+                waypoints: Vec::new(),
+                waypoint_codes: None,
+                avoid: trip_planning_itinerary::AvoidLists::default(),
+                vias: Vec::new(),
+                via_codes: Vec::new(),
+                results: "fastest".to_string(),
+                alternatives: false,
+                max_changes: 4,
+                live_requested: false,
+                operator_rule: None,
+                prefer: None,
+                access: None,
+                transit: false,
+                change_extra_minutes: 0,
+            };
+            tweak(&mut inputs);
+            inputs.shadow_comparable()
+        };
+        assert!(inputs(|_| {}));
+        assert!(inputs(|i| i.change_extra_minutes = 5));
+        assert!(!inputs(|i| i.waypoints.push("RDG".to_string())));
+        assert!(!inputs(|i| i.vias.push("RDG".to_string())));
+        assert!(!inputs(|i| i.transit = true));
     }
 }

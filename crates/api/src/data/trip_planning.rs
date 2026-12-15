@@ -319,30 +319,69 @@ pub async fn fetch_interchange_data_with(
 }
 
 /// `TRIP_PLAN_STATION_GROUPS` (chart `api.tripPlanStationGroups`), default
-/// false: plan changes inside a station group (`station_crs_groups`: St
+/// off: plan changes inside a station group (`station_crs_groups`: St
 /// Pancras `STP` over Thameslink's `SPL`, Paddington `PAD` over `PDX`) as
-/// changes inside one station. See [`apply_station_groups`].
+/// changes inside one station. See [`apply_station_groups`] and
+/// [`StationGroupsMode`].
 pub const STATION_GROUPS_ENV: &str = "TRIP_PLAN_STATION_GROUPS";
 
-/// The flag, read once.
-pub fn station_groups_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        parse_station_groups(std::env::var(STATION_GROUPS_ENV).ok().as_deref())
-    });
-    *ENABLED
+/// What `TRIP_PLAN_STATION_GROUPS` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StationGroupsMode {
+    /// The planner treats every CRS on its own (the behaviour before
+    /// DS-638).
+    #[default]
+    Off,
+    /// Serve the `off` result, and for a sampled fraction of `/Trips/plan`
+    /// requests also plan with the groups in the background and count how
+    /// the two differ (`data::trip_plan_shadow`). Nothing else changes.
+    Shadow,
+    /// Plan with the groups.
+    On,
 }
 
-fn parse_station_groups(raw: Option<&str>) -> bool {
+impl StationGroupsMode {
+    /// The setting's value as the chart writes it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::On => "on",
+        }
+    }
+}
+
+/// The mode, read once.
+pub fn station_groups_mode() -> StationGroupsMode {
+    static MODE: std::sync::LazyLock<StationGroupsMode> = std::sync::LazyLock::new(|| {
+        parse_station_groups(std::env::var(STATION_GROUPS_ENV).ok().as_deref())
+    });
+    *MODE
+}
+
+/// Whether the planner plans with the groups: the mode is `on`. `shadow`
+/// does not (the served plans are the `off` ones).
+pub fn station_groups_enabled() -> bool {
+    station_groups_mode() == StationGroupsMode::On
+}
+
+/// `off`, `shadow` or `on` (any case; `true` and `false`, the values before
+/// `shadow` existed, still mean `on` and `off`). Blank is `off`, and so is
+/// anything else, with a warning: a typo never turns the groups on.
+fn parse_station_groups(raw: Option<&str>) -> StationGroupsMode {
     match raw.map(str::trim) {
-        None | Some("") => false,
-        Some(raw) if raw.eq_ignore_ascii_case("true") => true,
-        Some(raw) if raw.eq_ignore_ascii_case("false") => false,
+        None | Some("") => StationGroupsMode::Off,
+        Some(raw) if raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("on") => {
+            StationGroupsMode::On
+        }
+        Some(raw) if raw.eq_ignore_ascii_case("shadow") => StationGroupsMode::Shadow,
+        Some(raw) if raw.eq_ignore_ascii_case("false") || raw.eq_ignore_ascii_case("off") => {
+            StationGroupsMode::Off
+        }
         Some(raw) => {
-            tracing::warn!(
-                raw,
-                "invalid {STATION_GROUPS_ENV}; using the default (false)"
-            );
-            false
+            tracing::warn!(raw, "invalid {STATION_GROUPS_ENV}; using the default (off)");
+            StationGroupsMode::Off
         }
     }
 }
@@ -2345,12 +2384,18 @@ mod station_group_tests {
 
     #[test]
     fn the_flag_is_off_unless_it_says_true() {
-        assert!(!parse_station_groups(None));
-        assert!(!parse_station_groups(Some("")));
-        assert!(!parse_station_groups(Some("false")));
-        assert!(!parse_station_groups(Some("yes")));
-        assert!(parse_station_groups(Some("true")));
-        assert!(parse_station_groups(Some(" TRUE ")));
+        use StationGroupsMode::{Off, On, Shadow};
+        assert_eq!(parse_station_groups(None), Off);
+        assert_eq!(parse_station_groups(Some("")), Off);
+        assert_eq!(parse_station_groups(Some("false")), Off);
+        assert_eq!(parse_station_groups(Some("off")), Off);
+        assert_eq!(parse_station_groups(Some("yes")), Off);
+        assert_eq!(parse_station_groups(Some("shadow ")), Shadow);
+        assert_eq!(parse_station_groups(Some("SHADOW")), Shadow);
+        assert_eq!(parse_station_groups(Some("true")), On);
+        assert_eq!(parse_station_groups(Some(" TRUE ")), On);
+        assert_eq!(parse_station_groups(Some("on")), On);
+        assert_eq!(StationGroupsMode::default().as_str(), "off");
     }
 
     #[test]
