@@ -623,7 +623,17 @@ irish_rail_live: string | null,
  * `irish_rail_timetable`. `None` until the first delivery, and while
  * the feed is off.
  */
-northern_ireland_stations: string | null, };
+northern_ireland_stations: string | null, 
+/**
+ * When live train data last arrived from the Darwin Push Port: the
+ * newest Darwin message time across its topics, from the
+ * `ingest_freshness` marker (source `common::darwin::FRESHNESS_SOURCE`,
+ * clamped by the writer to its clock plus two minutes), the same marker
+ * the station board's live data note reads. `None` until the feed first
+ * reports; after that the last message time, however old (at most two
+ * minutes in the future: treat a future value as "just now").
+ */
+darwin_pushport: string | null, };
 
 /**
  * How confident are we in this status?

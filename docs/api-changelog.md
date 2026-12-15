@@ -3,6 +3,20 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-15: `GET /public/freshness` reports the Darwin Push Port (DS-939)
+
+Additive. One new field, an ISO 8601 timestamp or `null`, in the endpoint's
+existing snake_case:
+
+- `darwin_pushport`: when live train data last arrived from the Darwin Push
+  Port (the newest Darwin message time, from the same marker as the station
+  board's `liveDataAsOf`).
+
+`null` until the feed first reports; after that the last message time,
+however old (at most 2 minutes in the future: treat a future value as "just
+now"). A client built against an older api sees the field absent, so treat
+`undefined` and `null` alike. DS-MCP: no change needed.
+
 ## 2026-12-14: planner station groups can run in shadow (DS-937)
 
 No new fields, values or breaking change. `TRIP_PLAN_STATION_GROUPS` (off by
