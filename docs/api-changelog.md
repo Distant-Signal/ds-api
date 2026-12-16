@@ -13,19 +13,25 @@ endpoint's existing snake_case:
   `ingest_freshness` marker with source `station-samples`, the "data as of"
   time of the newest applied snapshot.
 - `timetables_published`: when the trip planner's timetable data was last
-  published, `MAX(completed_at)` of `schedule_reference_publishes` (a row is
-  written only when a whole delivery has finished publishing). Unlike
-  `schedule_feed`, which is when the CIF file arrived, this is when the
-  derived tables the planner searches became current.
+  published, `MAX(completed_at)` of `schedule_reference_publishes`. A row is
+  written when a whole delivery has finished publishing and is updated if
+  the same delivery is published again, so the value can move forward
+  without a new timetable. Unlike `schedule_feed`, which is when the CIF
+  file arrived, this is when the derived tables the planner searches
+  became current. It is a different clock from the
+  `DistantSignalScheduleReferencePublishStale` alert (the delivery's own
+  timestamp) and the same read as the planner graph cache's
+  `latest_schedule_publish`.
 
 Both are `null` until the source first reports; after that the last time,
 however old. `station_samples` is at most 2 minutes in the future (the
 writer's clamp): treat a future value as "just now". A client built against
 an older api sees the fields absent, so treat `undefined` and `null` alike.
-No existing value changes; two doc comments were corrected (`tfl` is the
-`tfl` marker, not `line_status.computed_at`; `corpus` is
-`GREATEST(MAX(delivered_at), MAX(redelivered_at))`, a redelivery time that
-can read younger than the weekly extract). DS-MCP: no change needed.
+No existing value changes; three doc comments were corrected
+(`schedule_feed` is the newest `schedule_feed_ingests.delivered_at`, not a
+`/private` push; `tfl` is the `tfl` marker, not `line_status.computed_at`;
+`corpus` is `GREATEST(MAX(delivered_at), MAX(redelivered_at))`, a
+redelivery time that can read younger than the weekly extract). DS-MCP: no change needed.
 
 ## 2026-12-15: `GET /public/freshness` reports the Darwin Push Port (DS-939)
 

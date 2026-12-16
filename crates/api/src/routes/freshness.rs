@@ -36,18 +36,18 @@ pub struct DataFreshness {
     /// only when the reports list is non-empty, so an empty report does not
     /// move it).
     pub tfl: Option<DateTime<Utc>>,
-    /// When a CIF SCHEDULE feed delivery was last recorded by
-    /// `schedule-ingest`'s push to `/private/schedule-feed-ingests`. Its own
-    /// new source, not previously reported by this endpoint.
+    /// When the newest CIF SCHEDULE feed delivery arrived: the newest
+    /// `schedule_feed_ingests.delivered_at`, written into the database by
+    /// `schedule-ingest` when it records a delivery.
     pub schedule_feed: Option<DateTime<Utc>>,
     /// When the Network Rail CORPUS extract was last delivered:
     /// `GREATEST(MAX(delivered_at), MAX(redelivered_at))` over
     /// `corpus_deliveries` (the same read as
-    /// `data::corpus::last_corpus_delivery`). Extracts arrive weekly, but
-    /// this is the time the newest copy was last (re)delivered: a
-    /// redelivery of an identical extract moves `redelivered_at` forward, so
-    /// the value can read younger than the extract itself. `None` until the first load, and for as long
-    /// as `scheduleFeed.corpus.enabled` stays off.
+    /// `ds_store::corpus::last_corpus_delivery`). Extracts arrive weekly,
+    /// but this is the time the newest copy was last (re)delivered: a
+    /// redelivery of an identical extract moves `redelivered_at` forward,
+    /// so the value can read younger than the extract itself. `None` until the
+    /// first load, and for as long as `scheduleFeed.corpus.enabled` stays off.
     pub corpus: Option<DateTime<Utc>>,
     /// When the Republic of Ireland timetable (Irish Rail's services from
     /// the National Transport Authority's GTFS, poller-irish-rail-gtfs,
@@ -86,10 +86,15 @@ pub struct DataFreshness {
     /// When the trip planner's timetable data was last published:
     /// `MAX(schedule_reference_publishes.completed_at)`, the moment
     /// `schedule-reference` finished publishing a whole delivery's derived
-    /// tables (a row is written only then). Unlike `schedule_feed`, the
-    /// arrival of the CIF file, this is when the data the planner searches
-    /// became current. `None` until the first publish; after that the last
-    /// time, however old.
+    /// tables. A row is written when a delivery finishes publishing and is
+    /// updated (`completed_at = now()`) if the same delivery is published
+    /// again, so the value can move forward without a new timetable. Unlike
+    /// `schedule_feed`, the arrival of the CIF file, this is when the data
+    /// the planner searches became current. It is a different clock from
+    /// the `DistantSignalScheduleReferencePublishStale` alert (which uses
+    /// the delivery's own timestamp) and the same read as the planner graph
+    /// cache's `latest_schedule_publish`. `None` until the first publish;
+    /// after that the last time, however old.
     pub timetables_published: Option<DateTime<Utc>>,
 }
 
