@@ -39,6 +39,7 @@ pub mod journey_revisions;
 pub mod journey_templates;
 pub mod journeys;
 pub mod leave_by;
+pub mod leg_arrival;
 pub mod leg_outcomes;
 pub mod leg_snapshot;
 pub mod leg_tickets;

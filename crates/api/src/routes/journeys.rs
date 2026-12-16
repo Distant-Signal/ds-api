@@ -1819,6 +1819,23 @@ pub(crate) struct JourneyLegDetailResponse {
     /// When the leg's copy was last written; set only when `trainDetail` is
     /// `snapshot`. Additive, 2026-11-21.
     snapshot_at: Option<DateTime<Utc>>,
+    /// Whether the passenger has got to this leg's own destination
+    /// (additive, 2026-12-16), by `data::leg_arrival`: the train reported
+    /// an arrival there after the leg's boarding (a departure from there,
+    /// for a leg that is not a loop and does not end at its train's
+    /// origin), or the leg's outcome is recorded and can be trusted: with
+    /// such a report, or the train completed, or its data settled (pruned
+    /// and past, or over a day old); a recorded cancellation only with
+    /// such a report. A recorded `completed` train with no delay counts,
+    /// the train is over. It holds after the `trains` row is pruned. It
+    /// does not wait for the whole train to finish, and a train cancelled
+    /// or still running beyond the destination does not undo it. `false`
+    /// for an untracked leg, one with no destination, and one with no
+    /// matched train and no trusted recorded outcome.
+    arrived_at_destination: bool,
+    /// When the train reported its arrival at the leg's destination, when
+    /// known; `null` before it, and for a leg recorded without one.
+    arrived_at: Option<DateTime<Utc>>,
     /// `null` when the leg has no matched train yet, or no known
     /// origin/destination to check against (nothing to report -- not
     /// "checked and clean"). See `station_skip.rs` and this plan's §5.2.
@@ -2491,6 +2508,16 @@ async fn build_journey_detail_response(
                 std::collections::HashMap::default()
             });
 
+    // Each leg's delay at its OWN destination and whether it has arrived
+    // (`data::leg_arrival`), not at the subscription's pin. Best effort: on
+    // a failed read the legs keep the pin-based delay and report no arrival.
+    let leg_arrivals = crate::data::leg_arrival::for_legs(&app.database, &leg_rows, &states)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = ?err, journey_id, "could not read leg arrivals; serving the pin-based delay");
+            vec![crate::data::leg_arrival::LegArrival::default(); leg_rows.len()]
+        });
+
     // Every leg's ETA overlay, then every leg's stop list in one batched
     // build. Cloned, not removed: two legs could in principle name one
     // subscription, and each must still render it.
@@ -2498,9 +2525,16 @@ async fn build_journey_detail_response(
         .iter()
         .enumerate()
         .filter_map(|(index, leg)| {
-            let state = leg
+            let mut state = leg
                 .train_subscription_id
                 .and_then(|id| states.get(&id).cloned())?;
+            let arrival = leg_arrivals[index];
+            if arrival.retargeted {
+                crate::data::stop_delay::PublicDelayFields::set_public_delay(
+                    &mut state,
+                    arrival.delay,
+                );
+            }
             let origin_board = crate::routes::train::darwin_blend_origin_crs(&state)
                 .and_then(|crs| boards.get(&crate::data::queries::normalize_code(crs)));
             Some((
@@ -2598,6 +2632,7 @@ async fn build_journey_detail_response(
         .zip(timetables)
         .enumerate()
     {
+        let arrival = leg_arrivals[leg_index];
         let (train_detail, snapshot_at) = train_details
             .get(&leg_index)
             .copied()
@@ -2673,6 +2708,8 @@ async fn build_journey_detail_response(
             tracked_train_state,
             train_detail,
             snapshot_at,
+            arrived_at_destination: arrival.arrived,
+            arrived_at: arrival.arrived_at,
             leg_skip,
             kind: leg.kind,
             transit_mode: leg.transit_mode,
@@ -2708,10 +2745,13 @@ async fn build_journey_detail_response(
             id: leg.id,
             is_train: leg.kind == journeys::LEG_KIND_TRAIN && leg.tracked_train_state.is_some(),
             trains_id: leg.tracked_train_state.as_ref().and_then(|s| s.trains_id),
-            cancelled: leg
-                .tracked_train_state
-                .as_ref()
-                .is_some_and(|s| s.status.as_deref() == Some("cancelled")),
+            // A train cancelled after the passenger got off is not a
+            // cancelled leg.
+            cancelled: !leg.arrived_at_destination
+                && leg
+                    .tracked_train_state
+                    .as_ref()
+                    .is_some_and(|s| s.status.as_deref() == Some("cancelled")),
             skipped: leg
                 .leg_skip
                 .as_ref()

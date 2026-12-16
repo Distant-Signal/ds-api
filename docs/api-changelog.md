@@ -3,6 +3,75 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-16: journey detail legs are judged at the leg's own destination (DS-954)
+
+A change of meaning, plus two additive fields. On `GET /Journeys/{id}`, its
+share-link twin `GET /Journeys/shared/{token}` and a group member's read of a
+journey, each leg's `trackedTrainState.delayMinutes` (with `delayBasis` and
+`delayProvisional`) used to be measured at the subscription's PIN
+destination, which can be a later stop than the one the passenger gets off
+at (a leg Euston to Milton Keynes on a train pinned to Stafford showed the
+forecast to Stafford, hours after the passenger arrived). It is now measured
+at the LEG's destination: the leg's own `destinationCrs`, else the pin, else
+the train's. A leg with no destination anywhere is unchanged. The rule, in
+order:
+
+1. The leg's outcome is recorded (`final_recorded_at`), is not a
+   cancellation with no delay, and can be trusted: the evidence in rule 2
+   exists, or the train is `completed`, or its data is settled (the
+   train's data is gone and the service date is past, or the service date
+   is over a day old). "Before today" alone is not enough: the hourly
+   sweep can record a leg on a departure from a loop's start, and an
+   overnight train is still running after midnight. A recorded
+   cancellation is trusted only with the rule 2 evidence. Then
+   `delayMinutes` is the delay measured at the destination when the
+   evidence gives one, else the recorded delay (`delayBasis: "public"`,
+   `delayProvisional: false`), or `null` when none was recorded, never a
+   forecast to another stop. A recorded `completed` train with no delay
+   counts as arrived (the train is over). This holds after the train's
+   data is pruned (about 30 days), which is how an old leg is served.
+2. The evidence of arrival, a TRUST report at the leg's destination made
+   after the leg's boarding (later than the train's earliest departure
+   from the leg's origin; with none reported, later than the
+   subscription's scheduled departure where the leg boards at the
+   subscription's own origin) and already made: an arrival, with
+   `delayMinutes` that arrival's variation against the public timetable,
+   not provisional; or, for a leg that is not a loop and does not end at
+   its train's origin, a departure from there (some stations report only
+   that), with `arrivedAt` `null`. A loop leg, or one ending at its
+   train's origin, needs the real arrival. Limits: with no reported origin
+   departure and a leg not boarding at the subscription's origin, nothing
+   bounds the boarding below; a station visited twice uses the first
+   origin departure.
+3. Otherwise `delayMinutes` is the live forecast at the leg's destination,
+   `delayProvisional: true`, as before. A delay measured without the
+   evidence above (a loop's own departure, a report before boarding) is
+   not served as measured: it is the train's running delay,
+   `delayBasis: "working"`, provisional.
+
+Each leg is judged on its own ends, so two legs on one tracked train do not
+share an answer. New on each leg in the response, additive (always present, so DS-MCP and
+other clients that model the response as a closed type must add both):
+
+- `arrivedAtDestination` (bool): rule 1 or 2 held, with or without the
+  train's data. It does not wait for the
+  train to finish: the whole train may still be `en_route`, or be cancelled
+  beyond the leg's destination, and the leg has still arrived (the train's
+  `status` stays the whole train's). `false` for an untracked leg, one
+  with no destination, and one with no matched train and no trusted
+  recorded outcome.
+- `arrivedAt` (ISO 8601 or `null`): when TRUST reported the arrival at the
+  leg's destination; `null` before it and for a leg recorded without one.
+
+A cancelled train that reported an arrival at the leg's destination before
+the cancellation is not a cancelled leg: the journey page's break logic
+and the break sweep no longer treat it as one. Clients should read a finished leg from
+`arrivedAtDestination`, not from the whole train's `status` being
+`completed`. Not changed: `GET /groups/{id}/journeys` and
+`GET /groups/shared-journeys` still measure at the first train leg's pin
+destination (see the table below); `GET /Journeys/mine` already used the
+current leg's destination.
+
 ## 2026-12-16: `GET /public/freshness` reports station samples and timetable publishes (DS-945)
 
 Additive. Two new fields, each an ISO 8601 timestamp or `null`, in the
@@ -7304,7 +7373,7 @@ means there:
 | `GET /Train/{trackingId}` | `delayMinutes` | the pin destination |
 | `GET /Train/mine` | `[].delayMinutes` | the pin destination |
 | `GET /Journeys/mine` | `[].delayMinutes` | the current leg's destination |
-| `GET /Journeys/{id}` (and its share-link twin) | each leg's tracked-train `delayMinutes` | that subscription's pin destination |
+| `GET /Journeys/{id}` (and its share-link twin) | each leg's tracked-train `delayMinutes` | the leg's own destination (2026-12-16; before, the subscription's pin destination) |
 | `GET /groups/{id}/trains`, `GET /groups/shared-trains` | `delayMinutes` | the sharer's pin destination |
 | `GET /groups/{id}/journeys`, `GET /groups/shared-journeys` | `delayMinutes` | the first leg's pin destination |
 | `GET /Train/by-uid/{uid}/{date}` | `delayMinutes` | no stop of the user's own: the latest call the train reported at (an arrival or departure, never a pass); before any, TRUST's running delay with `delayBasis: "working"` |
