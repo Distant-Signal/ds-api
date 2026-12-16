@@ -581,24 +581,27 @@ attribution?: Array<TransitAttribution>, total: number, delayed: number, cancell
 
 export type DataFreshness = { stations: string | null, tocs: string | null, incidents: string | null, 
 /**
- * When `TfL` line status last landed. Unlike its three siblings this is
- * not a poller-fed raw table but the `computed_at` of the TfL-owned
- * `line_status` rows themselves — for this source, ingest and
- * computation are the same event.
+ * When `TfL` line status last landed: the `tfl` `ingest_freshness`
+ * marker, the "data as of" time of the newest reports applied (recorded
+ * only when the reports list is non-empty, so an empty report does not
+ * move it).
  */
 tfl: string | null, 
 /**
- * When a CIF SCHEDULE feed delivery was last recorded by
- * `schedule-ingest`'s push to `/private/schedule-feed-ingests`. Its own
- * new source, not previously reported by this endpoint.
+ * When the newest CIF SCHEDULE feed delivery arrived: the newest
+ * `schedule_feed_ingests.delivered_at`, written into the database by
+ * `schedule-ingest` when it records a delivery.
  */
 schedule_feed: string | null, 
 /**
- * The `delivered_at` (the delivered file's own mtime) of the newest
- * Network Rail CORPUS extract loaded into `corpus_locations`
- * (`MAX(corpus_deliveries.delivered_at)`, the same read as
- * `data::corpus::last_corpus_delivery`). `None` until the first load,
- * and for as long as `scheduleFeed.corpus.enabled` stays off.
+ * When the Network Rail CORPUS extract was last delivered:
+ * `GREATEST(MAX(delivered_at), MAX(redelivered_at))` over
+ * `corpus_deliveries` (the same read as
+ * `ds_store::corpus::last_corpus_delivery`). Extracts arrive weekly,
+ * but this is the time the newest copy was last (re)delivered: a
+ * redelivery of an identical extract moves `redelivered_at` forward,
+ * so the value can read younger than the extract itself. `None` until the
+ * first load, and for as long as `scheduleFeed.corpus.enabled` stays off.
  */
 corpus: string | null, 
 /**
@@ -633,7 +636,33 @@ northern_ireland_stations: string | null,
  * reports; after that the last message time, however old (at most two
  * minutes in the future: treat a future value as "just now").
  */
-darwin_pushport: string | null, };
+darwin_pushport: string | null, 
+/**
+ * When the LDBWS station samples (the delay and cancellation data on
+ * every station board) last arrived: the `station-samples`
+ * `ingest_freshness` marker (`ds_store::samples::sources`), the
+ * "data as of" time of the newest applied snapshot, clamped by the
+ * writer to its clock plus two minutes and never moving backwards.
+ * `None` until the feed first reports; after that the last time,
+ * however old (at most two minutes in the future: treat a future value
+ * as "just now").
+ */
+station_samples: string | null, 
+/**
+ * When the trip planner's timetable data was last published:
+ * `MAX(schedule_reference_publishes.completed_at)`, the moment
+ * `schedule-reference` finished publishing a whole delivery's derived
+ * tables. A row is written when a delivery finishes publishing and is
+ * updated (`completed_at = now()`) if the same delivery is published
+ * again, so the value can move forward without a new timetable. Unlike
+ * `schedule_feed`, the arrival of the CIF file, this is when the data
+ * the planner searches became current. It is a different clock from
+ * the `DistantSignalScheduleReferencePublishStale` alert (which uses
+ * the delivery's own timestamp) and the same read as the planner graph
+ * cache's `latest_schedule_publish`. `None` until the first publish;
+ * after that the last time, however old.
+ */
+timetables_published: string | null, };
 
 /**
  * How confident are we in this status?
