@@ -61,8 +61,10 @@ yet, `false` once it is measured.
 ## Train responses (`/Train/...`, a leg's `trackedTrainState`)
 
 - `delayMinutes`, `delayBasis`, `delayProvisional`: the delay at the
-  passenger's own stop (the pin destination), measured once the train has
-  reported there and forecast before then (`delayProvisional: true`).
+  passenger's own stop (the pin destination; on a journey's leg, the leg's
+  destination, with `arrivedAtDestination` and `arrivedAt` saying whether it
+  got there), measured once the train has reported there and forecast
+  before then (`delayProvisional: true`).
 - `status`, `lastReportedLocation`, `lastEventType`: the train's latest
   report, a fact.
 - `etaNext`, `etaSource`: an estimate (`etaSource` names its origin).

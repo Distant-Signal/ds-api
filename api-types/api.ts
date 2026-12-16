@@ -1761,6 +1761,27 @@ trainDetail: TrainDetail | null,
  */
 snapshotAt: string | null, 
 /**
+ * Whether the passenger has got to this leg's own destination
+ * (additive, 2026-12-16), by `data::leg_arrival`: the train reported
+ * an arrival there after the leg's boarding (a departure from there,
+ * for a leg that is not a loop and does not end at its train's
+ * origin), or the leg's outcome is recorded and can be trusted: with
+ * such a report, or the train completed, or its data settled (pruned
+ * and past, or over a day old); a recorded cancellation only with
+ * such a report. A recorded `completed` train with no delay counts,
+ * the train is over. It holds after the `trains` row is pruned. It
+ * does not wait for the whole train to finish, and a train cancelled
+ * or still running beyond the destination does not undo it. `false`
+ * for an untracked leg, one with no destination, and one with no
+ * matched train and no trusted recorded outcome.
+ */
+arrivedAtDestination: boolean, 
+/**
+ * When the train reported its arrival at the leg's destination, when
+ * known; `null` before it, and for a leg recorded without one.
+ */
+arrivedAt: string | null, 
+/**
  * `null` when the leg has no matched train yet, or no known
  * origin/destination to check against (nothing to report -- not
  * "checked and clean"). See `station_skip.rs` and this plan's §5.2.

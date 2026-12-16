@@ -388,16 +388,28 @@ pub(crate) async fn analyse(
     let mut conn = app.database.acquire().await?;
     let arrivals = journey_breaks::leg_arrivals(&mut conn, &leg_ids, now).await?;
     drop(conn);
+    // The page's own judgement of each leg's arrival (`data::leg_arrival`):
+    // a train cancelled after the passenger got off is not a cancelled
+    // leg, here as on the page, or the sweep and the page would open and
+    // end the same break in turn. Best effort, as on the page.
+    let leg_arrivals = crate::data::leg_arrival::for_legs(&app.database, &legs, &by_id)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = ?err, journey_id, "could not read leg arrivals; judging cancellations on the whole train");
+            vec![crate::data::leg_arrival::LegArrival::default(); legs.len()]
+        });
     let facts = legs
         .iter()
         .zip(&leg_states)
-        .map(|(leg, state)| LegFacts {
+        .zip(&leg_arrivals)
+        .map(|((leg, state), arrival)| LegFacts {
             leg_id: leg.id,
             is_train: leg.kind == journeys::LEG_KIND_TRAIN && leg.train_subscription_id.is_some(),
             trains_id: state.as_ref().and_then(|s| s.trains_id),
-            whole_cancelled: state
-                .as_ref()
-                .is_some_and(|s| s.status.as_deref() == Some("cancelled")),
+            whole_cancelled: !arrival.arrived
+                && state
+                    .as_ref()
+                    .is_some_and(|s| s.status.as_deref() == Some("cancelled")),
             skipped: boards.skipped(leg, state.as_ref()),
             travelled: arrivals
                 .iter()
