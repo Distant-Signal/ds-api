@@ -5,12 +5,13 @@
 //! loads, and the three island-of-Ireland feeds (the Republic timetable
 //! and live boards, the Northern Ireland stations), which are `null` on an
 //! install that does not run them, and the Darwin Push Port's newest
-//! message. Unauthenticated, read-only, same `public_router()` pattern as
+//! message, the LDBWS station samples (the delay and cancellation data on
+//! every station board) and when the planner's timetable data was last
+//! published. Unauthenticated, read-only, same `public_router()` pattern as
 //! `reference.rs`. Two queries, run together:
 //! `queries::data_freshness` for the GB sources and
-//! `island_of_ireland_and_darwin_freshness` (below) for the Irish ones and
-//! the Darwin marker. GB station-samples is deliberately omitted: it's per-station polling data,
-//! not one of the sources this endpoint reports on.
+//! `island_of_ireland_darwin_and_timetable_freshness` (below) for the Irish
+//! ones, the Darwin and station-samples markers and the timetable publish.
 
 use axum::Json;
 use axum::extract::State;
@@ -30,20 +31,23 @@ pub struct DataFreshness {
     pub stations: Option<DateTime<Utc>>,
     pub tocs: Option<DateTime<Utc>>,
     pub incidents: Option<DateTime<Utc>>,
-    /// When `TfL` line status last landed. Unlike its three siblings this is
-    /// not a poller-fed raw table but the `computed_at` of the TfL-owned
-    /// `line_status` rows themselves — for this source, ingest and
-    /// computation are the same event.
+    /// When `TfL` line status last landed: the `tfl` `ingest_freshness`
+    /// marker, the "data as of" time of the newest reports applied (recorded
+    /// only when the reports list is non-empty, so an empty report does not
+    /// move it).
     pub tfl: Option<DateTime<Utc>>,
     /// When a CIF SCHEDULE feed delivery was last recorded by
     /// `schedule-ingest`'s push to `/private/schedule-feed-ingests`. Its own
     /// new source, not previously reported by this endpoint.
     pub schedule_feed: Option<DateTime<Utc>>,
-    /// The `delivered_at` (the delivered file's own mtime) of the newest
-    /// Network Rail CORPUS extract loaded into `corpus_locations`
-    /// (`MAX(corpus_deliveries.delivered_at)`, the same read as
-    /// `data::corpus::last_corpus_delivery`). `None` until the first load,
-    /// and for as long as `scheduleFeed.corpus.enabled` stays off.
+    /// When the Network Rail CORPUS extract was last delivered:
+    /// `GREATEST(MAX(delivered_at), MAX(redelivered_at))` over
+    /// `corpus_deliveries` (the same read as
+    /// `data::corpus::last_corpus_delivery`). Extracts arrive weekly, but
+    /// this is the time the newest copy was last (re)delivered: a
+    /// redelivery of an identical extract moves `redelivered_at` forward, so
+    /// the value can read younger than the extract itself. `None` until the first load, and for as long
+    /// as `scheduleFeed.corpus.enabled` stays off.
     pub corpus: Option<DateTime<Utc>>,
     /// When the Republic of Ireland timetable (Irish Rail's services from
     /// the National Transport Authority's GTFS, poller-irish-rail-gtfs,
@@ -70,6 +74,23 @@ pub struct DataFreshness {
     /// reports; after that the last message time, however old (at most two
     /// minutes in the future: treat a future value as "just now").
     pub darwin_pushport: Option<DateTime<Utc>>,
+    /// When the LDBWS station samples (the delay and cancellation data on
+    /// every station board) last arrived: the `station-samples`
+    /// `ingest_freshness` marker (`ds_store::samples::sources`), the
+    /// "data as of" time of the newest applied snapshot, clamped by the
+    /// writer to its clock plus two minutes and never moving backwards.
+    /// `None` until the feed first reports; after that the last time,
+    /// however old (at most two minutes in the future: treat a future value
+    /// as "just now").
+    pub station_samples: Option<DateTime<Utc>>,
+    /// When the trip planner's timetable data was last published:
+    /// `MAX(schedule_reference_publishes.completed_at)`, the moment
+    /// `schedule-reference` finished publishing a whole delivery's derived
+    /// tables (a row is written only then). Unlike `schedule_feed`, the
+    /// arrival of the CIF file, this is when the data the planner searches
+    /// became current. `None` until the first publish; after that the last
+    /// time, however old.
+    pub timetables_published: Option<DateTime<Utc>>,
 }
 
 async fn get_freshness(
@@ -82,10 +103,12 @@ async fn get_freshness(
             irish_rail_live,
             northern_ireland_stations,
             darwin_pushport,
+            station_samples,
+            timetables_published,
         ],
     ) = tokio::try_join!(
         queries::data_freshness(&app.database),
-        island_of_ireland_and_darwin_freshness(&app.database),
+        island_of_ireland_darwin_and_timetable_freshness(&app.database),
     )
     .map_err(internal_error)?;
     Ok(Json(DataFreshness {
@@ -99,12 +122,15 @@ async fn get_freshness(
         irish_rail_live,
         northern_ireland_stations,
         darwin_pushport,
+        station_samples,
+        timetables_published,
     }))
 }
 
-/// The island-of-Ireland feeds' timestamps and the Darwin marker in one
-/// query: `[irish_rail_timetable, irish_rail_live,
-/// northern_ireland_stations, darwin_pushport]`.
+/// The island-of-Ireland feeds' timestamps, the Darwin and station-samples
+/// markers and the timetable publish in one query: `[irish_rail_timetable,
+/// irish_rail_live, northern_ireland_stations, darwin_pushport,
+/// station_samples, timetables_published]`.
 ///
 /// - The Republic timetable (poller-irish-rail-gtfs, daily) and the
 ///   Northern Ireland stations (poller-nir-stations, daily) each record a
@@ -117,20 +143,27 @@ async fn get_freshness(
 ///   poll. The table is one row per station (a few hundred at most).
 /// - Darwin (`common::darwin::FRESHNESS_SOURCE`) is one primary-key read of
 ///   the same `ingest_freshness` marker the station board's live note uses.
+/// - Station samples (`ds_store::samples::sources::STATION_SAMPLES`) is the
+///   same kind of primary-key read.
+/// - The timetable publish is `MAX(completed_at)` of
+///   `schedule_reference_publishes`: an index-only top-1 read on its
+///   `completed_at DESC` index, the same as `latest_schedule_publish`.
 ///
 /// Each is `None` until its feed first reports, which on an install that
 /// runs without it is always.
-async fn island_of_ireland_and_darwin_freshness(
+async fn island_of_ireland_darwin_and_timetable_freshness(
     pool: &sqlx::PgPool,
-) -> anyhow::Result<[Option<DateTime<Utc>>; 4]> {
+) -> anyhow::Result<[Option<DateTime<Utc>>; 6]> {
     use ds_store::samples::island_of_ireland::{network_wire, sources};
     type Ts = Option<DateTime<Utc>>;
-    let row: (Ts, Ts, Ts, Ts) = sqlx::query_as(
+    let row: (Ts, Ts, Ts, Ts, Ts, Ts) = sqlx::query_as(
         "SELECT \
             (SELECT MAX(fetched_at) FROM ingest_freshness WHERE source = ANY($1)), \
             (SELECT MAX(polled_at) FROM island_of_ireland_station_samples WHERE network = $3), \
             (SELECT MAX(fetched_at) FROM ingest_freshness WHERE source = ANY($2)), \
-            (SELECT fetched_at FROM ingest_freshness WHERE source = $4)",
+            (SELECT fetched_at FROM ingest_freshness WHERE source = $4), \
+            (SELECT fetched_at FROM ingest_freshness WHERE source = $5), \
+            (SELECT MAX(completed_at) FROM schedule_reference_publishes)",
     )
     .bind([sources::STATIONS_GTFS, sources::LINES_GTFS])
     .bind([sources::STATIONS_NIR, sources::LINES_NIR])
@@ -138,9 +171,10 @@ async fn island_of_ireland_and_darwin_freshness(
         common::island_of_ireland::IslandOfIrelandNetwork::RepublicOfIreland,
     ))
     .bind(common::darwin::FRESHNESS_SOURCE)
+    .bind(ds_store::samples::sources::STATION_SAMPLES)
     .fetch_one(pool)
     .await?;
-    Ok([row.0, row.1, row.2, row.3])
+    Ok([row.0, row.1, row.2, row.3, row.4, row.5])
 }
 
 #[expect(
@@ -176,6 +210,8 @@ mod tests {
             irish_rail_live: None,
             northern_ireland_stations: None,
             darwin_pushport: None,
+            station_samples: None,
+            timetables_published: None,
         };
         let json = serde_json::to_value(&freshness).unwrap();
         assert!(json["stations"].is_null());
@@ -188,6 +224,8 @@ mod tests {
         assert!(json["irish_rail_live"].is_null());
         assert!(json["northern_ireland_stations"].is_null());
         assert!(json["darwin_pushport"].is_null());
+        assert!(json["station_samples"].is_null());
+        assert!(json["timetables_published"].is_null());
     }
 
     #[test]
@@ -204,6 +242,8 @@ mod tests {
             irish_rail_live: Some(ts),
             northern_ireland_stations: None,
             darwin_pushport: Some(ts),
+            station_samples: Some(ts),
+            timetables_published: Some(ts),
         };
         let json = serde_json::to_value(&freshness).unwrap();
         let roundtripped: DateTime<Utc> = json["stations"].as_str().unwrap().parse().unwrap();
@@ -219,6 +259,10 @@ mod tests {
         let darwin_roundtripped: DateTime<Utc> =
             json["darwin_pushport"].as_str().unwrap().parse().unwrap();
         assert_eq!(darwin_roundtripped, ts);
+        for key in ["station_samples", "timetables_published"] {
+            let roundtripped: DateTime<Utc> = json[key].as_str().unwrap().parse().unwrap();
+            assert_eq!(roundtripped, ts, "{key}");
+        }
     }
 }
 
@@ -415,6 +459,94 @@ mod db_tests {
             "irish_rail_timetable",
             "irish_rail_live",
             "northern_ireland_stations",
+            "station_samples",
+            "timetables_published",
+        ] {
+            assert!(json[key].is_null(), "{key} untouched: {json}");
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn station_samples_and_timetables_are_null_until_they_report(pool: PgPool) {
+        let json = get_freshness_json(&pool).await;
+        for key in ["station_samples", "timetables_published"] {
+            assert!(
+                json.get(key).is_some(),
+                "{key} must always be present: {json}"
+            );
+            assert!(json[key].is_null(), "{key}: nothing reported yet: {json}");
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn station_samples_reports_the_marker_and_leaves_the_rest(pool: PgPool) {
+        let marker = Utc.with_ymd_and_hms(2026, 12, 15, 8, 15, 0).unwrap();
+        sqlx::query("INSERT INTO ingest_freshness (source, fetched_at) VALUES ($1, $2)")
+            .bind(ds_store::samples::sources::STATION_SAMPLES)
+            .bind(marker)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let json = get_freshness_json(&pool).await;
+        let reported: DateTime<Utc> = json["station_samples"].as_str().unwrap().parse().unwrap();
+        assert_eq!(reported, marker);
+        for key in [
+            "stations",
+            "tocs",
+            "incidents",
+            "tfl",
+            "schedule_feed",
+            "corpus",
+            "irish_rail_timetable",
+            "irish_rail_live",
+            "northern_ireland_stations",
+            "darwin_pushport",
+            "timetables_published",
+        ] {
+            assert!(json[key].is_null(), "{key} untouched: {json}");
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn timetables_published_reports_the_newest_publish_and_leaves_the_rest(pool: PgPool) {
+        let older = Utc.with_ymd_and_hms(2026, 12, 14, 0, 40, 0).unwrap();
+        let newer = Utc.with_ymd_and_hms(2026, 12, 15, 0, 41, 0).unwrap();
+        // Recorded newest first: the field is the newest completion, not the
+        // last row written.
+        for (delivery, completed_at) in [("TEST-FRESH-2", newer), ("TEST-FRESH-1", older)] {
+            sqlx::query(
+                "INSERT INTO schedule_reference_publishes (delivery, completed_at) VALUES ($1, $2)",
+            )
+            .bind(delivery)
+            .bind(completed_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let json = get_freshness_json(&pool).await;
+        let published: DateTime<Utc> = json["timetables_published"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(published, newer);
+        for key in [
+            "stations",
+            "tocs",
+            "incidents",
+            "tfl",
+            "schedule_feed",
+            "corpus",
+            "irish_rail_timetable",
+            "irish_rail_live",
+            "northern_ireland_stations",
+            "darwin_pushport",
+            "station_samples",
         ] {
             assert!(json[key].is_null(), "{key} untouched: {json}");
         }

@@ -3,6 +3,30 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-16: `GET /public/freshness` reports station samples and timetable publishes (DS-945)
+
+Additive. Two new fields, each an ISO 8601 timestamp or `null`, in the
+endpoint's existing snake_case:
+
+- `station_samples`: when the LDBWS station samples (the delay and
+  cancellation data on every station board) last arrived. From the
+  `ingest_freshness` marker with source `station-samples`, the "data as of"
+  time of the newest applied snapshot.
+- `timetables_published`: when the trip planner's timetable data was last
+  published, `MAX(completed_at)` of `schedule_reference_publishes` (a row is
+  written only when a whole delivery has finished publishing). Unlike
+  `schedule_feed`, which is when the CIF file arrived, this is when the
+  derived tables the planner searches became current.
+
+Both are `null` until the source first reports; after that the last time,
+however old. `station_samples` is at most 2 minutes in the future (the
+writer's clamp): treat a future value as "just now". A client built against
+an older api sees the fields absent, so treat `undefined` and `null` alike.
+No existing value changes; two doc comments were corrected (`tfl` is the
+`tfl` marker, not `line_status.computed_at`; `corpus` is
+`GREATEST(MAX(delivered_at), MAX(redelivered_at))`, a redelivery time that
+can read younger than the weekly extract). DS-MCP: no change needed.
+
 ## 2026-12-15: `GET /public/freshness` reports the Darwin Push Port (DS-939)
 
 Additive. One new field, an ISO 8601 timestamp or `null`, in the endpoint's
