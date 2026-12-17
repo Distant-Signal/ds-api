@@ -31,8 +31,11 @@
 //!   reinstatement is still possible): cancelled, with the measured delay
 //!   only when the evidence exists, that is when it arrived at the leg's
 //!   destination before the cancellation (it was cancelled after the
-//!   passenger got off, so readers take the pair as "arrived":
-//!   `journey_tickets::with_recorded`);
+//!   passenger got off, so readers take the pair as "arrived", but only
+//!   while the evidence can still be read: `leg_arrival`'s rule, which
+//!   `journey_tickets::judged` shares, trusts a recorded cancellation
+//!   only with it, so once the train's data is pruned the pair is not
+//!   served as an arrival);
 //! - two days after the service date, whatever has been measured by then,
 //!   which is nothing when no train was ever matched or its data is
 //!   already gone.

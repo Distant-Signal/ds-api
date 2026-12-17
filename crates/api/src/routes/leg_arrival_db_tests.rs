@@ -882,3 +882,286 @@ async fn a_premature_record_on_a_circle_leg_dated_yesterday_is_not_an_arrival() 
     assert!(analysis.facts[0].whole_cancelled);
     cleanup(&pool).await;
 }
+
+// ---------------------------------------------------------------------------
+// Delay Repay on a leg (`delayRepay`) uses the same evidence of arrival
+// ---------------------------------------------------------------------------
+
+/// What `delayRepay` serves for a leg, with the page's own delay beside it:
+/// the two must agree on the delay and whether it is a forecast.
+fn repay(leg: &Value) -> Value {
+    let repay = &leg["delayRepay"];
+    let state = &leg["trackedTrainState"];
+    assert_eq!(
+        repay["delayMinutes"], state["delayMinutes"],
+        "page and Delay Repay disagree: {leg}"
+    );
+    assert_eq!(
+        repay["provisional"], state["delayProvisional"],
+        "page and Delay Repay disagree: {leg}"
+    );
+    json!({
+        "delayMinutes": repay["delayMinutes"],
+        "provisional": repay["provisional"],
+        "outcome": repay["outcome"],
+    })
+}
+
+async fn cancel_reason(pool: &PgPool, trains_id: i64, canx_type: &str) {
+    sqlx::query(
+        "INSERT INTO train_reasons (trains_id, msg_type, reason_code, canx_type) \
+         VALUES ($1, '0002', 'TG', $2)",
+    )
+    .bind(trains_id)
+    .bind(canx_type)
+    .execute(pool)
+    .await
+    .expect("seed cancellation");
+}
+
+/// A circle train ZLA, ZLB, ZLA and a leg ZLB to ZLA: the train's own
+/// departure from ZLA (7 late) is a report at the leg's destination, which
+/// used to be served as `departedOnly`, "the delay is final", while the
+/// passenger was still on the way. Only the real arrival is final.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn a_circle_leg_is_not_final_at_the_trains_own_departure() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    let cookie = session(&pool).await;
+    let journey = new_journey(&pool).await;
+    let (trains_id, leg_id) = seed_train_leg(
+        &pool,
+        journey,
+        1,
+        &Leg {
+            uid: "LEGARR50",
+            train_ends: ("ZLA", "ZLA"),
+            status: "en_route",
+            running_delay: 7,
+            ends: ("ZLB", "ZLA"),
+            date: today(),
+        },
+    )
+    .await;
+    let router = router(pool.clone());
+    event_ago(&pool, trains_id, ("c-dep", "DEPARTURE", "ZLA"), (67, 60)).await;
+
+    let before = repay(&read_detail(&router, &cookie, journey).await["legs"][0]);
+    assert_eq!(before["outcome"], Value::Null, "{before}");
+    assert_eq!(before["delayMinutes"], 7);
+    assert_eq!(before["provisional"], true);
+
+    // The sweep's old premature record on that departure is not trusted.
+    record_outcome(&pool, leg_id, Some(7), false).await;
+    let recorded = repay(&read_detail(&router, &cookie, journey).await["legs"][0]);
+    assert_eq!(recorded["outcome"], Value::Null, "{recorded}");
+    assert_eq!(recorded["provisional"], true);
+
+    // Cancelled mid-loop: not reached, no delay served.
+    set_status(&pool, trains_id, "cancelled").await;
+    cancel_reason(&pool, trains_id, "ON CALL").await;
+    let cancelled = read_detail(&router, &cookie, journey).await;
+    assert_eq!(cancelled["legs"][0]["delayRepay"]["outcome"], "notReached");
+    assert_eq!(cancelled["legs"][0]["delayRepay"]["estimate"], Value::Null);
+    sqlx::query("DELETE FROM train_reasons WHERE trains_id = $1")
+        .bind(trains_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_status(&pool, trains_id, "en_route").await;
+
+    // The real arrival, 2 late: that delay, final.
+    event_ago(&pool, trains_id, ("c-arr", "ARRIVAL", "ZLA"), (12, 10)).await;
+    let detail = read_detail(&router, &cookie, journey).await;
+    let arrived = repay(&detail["legs"][0]);
+    assert_eq!(arrived["outcome"], "arrived", "{arrived}");
+    assert_eq!(arrived["delayMinutes"], 2);
+    assert_eq!(arrived["provisional"], false);
+
+    // A share link serves no Delay Repay (the owner's only).
+    let (_, link) = send(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey}/share-link"),
+        Some(&cookie),
+    )
+    .await;
+    let token = link["token"].as_str().expect("token");
+    let (_, shared) = send(&router, "GET", &format!("/Journeys/shared/{token}"), None).await;
+    assert_eq!(shared["legs"][0]["delayRepay"], Value::Null);
+    assert_eq!(
+        shared["legs"][0]["trackedTrainState"]["delayMinutes"],
+        detail["legs"][0]["trackedTrainState"]["delayMinutes"]
+    );
+    cleanup(&pool).await;
+}
+
+/// A loop leg ZLA to ZLA on a train ZLA, ZLB, ZLA, and a second leg ZLA to
+/// ZLB on the same subscription: each is judged on its own evidence.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn two_legs_on_one_subscription_each_have_their_own_delay_repay() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    let cookie = session(&pool).await;
+    let journey = new_journey(&pool).await;
+    let trains_id = seed_loop_train(&pool, journey).await;
+    let router = router(pool.clone());
+    event(
+        &pool,
+        trains_id,
+        ("loop-dep", "DEPARTURE", "ZLA"),
+        ("09:00", "09:00"),
+    )
+    .await;
+    let detail = read_detail(&router, &cookie, journey).await;
+    assert_eq!(repay(&detail["legs"][0])["outcome"], Value::Null);
+    assert_eq!(repay(&detail["legs"][1])["outcome"], Value::Null);
+    assert_eq!(repay(&detail["legs"][0])["provisional"], true);
+
+    event(
+        &pool,
+        trains_id,
+        ("mid-arr", "ARRIVAL", "ZLB"),
+        ("09:30", "09:31"),
+    )
+    .await;
+    let detail = read_detail(&router, &cookie, journey).await;
+    assert_eq!(repay(&detail["legs"][0])["outcome"], Value::Null);
+    let second = repay(&detail["legs"][1]);
+    assert_eq!(second["outcome"], "arrived", "{second}");
+    assert_eq!(second["delayMinutes"], 1);
+    assert_eq!(second["provisional"], false);
+
+    event(
+        &pool,
+        trains_id,
+        ("loop-arr", "ARRIVAL", "ZLA"),
+        ("10:00", "10:02"),
+    )
+    .await;
+    let detail = read_detail(&router, &cookie, journey).await;
+    let looped = repay(&detail["legs"][0]);
+    assert_eq!(looped["outcome"], "arrived", "{looped}");
+    assert_eq!(looped["delayMinutes"], 2);
+    assert_eq!(repay(&detail["legs"][1])["delayMinutes"], 1);
+    cleanup(&pool).await;
+}
+
+/// A station the train calls at twice, ZLB (leg ZLC to ZLB is the second
+/// visit): the first visit's arrival is before the passenger boarded at ZLC
+/// and is no evidence. (Limit: a leg boarding at a station the train also
+/// visits earlier uses the first departure from it.)
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn a_stop_called_twice_needs_the_arrival_after_boarding() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    let cookie = session(&pool).await;
+    let journey = new_journey(&pool).await;
+    let (trains_id, _) = seed_train_leg(
+        &pool,
+        journey,
+        1,
+        &Leg {
+            uid: "LEGARR51",
+            train_ends: ("ZLA", "ZLD"),
+            status: "en_route",
+            running_delay: 6,
+            ends: ("ZLC", "ZLB"),
+            date: today(),
+        },
+    )
+    .await;
+    let router = router(pool.clone());
+    // First visit to ZLB, then boarding at ZLC.
+    event_ago(&pool, trains_id, ("t-arr-b1", "ARRIVAL", "ZLB"), (100, 100)).await;
+    event_ago(&pool, trains_id, ("t-dep-b1", "DEPARTURE", "ZLB"), (95, 95)).await;
+    event_ago(&pool, trains_id, ("t-dep-c", "DEPARTURE", "ZLC"), (60, 60)).await;
+    let before = repay(&read_detail(&router, &cookie, journey).await["legs"][0]);
+    assert_eq!(before["outcome"], Value::Null, "{before}");
+    assert_eq!(before["provisional"], true);
+    // The second visit.
+    event_ago(&pool, trains_id, ("t-arr-b2", "ARRIVAL", "ZLB"), (20, 18)).await;
+    let after = repay(&read_detail(&router, &cookie, journey).await["legs"][0]);
+    assert_eq!(after["outcome"], "arrived", "{after}");
+    assert_eq!(after["provisional"], false);
+    cleanup(&pool).await;
+}
+
+/// A normal leg: nothing before the arrival is final; a station that
+/// reports only a departure is `departedOnly` with its delay; an arrival
+/// is `arrived`. A train cancelled after the passenger got off keeps the
+/// arrival; one cancelled before the destination is not reached.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn a_normal_leg_and_cancellations_keep_their_delay_repay_states() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    let cookie = session(&pool).await;
+    let journey = new_journey(&pool).await;
+    let leg = |uid, status, ends| Leg {
+        uid,
+        train_ends: ("ZLA", "ZLD"),
+        status,
+        running_delay: 4,
+        ends,
+        date: today(),
+    };
+    // 0: on the way. 1: departure-only at ZLC. 2: arrived at ZLB, then
+    // cancelled. 3: cancelled before ZLB.
+    let (running, _) = seed_train_leg(
+        &pool,
+        journey,
+        1,
+        &leg("LEGARR52", "en_route", ("ZLA", "ZLB")),
+    )
+    .await;
+    event_ago(&pool, running, ("n-dep", "DEPARTURE", "ZLA"), (50, 50)).await;
+    let (departed, _) = seed_train_leg(
+        &pool,
+        journey,
+        2,
+        &leg("LEGARR53", "en_route", ("ZLA", "ZLC")),
+    )
+    .await;
+    event_ago(&pool, departed, ("d-dep-a", "DEPARTURE", "ZLA"), (50, 50)).await;
+    event_ago(&pool, departed, ("d-dep-c", "DEPARTURE", "ZLC"), (20, 18)).await;
+    let (after, _) = seed_train_leg(
+        &pool,
+        journey,
+        3,
+        &leg("LEGARR54", "cancelled", ("ZLA", "ZLB")),
+    )
+    .await;
+    event_ago(&pool, after, ("x-dep", "DEPARTURE", "ZLA"), (50, 50)).await;
+    event_ago(&pool, after, ("x-arr", "ARRIVAL", "ZLB"), (30, 28)).await;
+    let (before, _) = seed_train_leg(
+        &pool,
+        journey,
+        4,
+        &leg("LEGARR55", "cancelled", ("ZLA", "ZLB")),
+    )
+    .await;
+    event_ago(&pool, before, ("y-dep", "DEPARTURE", "ZLA"), (50, 50)).await;
+    cancel_reason(&pool, before, "ON CALL").await;
+
+    let router = router(pool.clone());
+    let detail = read_detail(&router, &cookie, journey).await;
+    let legs = detail["legs"].as_array().unwrap();
+    let on_the_way = repay(&legs[0]);
+    assert_eq!(on_the_way["outcome"], Value::Null, "{on_the_way}");
+    assert_eq!(on_the_way["provisional"], true);
+    let only_departed = repay(&legs[1]);
+    assert_eq!(only_departed["outcome"], "departedOnly", "{only_departed}");
+    assert_eq!(only_departed["delayMinutes"], 2);
+    assert_eq!(only_departed["provisional"], false);
+    let cancelled_after = repay(&legs[2]);
+    assert_eq!(cancelled_after["outcome"], "arrived", "{cancelled_after}");
+    assert_eq!(cancelled_after["delayMinutes"], 2);
+    assert_eq!(cancelled_after["provisional"], false);
+    assert_eq!(legs[3]["delayRepay"]["outcome"], "notReached");
+    assert_eq!(legs[3]["delayRepay"]["delayMinutes"], Value::Null);
+    cleanup(&pool).await;
+}

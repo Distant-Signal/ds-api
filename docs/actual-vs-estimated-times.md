@@ -74,7 +74,10 @@ yet, `false` once it is measured.
 - `legs[].delayRepay` (`GET /Journeys/{id}`): `delayMinutes`, `delayBasis` and
   `provisional` are measured at the leg's destination (`measuredAtCrs`),
   projected while `provisional`. `outcome` (`arrived`, `departedOnly`,
-  `notReached`) says whether the train got there.
+  `notReached`) says whether the train got there. `arrived`, `departedOnly`
+  and a measured delay need the evidence of arrival (a report at the
+  destination after boarding, `data::leg_arrival`), the same as the leg's own
+  `delayMinutes`; before it the delay is the running delay, `provisional`.
 - Boarding end of a leg, on `legs[].delayRepay` (DS-638), always present,
   `null` when unknown:
   - `boardingCrs`: where the passenger boards.

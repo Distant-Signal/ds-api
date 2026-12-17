@@ -3,6 +3,57 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-17: Delay Repay on a leg needs the evidence of arrival (DS-964)
+
+A change of meaning, no new fields. `delayRepay` on a train leg of
+`GET /Journeys/{id}` (the owner's read; a share link or group member gets
+none) used to measure the delay at the leg's destination with any TRUST
+report there, and `outcome` `departedOnly` ("the delay is final, measured
+on that departure") with any departure there. For a loop or circle leg (the
+destination is the leg's origin or the train's origin, or a stop the train
+calls at twice) that report was the train's own departure from the start,
+so a leg could read `departedOnly` with that departure's delay while the
+passenger was still on the way, for as long as the train was held (about 30
+days). `delayRepay` now uses the evidence of arrival the journey page and
+the outcome sweep use (2026-12-16 and 2026-12-17 above):
+
+- `outcome` `arrived` or `departedOnly`, and a measured (`provisional:
+  false`) `delayMinutes`, only with the evidence: an ARRIVAL at the leg's
+  destination after boarding, or, for a leg that is not a loop and does not
+  end at its train's origin, a DEPARTURE there. A leg whose recorded
+  outcome is trusted, or whose train has finished, is `arrived` as the page
+  judges it (a recorded outcome without a delay stays `null`).
+- Without it the leg is not reached yet: `outcome` is `null` and
+  `delayMinutes` the train's running delay, `provisional: true`
+  (`delayBasis` `working`), so the estimate is the projection; a train
+  cancelled before the destination is still `notReached`.
+- `delayRepay`'s `delayMinutes` and `provisional` equal the leg's
+  `trackedTrainState.delayMinutes` and `delayProvisional`. The claim
+  thresholds and wording are unchanged.
+- A recorded cancellation that carries a delay (cancelled after the
+  passenger got off) is `arrived` only with the evidence, as on the page,
+  so such a leg whose train data has been pruned reads `outcome` `null`
+  with no delay until it is corrected. In plain words: after the 30-day
+  prune, a leg recorded as cancelled with a delay reads `outcome` `null`;
+  claim windows are 28 days, so no entitlement is lost, and the claim link
+  is always shown.
+- A completed train whose destination never reports goes from "N minutes
+  late so far" (provisional) to no delay once the sweep records the leg
+  (no delay, not cancelled). Accepted: it matches the page, and the claim
+  link is always shown.
+- The guarantee that `delayRepay` and the page agree covers
+  `GET /Journeys/{id}` only. `GET /Journeys/reliability` (its legs'
+  `delayRepay` and its live fallback) still trusts every recorded
+  `final_*` row and measures on any report at the destination, so a
+  circle row recorded before 2026-12-17 or a pruned cancelled-with-delay
+  row can still read as a final estimate there. A known gap, tracked as a
+  follow-up.
+- Limits: those of the 2026-12-16
+  entry (a station visited twice uses the first origin departure), and a
+  train cancelled `EN ROUTE` is placed against the destination's first
+  call, so a circle leg's mid-loop cancellation can read `null` rather
+  than `notReached`.
+
 ## 2026-12-17: a leg's recorded outcome needs the evidence of arrival (DS-959)
 
 A change of meaning, no new fields. The hourly sweep that records a train

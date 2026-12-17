@@ -45,6 +45,12 @@
 //!    served as measured: the forecast is the running delay (`working`,
 //!    provisional).
 //!
+//! Delay Repay (`journey_tickets::leg_delay_repays`, the `delayRepay` of
+//! each owner's leg) judges a leg the same way ([`judge`], with the same
+//! evidence for `delay_repay_outcome`): a measured delay and an `arrived`
+//! or `departedOnly` outcome only on the evidence, a recorded outcome
+//! trusted as above, otherwise the forecast.
+//!
 //! Each leg is judged on its own ends: two legs on one subscription do not
 //! share an answer. A leg with no destination at all keeps the delay the
 //! tracked train state was built with.
@@ -190,6 +196,40 @@ fn decide(facts: Facts) -> LegArrival {
     }
 }
 
+/// Whether a train's data is settled (`Facts::settled`): its row is gone
+/// and the service date is past, or the service date is over a day old.
+pub(crate) fn settled(row_gone: bool, service_date: chrono::NaiveDate) -> bool {
+    let today = crate::routes::london_today();
+    (row_gone && service_date < today) || service_date < today - chrono::Days::new(1)
+}
+
+/// [`decide`] for one leg from its parts, for Delay Repay
+/// (`journey_tickets::leg_delay_repays`), which judges a leg's arrival
+/// exactly as the journey page does. `recorded` is the leg's recorded
+/// `(delay, cancelled)`, when it has an outcome.
+pub(crate) fn judge(
+    recorded: Option<(Option<i32>, Option<bool>)>,
+    evidence: Option<Evidence>,
+    stop_delay: Option<StopDelay>,
+    working_delay: Option<i32>,
+    train_completed: bool,
+    settled: bool,
+) -> LegArrival {
+    decide(Facts {
+        outcome: recorded.map(|(delay, cancelled)| Outcome {
+            id: 0,
+            final_arrival_delay_minutes: delay,
+            final_train_cancelled: cancelled,
+            final_recorded_at: Some(DateTime::<Utc>::UNIX_EPOCH),
+        }),
+        evidence,
+        stop_delay,
+        working_delay,
+        train_completed,
+        settled,
+    })
+}
+
 /// [`decide`] for every leg of a journey, in the legs' order. `states` are
 /// the legs' tracked states by subscription id.
 pub async fn for_legs<S: std::hash::BuildHasher>(
@@ -250,7 +290,6 @@ pub async fn for_legs<S: std::hash::BuildHasher>(
     let plain: Vec<StopDelayTarget> = live.iter().map(|(.., t)| (*t).clone()).collect();
     let delays = crate::data::stop_delay::stop_delays(pool, &plain).await?;
 
-    let today = crate::routes::london_today();
     let mut live_position: HashMap<usize, usize> = HashMap::new();
     for (position, (index, ..)) in live.iter().enumerate() {
         live_position.insert(*index, position);
@@ -263,8 +302,7 @@ pub async fn for_legs<S: std::hash::BuildHasher>(
             stop_delay: position.and_then(|p| delays.get(p).copied().flatten()),
             working_delay: target.as_ref().and_then(|t| t.working_delay_minutes),
             train_completed: state.status.as_deref() == Some("completed"),
-            settled: (target.is_none() && legs[index].service_date < today)
-                || legs[index].service_date < today - chrono::Days::new(1),
+            settled: settled(target.is_none(), legs[index].service_date),
         };
         // A leg whose train row is gone is only served a recorded outcome.
         if target.is_none() && !facts.outcome.is_some_and(|o| o.arrived()) {
@@ -290,25 +328,12 @@ async fn read_evidence(
     let queries: Vec<EvidenceQuery> = live
         .iter()
         .map(|(index, state, target)| {
-            let boards_at_pin = match (&legs[*index].origin_crs, &state.pin_origin_crs) {
-                (Some(origin), Some(pin)) => origin.trim().eq_ignore_ascii_case(pin.trim()),
-                _ => false,
-            };
-            EvidenceQuery {
-                trains_id: target.trains_id,
-                destination: target.stop_crs.clone().unwrap_or_default(),
-                origin: legs[*index]
-                    .origin_crs
-                    .as_ref()
-                    .map(|crs| crs.trim().to_uppercase()),
-                // With no reported departure from the leg's origin, the
-                // boarding is no earlier than the subscription's scheduled
-                // departure, when the leg boards where the subscription
-                // does. (A train leg has no planned times of its own.)
-                planned_departure: boards_at_pin
-                    .then_some(state.pin_scheduled_departure)
-                    .flatten(),
-            }
+            EvidenceQuery::for_leg(
+                target.trains_id,
+                target.stop_crs.as_deref().unwrap_or_default(),
+                legs[*index].origin_crs.as_deref(),
+                state,
+            )
         })
         .collect();
     read_evidence_for(pool, &queries).await
@@ -326,6 +351,36 @@ pub(crate) struct EvidenceQuery {
     /// The subscription's scheduled departure, when the leg boards at its
     /// pin origin.
     pub planned_departure: Option<DateTime<Utc>>,
+}
+
+impl EvidenceQuery {
+    /// The question for one leg of `state`'s subscription, asked the same
+    /// way by the journey page and by Delay Repay
+    /// (`journey_tickets::leg_delay_repays`): `destination` is where the
+    /// delay is measured, `leg_origin` where the passenger boards.
+    pub(crate) fn for_leg(
+        trains_id: i64,
+        destination: &str,
+        leg_origin: Option<&str>,
+        state: &TrackedTrainState,
+    ) -> Self {
+        let boards_at_pin = match (leg_origin, &state.pin_origin_crs) {
+            (Some(origin), Some(pin)) => origin.trim().eq_ignore_ascii_case(pin.trim()),
+            _ => false,
+        };
+        Self {
+            trains_id,
+            destination: destination.to_string(),
+            origin: leg_origin.map(|crs| crs.trim().to_uppercase()),
+            // With no reported departure from the leg's origin, the
+            // boarding is no earlier than the subscription's scheduled
+            // departure, when the leg boards where the subscription does.
+            // (A train leg has no planned times of its own.)
+            planned_departure: boards_at_pin
+                .then_some(state.pin_scheduled_departure)
+                .flatten(),
+        }
+    }
 }
 
 /// The evidence of arrival for each query, keyed by its position. One
