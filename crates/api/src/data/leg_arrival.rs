@@ -49,7 +49,10 @@
 //! each owner's leg) judges a leg the same way ([`judge`], with the same
 //! evidence for `delay_repay_outcome`): a measured delay and an `arrived`
 //! or `departedOnly` outcome only on the evidence, a recorded outcome
-//! trusted as above, otherwise the forecast.
+//! trusted as above, otherwise the forecast. So does
+//! `GET /Journeys/reliability` (`data::reliability::leg_run`), for every
+//! leg whose train data is still held; a leg whose train row is gone is
+//! read from its recorded outcome as above.
 //!
 //! Each leg is judged on its own ends: two legs on one subscription do not
 //! share an answer. A leg with no destination at all keeps the delay the
@@ -199,7 +202,15 @@ fn decide(facts: Facts) -> LegArrival {
 /// Whether a train's data is settled (`Facts::settled`): its row is gone
 /// and the service date is past, or the service date is over a day old.
 pub(crate) fn settled(row_gone: bool, service_date: chrono::NaiveDate) -> bool {
-    let today = crate::routes::london_today();
+    settled_on(crate::routes::london_today(), row_gone, service_date)
+}
+
+/// [`settled`] as of `today` (London), for a caller handed its own date.
+pub(crate) fn settled_on(
+    today: chrono::NaiveDate,
+    row_gone: bool,
+    service_date: chrono::NaiveDate,
+) -> bool {
     (row_gone && service_date < today) || service_date < today - chrono::Days::new(1)
 }
 
@@ -364,7 +375,26 @@ impl EvidenceQuery {
         leg_origin: Option<&str>,
         state: &TrackedTrainState,
     ) -> Self {
-        let boards_at_pin = match (leg_origin, &state.pin_origin_crs) {
+        Self::for_pin(
+            trains_id,
+            destination,
+            leg_origin,
+            state.pin_origin_crs.as_deref(),
+            state.pin_scheduled_departure,
+        )
+    }
+
+    /// [`Self::for_leg`] from the subscription's pin parts (its origin and
+    /// scheduled departure, each read as `COALESCE(pin, the train's)`), for
+    /// a caller with no `TrackedTrainState`: `GET /Journeys/reliability`.
+    pub(crate) fn for_pin(
+        trains_id: i64,
+        destination: &str,
+        leg_origin: Option<&str>,
+        pin_origin_crs: Option<&str>,
+        pin_scheduled_departure: Option<DateTime<Utc>>,
+    ) -> Self {
+        let boards_at_pin = match (leg_origin, pin_origin_crs) {
             (Some(origin), Some(pin)) => origin.trim().eq_ignore_ascii_case(pin.trim()),
             _ => false,
         };
@@ -376,9 +406,7 @@ impl EvidenceQuery {
             // boarding is no earlier than the subscription's scheduled
             // departure, when the leg boards where the subscription does.
             // (A train leg has no planned times of its own.)
-            planned_departure: boards_at_pin
-                .then_some(state.pin_scheduled_departure)
-                .flatten(),
+            planned_departure: boards_at_pin.then_some(pin_scheduled_departure).flatten(),
         }
     }
 }

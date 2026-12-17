@@ -3,6 +3,48 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-17: the reliability rollup judges arrival like the page (DS-966)
+
+A change of meaning and one new field (`delayProvisional` on each of
+`trains[]`). `GET /Journeys/reliability` makes the same arrival and delay
+judgement for each train leg as `GET /Journeys/{id}` and its `delayRepay` do
+(the 2026-12-16 and 2026-12-17 entries below), closing the gap noted under
+DS-964. (`notReached` is still decided by the rollup's own simpler rule:
+cancelled with no measured delay.)
+
+- `trains[].delayProvisional` is `true` when `delayMinutes` is the train's
+  running delay, a forecast, not a measured one (a leg not recorded, or
+  recorded without the evidence). A client counting punctuality should use
+  only legs with `delayProvisional: false`.
+
+- A delay is final (`trains[].delayMinutes` of a `recorded` leg, and a
+  journey's `isMeasured: true` and `provisional: false`) only with the
+  evidence the train got to the leg's destination after boarding: an
+  ARRIVAL there, or, for a leg that is not a loop and does not end at its
+  train's origin, a DEPARTURE. Without it the leg's delay is the train's
+  running delay, `provisional: true`, `isMeasured: false`.
+- A recorded outcome (`recorded: true`) is trusted only with that evidence,
+  a `completed` train, or settled data (the train's data gone and the date
+  past, or the date over a day old). So a row the sweep recorded from a
+  circle leg's own departure before the fix of 2026-12-17 reads as an
+  unrecorded leg (`recorded: false`, a forecast) while its train is held
+  and younger than that, as it does on the page.
+- A recorded cancellation that carries a delay (cancelled after the
+  passenger got off) is a final estimate only with the evidence, as on
+  the page. With the train's data held it is `notReached` (the rollup's
+  own rule; the page may serve no outcome for a train cancelled `EN ROUTE`
+  at or after the destination, e.g. a circle leg ending at the train's
+  origin). After the data is pruned it still counts as a cancelled train
+  (`cancelled: true`, `delayMinutes` `null`), but its journey has no
+  estimate and is not `notReached`: whether it got there is not known.
+- Unchanged: thresholds and wording; a recorded
+  cancellation with no delay is still `notReached`; a leg whose train is
+  gone is read from its record alone.
+- Limit: a circle row recorded on the origin departure stays as recorded
+  once its date is over a day old (settled data is trusted, as on the
+  page), unless the train's arrival report is still held, which then
+  supplies the measured delay.
+
 ## 2026-12-17: Delay Repay on a leg needs the evidence of arrival (DS-964)
 
 A change of meaning, no new fields. `delayRepay` on a train leg of
@@ -42,12 +84,8 @@ the outcome sweep use (2026-12-16 and 2026-12-17 above):
   (no delay, not cancelled). Accepted: it matches the page, and the claim
   link is always shown.
 - The guarantee that `delayRepay` and the page agree covers
-  `GET /Journeys/{id}` only. `GET /Journeys/reliability` (its legs'
-  `delayRepay` and its live fallback) still trusts every recorded
-  `final_*` row and measures on any report at the destination, so a
-  circle row recorded before 2026-12-17 or a pruned cancelled-with-delay
-  row can still read as a final estimate there. A known gap, tracked as a
-  follow-up.
+  `GET /Journeys/{id}`; `GET /Journeys/reliability` makes the same arrival
+  and delay judgement from the entry above (DS-966).
 - Limits: those of the 2026-12-16
   entry (a station visited twice uses the first origin departure), and a
   train cancelled `EN ROUTE` is placed against the destination's first

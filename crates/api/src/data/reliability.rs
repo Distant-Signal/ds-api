@@ -11,6 +11,20 @@
 //! - else, for a leg not recorded yet, its train's live state: the public
 //!   delay at the leg's destination and whether it is cancelled.
 //!
+//! Each leg's arrival is judged as the journey page and Delay Repay judge
+//! it (`data::leg_arrival::judge`, DS-966): a delay is final (measured,
+//! not `provisional`) only with the evidence that the train got to the
+//! leg's destination after boarding, and a recorded outcome is trusted
+//! only with that evidence, a `completed` train, or settled data (the
+//! train's row gone and the date past, or the date over a day old). A row
+//! recorded before 2026-12-17 from a circle leg's own departure, or a
+//! recorded cancellation that carries a delay once its train is pruned, is
+//! therefore not a final estimate; the leg is read as the page reads it
+//! (a forecast, or nothing known; a held cancelled train is `notReached`, by
+//! the rollup's own rule: the page may serve no outcome for a train cancelled
+//! `EN ROUTE` at or after the destination). Legs whose train is gone are read
+//! from the record alone.
+//!
 //! Plus, for every revision whose cause is the railway's (`cancelled`,
 //! `part_cancelled`, `connection_missed`, `skipped_stop`), the booked
 //! train it replaced (the superseded revision's leg recorded as cancelled,
@@ -39,8 +53,9 @@ use serde::Serialize;
 use sqlx::PgPool;
 
 use crate::data::delay_repay_rules::{self, DelayRepayFields, Outcome};
+use crate::data::leg_arrival::{self, Evidence, EvidenceQuery};
 use crate::data::leg_tickets::LegTicket;
-use crate::data::stop_delay::{DelayBasis, StopDelay};
+use crate::data::stop_delay::{StopDelay, StopDelayTarget};
 
 /// Journeys read at most, newest first: about a year of daily commuting.
 pub const MAX_JOURNEYS: i64 = 400;
@@ -77,6 +92,11 @@ pub struct ReliabilityTrain {
     /// not known, or for a cancellation.
     pub delay_minutes: Option<i32>,
     pub cancelled: bool,
+    /// `true` when `delayMinutes` is the train's running delay, a forecast
+    /// (a leg not recorded, or recorded without the evidence of arrival, or
+    /// the train not at its destination yet), not a measured one. Always
+    /// present (additive, DS-966).
+    pub delay_provisional: bool,
     /// `true` when this is the leg's recorded outcome; `false` when it was
     /// read from the train's live state (not recorded yet).
     pub recorded: bool,
@@ -154,6 +174,14 @@ struct LegRow {
     recorded: bool,
     status: Option<String>,
     working_delay: Option<i32>,
+    /// Where the passenger boards, as the journey page reads it (the leg's,
+    /// else the subscription's pin, else the train's), for the evidence of
+    /// arrival.
+    boarding_crs: Option<String>,
+    /// The subscription's origin and scheduled departure, each
+    /// `COALESCE(pin, the train's)`, for the evidence of arrival.
+    pin_origin_crs: Option<String>,
+    pin_scheduled_departure: Option<DateTime<Utc>>,
     /// The leg's booked public arrival in the latest revision.
     booked_arrival: Option<DateTime<Utc>>,
     atoc_code: Option<String>,
@@ -183,6 +211,10 @@ static LEGS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
                 jl.final_train_cancelled AS final_cancelled, \
                 jl.final_recorded_at IS NOT NULL AS recorded, \
                 cs.status, cs.delay_minutes AS working_delay, \
+                {origin} AS boarding_crs, \
+                COALESCE(ts.pin_origin_crs, tr.origin_crs) AS pin_origin_crs, \
+                COALESCE(ts.pin_scheduled_departure, tr.scheduled_departure) \
+                    AS pin_scheduled_departure, \
                 rl.booked_arrival, rl.atoc_code \
          FROM journey_legs jl \
          JOIN recent ON recent.id = jl.journey_id \
@@ -264,6 +296,10 @@ struct LegRun {
     delay: Option<StopDelay>,
     cancelled: bool,
     recorded: bool,
+    /// The train was cancelled but whether it got the passenger to the
+    /// destination is not known (no evidence, and a recorded delay the
+    /// page does not trust): not `notReached`.
+    unconfirmed: bool,
 }
 
 impl LegRun {
@@ -272,48 +308,89 @@ impl LegRun {
     /// measured delay there (a report at the destination) means it was
     /// cancelled only after the passenger got off.
     fn not_reached(&self) -> bool {
-        self.cancelled && self.delay.is_none_or(|d| d.provisional)
+        self.cancelled && !self.unconfirmed && self.delay.is_none_or(|d| d.provisional)
     }
 }
 
-/// [`LegRun`] from the recorded outcome, else the live state (`live` is
-/// the public delay at the leg's destination, read for the unrecorded
-/// legs whose train is still held). `None` when nothing is known.
-fn leg_run(row: &LegRow, live: Option<StopDelay>) -> Option<LegRun> {
+/// What was read live for one leg whose train data is still held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LegLive {
+    /// `stop_delays` at the leg's destination: measured or projected,
+    /// whatever the evidence.
+    stop_delay: Option<StopDelay>,
+    /// The evidence of arrival there after boarding
+    /// (`data::leg_arrival::read_evidence_for`).
+    evidence: Option<Evidence>,
+}
+
+/// [`LegRun`] for one leg, judging its arrival as the journey page does
+/// (`leg_arrival::judge`). `live` is what was read for a leg whose train
+/// data is held (`None`: its train row is gone, so the record stands
+/// alone), `today` London's date. `None` when nothing is known.
+fn leg_run(row: &LegRow, live: Option<LegLive>, today: NaiveDate) -> Option<LegRun> {
+    let held = live.is_some();
+    let live = live.unwrap_or_default();
+    // A leg with no destination was recorded, before 2026-11-17, with the
+    // delay wherever its train last reported: not an arrival there, so not
+    // read as one (a cancelled train would read as arrived).
+    let final_delay = row.final_delay.filter(|_| row.destination_crs.is_some());
+    let final_cancelled = row.final_cancelled.unwrap_or(false);
+    let arrival = leg_arrival::judge(
+        row.recorded.then_some((final_delay, row.final_cancelled)),
+        live.evidence,
+        live.stop_delay,
+        row.working_delay,
+        row.status.as_deref() == Some("completed"),
+        leg_arrival::settled_on(today, !held, row.service_date),
+    );
     if row.recorded {
-        let cancelled = row.final_cancelled.unwrap_or(false);
-        // A leg with no destination was recorded, before 2026-11-17, with
-        // the delay wherever its train last reported: not an arrival there,
-        // so not read as one (a cancelled train would read as arrived).
-        let final_delay = row.final_delay.filter(|_| row.destination_crs.is_some());
-        if final_delay.is_none() && !cancelled {
-            return None;
+        if arrival.arrived {
+            // A trusted record, or the evidence: the delay the page serves.
+            if arrival.delay.is_none() && !final_cancelled {
+                return None;
+            }
+            return Some(LegRun {
+                delay: arrival.delay,
+                cancelled: final_cancelled,
+                recorded: true,
+                unconfirmed: arrival.delay.is_none(),
+            });
         }
-        return Some(LegRun {
-            delay: final_delay.map(|minutes| StopDelay {
-                minutes,
-                basis: DelayBasis::Public,
-                provisional: false,
-            }),
-            cancelled,
-            recorded: true,
-        });
+        if final_cancelled {
+            // Cancelled with no delay: it never got there. With a delay
+            // the page does not trust (no evidence) and its train data
+            // pruned, the leg is counted cancelled, reached unknown; with
+            // the data held it is `notReached`, as the page serves it.
+            return Some(LegRun {
+                delay: None,
+                cancelled: true,
+                recorded: true,
+                unconfirmed: final_delay.is_some() && !held,
+            });
+        }
+        // A recorded delay the page does not trust (a circle leg's own
+        // departure, a report before boarding): not a final estimate, so
+        // the leg is read as not recorded (the forecast), as on the page.
     }
     let cancelled = row.status.as_deref() == Some("cancelled");
-    if live.is_none() && !cancelled {
+    if arrival.delay.is_none() && !cancelled {
         return None;
     }
     Some(LegRun {
-        delay: live,
+        delay: arrival.delay,
         cancelled,
         recorded: false,
+        unconfirmed: arrival.arrived && arrival.delay.is_none(),
     })
 }
 
 /// Everything [`assemble`] reads, so it can stay pure.
 struct Readings {
+    /// London's date, for judging whether a leg's data is settled.
+    today: NaiveDate,
     legs: Vec<LegRow>,
-    live: HashMap<i64, StopDelay>,
+    /// By leg id, for the legs whose train data is held.
+    live: HashMap<i64, LegLive>,
     replaced: Vec<ReplacedRow>,
     baselines: HashMap<i64, BaselineRow>,
     tickets: HashMap<i64, LegTicket>,
@@ -338,33 +415,7 @@ pub async fn for_user(
     journey_ids.sort_unstable();
     journey_ids.dedup();
 
-    // The live fallback: the public delay at each unrecorded leg's own
-    // destination, for the trains still held.
-    let unrecorded: Vec<(i64, crate::data::stop_delay::StopDelayTarget)> = legs
-        .iter()
-        .filter(|leg| !leg.recorded)
-        .filter_map(|leg| {
-            let target = crate::data::stop_delay::target(
-                leg.trains_id,
-                leg.train_uid.as_deref(),
-                leg.service_date,
-                leg.destination_crs.as_deref(),
-                leg.working_delay,
-            )?;
-            target.stop_crs.is_some().then_some((leg.leg_id, target))
-        })
-        .collect();
-    let live: HashMap<i64, StopDelay> = if unrecorded.is_empty() {
-        HashMap::new()
-    } else {
-        let targets: Vec<_> = unrecorded.iter().map(|(_, t)| t.clone()).collect();
-        let delays = crate::data::stop_delay::stop_delays(pool, &targets).await?;
-        unrecorded
-            .iter()
-            .zip(delays)
-            .filter_map(|((leg_id, _), delay)| Some((*leg_id, delay?)))
-            .collect()
-    };
+    let live = read_live(pool, &legs).await?;
 
     let replaced: Vec<ReplacedRow> = sqlx::query_as(REPLACED_SQL)
         .bind(&journey_ids)
@@ -383,6 +434,7 @@ pub async fn for_user(
     let tickets =
         crate::data::leg_tickets::for_subscriptions(pool, user_id, &subscription_ids).await?;
     let mut response = assemble(&Readings {
+        today,
         legs,
         live,
         replaced,
@@ -416,6 +468,62 @@ pub async fn for_user(
     Ok(response)
 }
 
+/// The live reads for every leg whose train data is still held and that
+/// has a destination to measure at, recorded or not, so that each is
+/// judged on the evidence of arrival: two batched reads however many legs
+/// (the evidence is one indexed lookup per leg on
+/// `(trains_id, received_at)`; the delays are `stop_delays`). A leg whose
+/// train row is gone has no entry and is read from its record alone.
+async fn read_live(pool: &PgPool, legs: &[LegRow]) -> anyhow::Result<HashMap<i64, LegLive>> {
+    let mut wanted: Vec<(&LegRow, StopDelayTarget)> = Vec::new();
+    for leg in legs {
+        let Some(target) = crate::data::stop_delay::target(
+            leg.trains_id,
+            leg.train_uid.as_deref(),
+            leg.service_date,
+            leg.destination_crs.as_deref(),
+            leg.working_delay,
+        ) else {
+            continue;
+        };
+        if target.stop_crs.is_some() {
+            wanted.push((leg, target));
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let queries: Vec<EvidenceQuery> = wanted
+        .iter()
+        .map(|(leg, target)| {
+            EvidenceQuery::for_pin(
+                target.trains_id,
+                target.stop_crs.as_deref().unwrap_or_default(),
+                leg.boarding_crs.as_deref(),
+                leg.pin_origin_crs.as_deref(),
+                leg.pin_scheduled_departure,
+            )
+        })
+        .collect();
+    let evidence = leg_arrival::read_evidence_for(pool, &queries).await?;
+    let targets: Vec<StopDelayTarget> = wanted.iter().map(|(_, t)| t.clone()).collect();
+    let delays = crate::data::stop_delay::stop_delays(pool, &targets).await?;
+    Ok(wanted
+        .iter()
+        .zip(delays)
+        .enumerate()
+        .map(|(position, ((leg, _), stop_delay))| {
+            (
+                leg.leg_id,
+                LegLive {
+                    stop_delay,
+                    evidence: evidence.get(&position).copied(),
+                },
+            )
+        })
+        .collect())
+}
+
 fn is_irish(uid: Option<&str>) -> bool {
     uid.is_some_and(common::island_of_ireland::tracking::is_train_uid)
 }
@@ -429,7 +537,7 @@ fn assemble(readings: &Readings) -> ReliabilityResponse {
         .filter_map(|leg| {
             Some((
                 leg.leg_id,
-                leg_run(leg, readings.live.get(&leg.leg_id).copied())?,
+                leg_run(leg, readings.live.get(&leg.leg_id).copied(), readings.today)?,
             ))
         })
         .collect();
@@ -502,6 +610,7 @@ fn trains(readings: &Readings, runs: &HashMap<i64, LegRun>) -> Vec<ReliabilityTr
             destination_name: leg.destination_name.clone(),
             delay_minutes: run.delay.map(|d| d.minutes),
             cancelled: run.cancelled,
+            delay_provisional: run.delay.is_some_and(|d| d.provisional),
             recorded: run.recorded,
             replaced_because: None,
         });
@@ -531,6 +640,7 @@ fn trains(readings: &Readings, runs: &HashMap<i64, LegRun>) -> Vec<ReliabilityTr
             destination_name: row.destination_name.clone(),
             delay_minutes: None,
             cancelled: true,
+            delay_provisional: false,
             recorded: true,
             replaced_because: Some(row.cause.clone()),
         });
@@ -634,6 +744,7 @@ fn journey_delay_repay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::stop_delay::DelayBasis;
 
     fn leg(journey_id: i64, leg_id: i64, order: i32) -> LegRow {
         LegRow {
@@ -653,9 +764,16 @@ mod tests {
             recorded: false,
             status: None,
             working_delay: None,
+            boarding_crs: Some("AAA".into()),
+            pin_origin_crs: Some("AAA".into()),
+            pin_scheduled_departure: None,
             booked_arrival: Some("2026-11-02T09:00:00Z".parse().unwrap()),
             atoc_code: Some("GR".into()),
         }
+    }
+
+    fn today() -> NaiveDate {
+        "2026-12-17".parse().unwrap()
     }
 
     fn recorded(mut row: LegRow, delay: Option<i32>, cancelled: bool) -> LegRow {
@@ -667,6 +785,7 @@ mod tests {
 
     fn readings(legs: Vec<LegRow>) -> Readings {
         Readings {
+            today: "2026-12-17".parse().unwrap(),
             legs,
             live: HashMap::new(),
             replaced: Vec::new(),
@@ -686,10 +805,13 @@ mod tests {
         ]);
         input.live.insert(
             21,
-            StopDelay {
-                minutes: 4,
-                basis: DelayBasis::Public,
-                provisional: true,
+            LegLive {
+                stop_delay: Some(StopDelay {
+                    minutes: 4,
+                    basis: DelayBasis::Public,
+                    provisional: true,
+                }),
+                evidence: None,
             },
         );
         let response = assemble(&input);
@@ -768,10 +890,13 @@ mod tests {
         let mut input = readings(vec![live_leg]);
         input.live.insert(
             21,
-            StopDelay {
-                minutes: 4,
-                basis: DelayBasis::PublicSchedule,
-                provisional: true,
+            LegLive {
+                stop_delay: Some(StopDelay {
+                    minutes: 4,
+                    basis: DelayBasis::PublicSchedule,
+                    provisional: true,
+                }),
+                evidence: None,
             },
         );
         let forecast = &assemble(&input).journeys[0];
@@ -781,13 +906,24 @@ mod tests {
         // The same live leg once the train has reported at the destination.
         input.live.insert(
             21,
-            StopDelay {
-                minutes: 4,
-                basis: DelayBasis::Public,
-                provisional: false,
+            LegLive {
+                stop_delay: Some(StopDelay {
+                    minutes: 4,
+                    basis: DelayBasis::Public,
+                    provisional: false,
+                }),
+                evidence: Some(Evidence::Departure),
             },
         );
         assert!(assemble(&input).journeys[0].is_measured);
+
+        // The same measured report with no evidence of arrival (a circle
+        // leg's own departure, a report before boarding): a forecast.
+        input.live.get_mut(&21).unwrap().evidence = None;
+        input.legs[0].working_delay = Some(2);
+        let before_boarding = &assemble(&input).journeys[0];
+        assert!(before_boarding.delay_repay.provisional && !before_boarding.is_measured);
+        assert_eq!(before_boarding.delay_repay.delay_minutes, Some(2));
 
         // Not reached: no arrival, not measured.
         let canx = &assemble(&readings(vec![recorded(leg(3, 31, 1), None, true)])).journeys[0];
@@ -883,7 +1019,23 @@ mod tests {
     /// leg's destination got the passenger there, with its delay.
     #[test]
     fn a_train_cancelled_after_the_destination_arrived() {
-        let input = readings(vec![recorded(leg(1, 11, 1), Some(20), true)]);
+        let mut input = readings(vec![recorded(leg(1, 11, 1), Some(20), true)]);
+        // Pruned, with no evidence: the page serves no delay for it, so
+        // neither does the rollup, and it is not `notReached` either.
+        let response = assemble(&input);
+        assert!(response.journeys.is_empty(), "{:?}", response.journeys);
+        assert!(response.trains[0].cancelled && response.trains[0].delay_minutes.is_none());
+        input.live.insert(
+            11,
+            LegLive {
+                stop_delay: Some(StopDelay {
+                    minutes: 20,
+                    basis: DelayBasis::Public,
+                    provisional: false,
+                }),
+                evidence: Some(Evidence::Arrival("2026-11-02T09:20:00Z".parse().unwrap())),
+            },
+        );
         let response = assemble(&input);
         let journey = &response.journeys[0];
         assert_eq!(journey.delay_repay.outcome, None);
@@ -901,10 +1053,10 @@ mod tests {
     fn a_recorded_delay_without_a_destination_is_not_an_arrival() {
         let mut nowhere = recorded(leg(1, 11, 1), Some(20), true);
         nowhere.destination_crs = None;
-        let run = leg_run(&nowhere, None).expect("a cancellation is known");
+        let run = leg_run(&nowhere, None, today()).expect("a cancellation is known");
         assert!(run.not_reached());
         assert_eq!(run.delay, None);
         nowhere.final_cancelled = Some(false);
-        assert_eq!(leg_run(&nowhere, None), None);
+        assert_eq!(leg_run(&nowhere, None, today()), None);
     }
 }

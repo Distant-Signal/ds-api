@@ -776,8 +776,9 @@ provisional: boolean, disclaimer: string, };
 /**
  * The Delay Repay fields both a leg's `delayRepay` (`GET /Journeys/{id}`)
  * and `GET /Journeys/reliability` serve (flattened into each), so the two
- * have one shape. Only a leg's `delayRepay` judges arrival on the evidence
- * (`data::leg_arrival`); the reliability rollup does not yet (a follow-up).
+ * have one shape. Both make the same arrival and delay judgement, on the
+ * same evidence (`data::leg_arrival`); `outcome` `notReached` is decided by
+ * each route's own rule.
  */
 export type DelayRepayFields = { 
 /**
@@ -4287,6 +4288,13 @@ legId: number | null, legPublicId: string | null, trainUid: string | null, servi
  * not known, or for a cancellation.
  */
 delayMinutes: number | null, cancelled: boolean, 
+/**
+ * `true` when `delayMinutes` is the train's running delay, a forecast
+ * (a leg not recorded, or recorded without the evidence of arrival, or
+ * the train not at its destination yet), not a measured one. Always
+ * present (additive, DS-966).
+ */
+delayProvisional: boolean, 
 /**
  * `true` when this is the leg's recorded outcome; `false` when it was
  * read from the train's live state (not recorded yet).
