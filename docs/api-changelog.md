@@ -3,6 +3,25 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-17: a leg's recorded outcome needs the evidence of arrival (DS-959)
+
+A change of meaning, no new fields. The hourly sweep that records a train
+leg's final outcome (`finalArrivalDelayMinutes`, `finalTrainCancelled`, and
+so a journey's history, Delay Repay claims and a leg's snapshot) used to
+record the delay as soon as the train had any measured report at the leg's
+destination. For a loop or circle leg (the destination is the leg's origin
+or the train's origin, or a stop the train calls at twice) that report was
+the train's own departure from the start, so the leg was recorded shortly
+after that departure with that delay, long before the passenger arrived; a
+cancelled train was recorded the same way. A delay is now recorded only on
+the evidence of arrival the journey page uses: an ARRIVAL at the leg's
+destination after boarding, or, for a leg that is not a loop and does not
+end at its train's origin, a DEPARTURE there. Without it a `completed` or
+two-day-old leg is still recorded, with no delay, and a train cancelled
+before the destination is recorded as cancelled with no delay; one
+cancelled after the passenger got off keeps the measured delay. A leg's
+outcome is still written once. Rows already recorded are not rewritten.
+
 ## 2026-12-16: journey detail legs are judged at the leg's own destination (DS-954)
 
 A change of meaning, plus two additive fields. On `GET /Journeys/{id}`, its

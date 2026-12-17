@@ -1,4 +1,6 @@
-//! Each leg's own delay and arrival on the journey page: the delay is
+//! Each leg's own delay and arrival on the journey page (the evidence of
+//! arrival, [`read_evidence_for`], is shared with the sweep that records a
+//! leg's outcome, `leg_outcomes`): the delay is
 //! measured at the LEG's destination (`journey_legs.destination_crs`, else
 //! the subscription's pin, else the train's: `ds_store::trains::leg_crs_sql`,
 //! which `list_legs_for_journey` already applies), not at the subscription's
@@ -20,10 +22,11 @@
 //!    is not a cancellation with no delay, and can be trusted: the evidence
 //!    above exists, or the train is `completed`, or the data is settled
 //!    (the `trains` row is gone and the date is past, or the service date
-//!    is over a day old; the sweep records on any measured report at the
-//!    destination, a departure from a loop's start among them, and an
-//!    overnight train is still running after midnight, so "before today"
-//!    is not enough). A recorded cancellation is trusted only with the
+//!    is over a day old; an overnight train is still running after
+//!    midnight, so "before today" is not enough). The sweep used to record
+//!    on any measured report at the destination, a departure from a loop's
+//!    start among them, and rows recorded then still carry that delay; it
+//!    is why settled data is trusted only once it is over a day old. A recorded cancellation is trusted only with the
 //!    evidence. Then arrived; the delay is the measured one at the
 //!    destination when the evidence gives one, else the recorded one
 //!    (`delayBasis` `public`, not provisional), or none when none was
@@ -49,7 +52,10 @@
 //! Known limits: with no reported origin departure, and a leg not boarding
 //! at the subscription's origin, nothing bounds the boarding below; and a
 //! station the train visits twice uses the first origin departure, so an
-//! earlier visit's report can count.
+//! earlier visit's report can count; and a leg whose evidence is a
+//! DEPARTURE takes the latest ARRIVAL at the destination first, which on a
+//! route that visits the destination before the origin (a lasso) may be one
+//! made before boarding (theoretical).
 
 use std::collections::HashMap;
 
@@ -92,7 +98,7 @@ impl Outcome {
 
 /// The report that shows the passenger got to the leg's destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Evidence {
+pub(crate) enum Evidence {
     Arrival(DateTime<Utc>),
     /// A departure from the destination: no arrival time.
     Departure,
@@ -281,36 +287,60 @@ async fn read_evidence(
     if live.is_empty() {
         return Ok(HashMap::new());
     }
-    let train_ids: Vec<i64> = live.iter().map(|(.., t)| t.trains_id).collect();
-    let destinations: Vec<String> = live
+    let queries: Vec<EvidenceQuery> = live
         .iter()
-        .map(|(.., t)| t.stop_crs.clone().unwrap_or_default())
-        .collect();
-    let origins: Vec<Option<String>> = live
-        .iter()
-        .map(|(index, ..)| {
-            legs[*index]
-                .origin_crs
-                .as_ref()
-                .map(|crs| crs.trim().to_uppercase())
-        })
-        .collect();
-    // With no reported departure from the leg's origin, the boarding is no
-    // earlier than the subscription's scheduled departure, when the leg
-    // boards where the subscription does. (A train leg has no planned times
-    // of its own.)
-    let planned: Vec<Option<DateTime<Utc>>> = live
-        .iter()
-        .map(|(index, state, _)| {
+        .map(|(index, state, target)| {
             let boards_at_pin = match (&legs[*index].origin_crs, &state.pin_origin_crs) {
                 (Some(origin), Some(pin)) => origin.trim().eq_ignore_ascii_case(pin.trim()),
                 _ => false,
             };
-            boards_at_pin
-                .then_some(state.pin_scheduled_departure)
-                .flatten()
+            EvidenceQuery {
+                trains_id: target.trains_id,
+                destination: target.stop_crs.clone().unwrap_or_default(),
+                origin: legs[*index]
+                    .origin_crs
+                    .as_ref()
+                    .map(|crs| crs.trim().to_uppercase()),
+                // With no reported departure from the leg's origin, the
+                // boarding is no earlier than the subscription's scheduled
+                // departure, when the leg boards where the subscription
+                // does. (A train leg has no planned times of its own.)
+                planned_departure: boards_at_pin
+                    .then_some(state.pin_scheduled_departure)
+                    .flatten(),
+            }
         })
         .collect();
+    read_evidence_for(pool, &queries).await
+}
+
+/// One leg's question to [`read_evidence_for`]: the sweep
+/// (`leg_outcomes`) and the journey page ask it the same way.
+#[derive(Debug, Clone)]
+pub(crate) struct EvidenceQuery {
+    pub trains_id: i64,
+    /// The leg's destination, upper case.
+    pub destination: String,
+    /// The leg's origin, upper case, when known.
+    pub origin: Option<String>,
+    /// The subscription's scheduled departure, when the leg boards at its
+    /// pin origin.
+    pub planned_departure: Option<DateTime<Utc>>,
+}
+
+/// The evidence of arrival for each query, keyed by its position. One
+/// indexed lookup per leg.
+pub(crate) async fn read_evidence_for(
+    pool: &PgPool,
+    queries: &[EvidenceQuery],
+) -> anyhow::Result<HashMap<usize, Evidence>> {
+    if queries.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let train_ids: Vec<i64> = queries.iter().map(|q| q.trains_id).collect();
+    let destinations: Vec<String> = queries.iter().map(|q| q.destination.clone()).collect();
+    let origins: Vec<Option<String>> = queries.iter().map(|q| q.origin.clone()).collect();
+    let planned: Vec<Option<DateTime<Utc>>> = queries.iter().map(|q| q.planned_departure).collect();
     let rows = sqlx::query_as::<_, (i64, DateTime<Utc>, String)>(
         "SELECT k.ord, a.actual_timestamp, a.event_type \
          FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::timestamptz[]) \
