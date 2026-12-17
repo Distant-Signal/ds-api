@@ -4,7 +4,13 @@
 //!
 //! The facts, all for one train (`trains_id`) and the ticket's destination
 //! CRS:
-//! - TRUST's ARRIVAL, DEPARTURE and PASS movements there
+//! - whether the train ARRIVED (or, at a station that reports only that,
+//!   DEPARTED) there: the evidence of arrival the journey page and the
+//!   sweep use (`leg_arrival::read_evidence_for`, given in
+//!   [`OutcomeTarget::evidence`]), which counts only a report made after
+//!   the passenger boarded. A report before boarding, such as a circle
+//!   train's own departure from the station it started at, is neither;
+//! - TRUST's PASS movements there
 //!   (`train_movement_events`, with an actual time);
 //! - an ARRIVAL or DEPARTURE at a call AFTER the destination in the CIF
 //!   schedule (`schedule_calling_points_full`, its TIPLOCs mapped to CRS the
@@ -21,6 +27,7 @@ use chrono::NaiveDate;
 use sqlx::PgPool;
 
 use crate::data::delay_repay_rules::{CancelPosition, Outcome, OutcomeFacts, classify_outcome};
+use crate::data::leg_arrival::Evidence;
 
 /// One train and the ticket destination on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,17 +37,14 @@ pub struct OutcomeTarget {
     pub service_date: NaiveDate,
     /// Upper-case CRS.
     pub destination_crs: String,
+    /// The evidence the train got there (`leg_arrival`): an arrival is
+    /// `arrived`, a departure alone `departed`, none neither.
+    pub(crate) evidence: Option<Evidence>,
 }
 
 #[derive(sqlx::FromRow)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "one row of independent yes/no facts, as the query selects them"
-)]
 struct FactsRow {
     ord: i64,
-    arrived: bool,
-    departed: bool,
     passed: bool,
     reported_beyond: bool,
     darwin_skipped: bool,
@@ -51,12 +55,12 @@ struct FactsRow {
 }
 
 impl FactsRow {
-    fn facts(&self) -> OutcomeFacts {
+    fn facts(&self, evidence: Option<Evidence>) -> OutcomeFacts {
         let cancelled = (self.status.as_deref() == Some("cancelled"))
             .then(|| cancel_position(self.canx_type.as_deref(), self.canx_seq, self.first_seq));
         OutcomeFacts {
-            arrived: self.arrived,
-            departed: self.departed,
+            arrived: matches!(evidence, Some(Evidence::Arrival(_))),
+            departed: matches!(evidence, Some(Evidence::Departure)),
             passed: self.passed,
             darwin_skipped: self.darwin_skipped,
             reported_beyond: self.reported_beyond,
@@ -130,12 +134,6 @@ pub async fn outcomes(
          SELECT k.ord, \
              EXISTS (SELECT 1 FROM train_movement_events e \
                       WHERE e.trains_id = k.trains_id AND UPPER(e.loc_crs) = k.crs \
-                        AND e.event_type = 'ARRIVAL' AND e.actual_timestamp IS NOT NULL) AS arrived, \
-             EXISTS (SELECT 1 FROM train_movement_events e \
-                      WHERE e.trains_id = k.trains_id AND UPPER(e.loc_crs) = k.crs \
-                        AND e.event_type = 'DEPARTURE' AND e.actual_timestamp IS NOT NULL) AS departed, \
-             EXISTS (SELECT 1 FROM train_movement_events e \
-                      WHERE e.trains_id = k.trains_id AND UPPER(e.loc_crs) = k.crs \
                         AND e.event_type = 'PASS' AND e.actual_timestamp IS NOT NULL) AS passed, \
              EXISTS (SELECT 1 FROM train_movement_events e \
                       JOIN calls c ON c.ord = k.ord AND c.crs = UPPER(e.loc_crs) \
@@ -169,7 +167,7 @@ pub async fn outcomes(
     for row in rows {
         let index = usize::try_from(row.ord - 1)?;
         if let Some(slot) = out.get_mut(index) {
-            *slot = classify_outcome(row.facts());
+            *slot = classify_outcome(row.facts(targets[index].evidence));
         }
     }
     Ok(out)
@@ -317,7 +315,7 @@ mod tests {
             ("RUN", &[("DEPARTURE", 0)], "en_route", None, false, None),
         ];
 
-        let mut targets = Vec::new();
+        let mut targets: Vec<OutcomeTarget> = Vec::new();
         // One publish for every train: a publish replaces the whole service
         // date's schedule rows.
         let mut schedule = Vec::new();
@@ -400,6 +398,7 @@ mod tests {
                 train_uid: uid,
                 service_date: date,
                 destination_crs: "zzb".to_string(),
+                evidence: None,
             });
         }
 
@@ -407,6 +406,23 @@ mod tests {
             .await
             .expect("seed schedule");
 
+        // The evidence the journey page reads, for a leg boarding at the
+        // train's start.
+        let queries: Vec<crate::data::leg_arrival::EvidenceQuery> = targets
+            .iter()
+            .map(|t| crate::data::leg_arrival::EvidenceQuery {
+                trains_id: t.trains_id,
+                destination: "ZZB".to_string(),
+                origin: None,
+                planned_departure: None,
+            })
+            .collect();
+        let evidence = crate::data::leg_arrival::read_evidence_for(&pool, &queries)
+            .await
+            .expect("evidence");
+        for (position, target) in targets.iter_mut().enumerate() {
+            target.evidence = evidence.get(&position).copied();
+        }
         let got = outcomes(&pool, &targets).await.expect("outcomes");
         for ((name, .., expected), got) in cases.iter().zip(&got) {
             assert_eq!(got, expected, "{name}");

@@ -615,39 +615,63 @@ fn is_irish(state: &crate::data::train_tracking::TrackedTrainState) -> bool {
             .is_some_and(common::island_of_ireland::tracking::is_train_uid)
 }
 
-/// The live delay and outcome, or the leg's recorded outcome where the
-/// live data says nothing (its train's data is pruned after about 30
-/// days): a recorded delay is a measurement at the leg's destination, so
-/// the train got there, even when it was cancelled later on (a delay with
-/// a cancellation is a train cancelled after the passenger got off,
-/// `leg_outcomes`); a recorded cancellation with no delay means the train
-/// never got there.
-fn with_recorded(
+/// What was read live about one leg's train at its destination.
+struct LiveReadings {
+    /// `stop_delays` there: measured or projected, whatever the evidence.
     delay: Option<crate::data::stop_delay::StopDelay>,
+    /// `delay_repay_outcome::outcomes`, which already counts an arrival or
+    /// a departure only on the evidence.
     outcome: Option<delay_repay_rules::Outcome>,
+    /// The evidence of arrival (`data::leg_arrival`).
+    evidence: Option<crate::data::leg_arrival::Evidence>,
+    working_delay: Option<i32>,
+    train_completed: bool,
+    /// The leg's train row is gone (pruned, or never matched).
+    row_gone: bool,
+    service_date: chrono::NaiveDate,
+}
+
+/// The delay and outcome for a leg: the journey page's own judgement of
+/// whether the passenger arrived (`data::leg_arrival::judge`), so Delay
+/// Repay never serves a delay as final that the page does not.
+///
+/// - Arrived (the evidence, a trusted recorded outcome, or a finished
+///   train): the delay is the measured one at the destination, else the
+///   recorded one; the outcome is the live one, else `Arrived` when there
+///   is a delay.
+/// - Not arrived: the delay is the live forecast at the destination
+///   (provisional), never a measured report made before boarding, such as
+///   a circle train's own departure from where it started. The outcome is
+///   the live one (not reached, or none yet); a recorded cancellation with
+///   no delay means the train never got there.
+fn judged(
+    live: &LiveReadings,
     recorded: Option<(Option<i32>, Option<bool>)>,
 ) -> (
     Option<crate::data::stop_delay::StopDelay>,
     Option<delay_repay_rules::Outcome>,
 ) {
-    let Some((recorded_delay, recorded_cancelled)) = recorded else {
-        return (delay, outcome);
-    };
-    let delay = delay.or_else(|| {
-        recorded_delay.map(|minutes| crate::data::stop_delay::StopDelay {
-            minutes,
-            basis: crate::data::stop_delay::DelayBasis::Public,
-            provisional: false,
-        })
-    });
-    let outcome = outcome.or_else(|| {
-        if recorded_delay.is_some() {
-            Some(delay_repay_rules::Outcome::Arrived)
-        } else {
-            (recorded_cancelled == Some(true)).then_some(delay_repay_rules::Outcome::NotReached)
-        }
-    });
-    (delay, outcome)
+    let arrival = crate::data::leg_arrival::judge(
+        recorded,
+        live.evidence,
+        live.delay,
+        live.working_delay,
+        live.train_completed,
+        crate::data::leg_arrival::settled(live.row_gone, live.service_date),
+    );
+    if arrival.arrived {
+        return (
+            arrival.delay,
+            live.outcome
+                .or_else(|| arrival.delay.map(|_| delay_repay_rules::Outcome::Arrived)),
+        );
+    }
+    let never_got_there = recorded == Some((None, Some(true)));
+    (
+        arrival.delay,
+        live.outcome
+            .or_else(|| never_got_there.then_some(delay_repay_rules::Outcome::NotReached)),
+    )
 }
 
 /// Each leg's boarding station and, for a leg with a matched train, the
@@ -702,6 +726,75 @@ async fn boarding_readings(
         .collect()
 }
 
+/// What was read live for each leg that has a train and a stop to measure
+/// at: the delays and outcomes in order, and the evidence of arrival keyed
+/// by position among those legs. Best effort, as `leg_delay_repays`.
+async fn read_live(
+    app: &App,
+    inputs: &[LegDelayRepayInput<'_>],
+    targets: &[Option<crate::data::stop_delay::StopDelayTarget>],
+) -> (
+    Vec<Option<crate::data::stop_delay::StopDelay>>,
+    std::collections::HashMap<usize, crate::data::leg_arrival::Evidence>,
+    Vec<Option<delay_repay_rules::Outcome>>,
+) {
+    let wanted: Vec<crate::data::stop_delay::StopDelayTarget> =
+        targets.iter().flatten().cloned().collect();
+    // The evidence the train got to each destination after the passenger
+    // boarded, asked as the journey page asks it (`data::leg_arrival`).
+    // Best effort: a failed read leaves every leg without evidence, so
+    // none is served as measured.
+    if wanted.is_empty() {
+        (Vec::new(), std::collections::HashMap::new(), Vec::new())
+    } else {
+        let queries: Vec<crate::data::leg_arrival::EvidenceQuery> = inputs
+            .iter()
+            .zip(targets)
+            .filter_map(|(input, target)| {
+                let target = target.as_ref()?;
+                Some(crate::data::leg_arrival::EvidenceQuery::for_leg(
+                    target.trains_id,
+                    target.stop_crs.as_deref().unwrap_or_default(),
+                    input.origin_crs,
+                    input.state,
+                ))
+            })
+            .collect();
+        let evidence = crate::data::leg_arrival::read_evidence_for(&app.database, &queries)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = ?err, "could not read arrival evidence for Delay Repay");
+                std::collections::HashMap::new()
+            });
+        let outcome_targets: Vec<crate::data::delay_repay_outcome::OutcomeTarget> = wanted
+            .iter()
+            .enumerate()
+            .map(
+                |(position, target)| crate::data::delay_repay_outcome::OutcomeTarget {
+                    trains_id: target.trains_id,
+                    train_uid: target.train_uid.clone(),
+                    service_date: target.service_date,
+                    destination_crs: target.stop_crs.clone().unwrap_or_default(),
+                    evidence: evidence.get(&position).copied(),
+                },
+            )
+            .collect();
+        let delays = crate::data::stop_delay::stop_delays(&app.database, &wanted)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = ?err, "could not read leg delays for Delay Repay");
+                vec![None; wanted.len()]
+            });
+        let outcomes = crate::data::delay_repay_outcome::outcomes(&app.database, &outcome_targets)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = ?err, "could not read leg outcomes for Delay Repay");
+                vec![None; wanted.len()]
+            });
+        (delays, evidence, outcomes)
+    }
+}
+
 /// Each leg's estimate (`None` for an Irish train), in two batched reads:
 /// the delay at each destination and whether the train got there. The
 /// operator comes from the state (`train_operator::attach_to_tracked_states`
@@ -734,34 +827,8 @@ pub(crate) async fn leg_delay_repays(
         })
         .collect();
     let boardings = boarding_readings(app, inputs).await;
-    let wanted: Vec<crate::data::stop_delay::StopDelayTarget> =
-        targets.iter().flatten().cloned().collect();
-    let (delays, outcomes) = if wanted.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        let outcome_targets: Vec<crate::data::delay_repay_outcome::OutcomeTarget> = wanted
-            .iter()
-            .map(|target| crate::data::delay_repay_outcome::OutcomeTarget {
-                trains_id: target.trains_id,
-                train_uid: target.train_uid.clone(),
-                service_date: target.service_date,
-                destination_crs: target.stop_crs.clone().unwrap_or_default(),
-            })
-            .collect();
-        let delays = crate::data::stop_delay::stop_delays(&app.database, &wanted)
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(error = ?err, "could not read leg delays for Delay Repay");
-                vec![None; wanted.len()]
-            });
-        let outcomes = crate::data::delay_repay_outcome::outcomes(&app.database, &outcome_targets)
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(error = ?err, "could not read leg outcomes for Delay Repay");
-                vec![None; wanted.len()]
-            });
-        (delays, outcomes)
-    };
+    let (delays, evidence, outcomes) = read_live(app, inputs, &targets).await;
+    let mut position = 0_usize;
     let mut delays = delays.into_iter();
     let mut outcomes = outcomes.into_iter();
     inputs
@@ -774,10 +841,16 @@ pub(crate) async fn leg_delay_repays(
                 if is_irish(input.state) {
                     return None;
                 }
-                let (live_delay, live_outcome) = if target.is_some() {
-                    (delays.next().flatten(), outcomes.next().flatten())
+                let (live_delay, live_outcome, leg_evidence) = if target.is_some() {
+                    let leg_evidence = evidence.get(&position).copied();
+                    position += 1;
+                    (
+                        delays.next().flatten(),
+                        outcomes.next().flatten(),
+                        leg_evidence,
+                    )
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
                 // A leg with no destination was recorded, before 2026-11-17,
                 // with the delay wherever its train last reported: not an
@@ -785,7 +858,18 @@ pub(crate) async fn leg_delay_repays(
                 let recorded = input.recorded.map(|(minutes, cancelled)| {
                     (minutes.filter(|_| destination.is_some()), cancelled)
                 });
-                let (delay, outcome) = with_recorded(live_delay, live_outcome, recorded);
+                let (delay, outcome) = judged(
+                    &LiveReadings {
+                        delay: live_delay,
+                        outcome: live_outcome,
+                        evidence: leg_evidence,
+                        working_delay: target.as_ref().and_then(|t| t.working_delay_minutes),
+                        train_completed: input.state.status.as_deref() == Some("completed"),
+                        row_gone: target.is_none(),
+                        service_date: input.state.service_date,
+                    },
+                    recorded,
+                );
                 let (measured_at_crs, measured_at_name) = destination.unzip();
                 Some(build_leg_delay_repay(
                     input.ticket,
@@ -1117,26 +1201,88 @@ mod tests {
         assert_ne!(unknown.delay_repay.disclaimer, "");
     }
 
+    fn live(delay: Option<StopDelay>) -> LiveReadings {
+        LiveReadings {
+            delay,
+            outcome: None,
+            evidence: None,
+            working_delay: None,
+            train_completed: false,
+            row_gone: false,
+            service_date: crate::routes::london_today(),
+        }
+    }
+
+    fn working(minutes: i32) -> StopDelay {
+        StopDelay {
+            minutes,
+            basis: DelayBasis::Working,
+            provisional: true,
+        }
+    }
+
     #[test]
     fn a_recorded_outcome_stands_in_for_pruned_train_data() {
         use delay_repay_rules::Outcome;
-        let (delay, outcome) = with_recorded(None, None, Some((Some(42), Some(false))));
+        // Pruned, long past: the record is trusted.
+        let pruned = LiveReadings {
+            row_gone: true,
+            service_date: "2026-08-29".parse().unwrap(),
+            ..live(None)
+        };
+        let (delay, outcome) = judged(&pruned, Some((Some(42), Some(false))));
         assert_eq!(delay, Some(arrived(42)));
         assert_eq!(outcome, Some(Outcome::Arrived));
-        let (delay, outcome) = with_recorded(None, None, Some((None, Some(true))));
+        let (delay, outcome) = judged(&pruned, Some((None, Some(true))));
         assert_eq!(delay, None);
         assert_eq!(outcome, Some(Outcome::NotReached));
-        // Review 2026-11 (C3): cancelled after reaching the leg's destination
-        // (it reported there 20 minutes late) still arrived, with its delay.
-        let (delay, outcome) = with_recorded(None, None, Some((Some(20), Some(true))));
+        // Cancelled after reaching the destination (late there) is an
+        // arrival only with the evidence, as on the journey page; a pruned
+        // train has none, so the record alone is not served as measured.
+        let (delay, outcome) = judged(&pruned, Some((Some(20), Some(true))));
+        assert_eq!((delay, outcome), (None, None));
+        let with_evidence = LiveReadings {
+            evidence: Some(crate::data::leg_arrival::Evidence::Departure),
+            ..pruned
+        };
+        let (delay, outcome) = judged(&with_evidence, Some((Some(20), Some(true))));
         assert_eq!(delay, Some(arrived(20)));
         assert_eq!(outcome, Some(Outcome::Arrived));
-        // Live data, when there is any, wins.
-        let (delay, outcome) =
-            with_recorded(Some(projected(5)), None, Some((Some(42), Some(false))));
-        assert_eq!(delay, Some(projected(5)));
-        assert_eq!(outcome, Some(Outcome::Arrived));
-        assert_eq!(with_recorded(None, None, None), (None, None));
+        assert_eq!(judged(&pruned, None), (None, None));
+    }
+
+    #[test]
+    fn a_measured_delay_without_the_evidence_is_the_running_forecast() {
+        // The train's own departure from where it started is a measured
+        // report at a circle leg's destination: not an arrival.
+        let readings = LiveReadings {
+            working_delay: Some(7),
+            ..live(Some(arrived(7)))
+        };
+        let (delay, outcome) = judged(&readings, None);
+        assert_eq!(delay, Some(working(7)));
+        assert_eq!(outcome, None);
+        // Not even a recorded outcome on the day is an arrival.
+        let (delay, outcome) = judged(&readings, Some((Some(7), Some(false))));
+        assert_eq!(delay, Some(working(7)));
+        assert_eq!(outcome, None);
+        // With the evidence it is the measured delay.
+        let evidenced = LiveReadings {
+            evidence: Some(crate::data::leg_arrival::Evidence::Arrival(fixed_instant())),
+            ..live(Some(arrived(2)))
+        };
+        let (delay, outcome) = judged(&evidenced, None);
+        assert_eq!(delay, Some(arrived(2)));
+        assert_eq!(outcome, Some(delay_repay_rules::Outcome::Arrived));
+        // The live outcome (not reached) is kept.
+        let skipped = LiveReadings {
+            outcome: Some(delay_repay_rules::Outcome::NotReached),
+            ..live(None)
+        };
+        assert_eq!(
+            judged(&skipped, None).1,
+            Some(delay_repay_rules::Outcome::NotReached)
+        );
     }
 
     #[test]

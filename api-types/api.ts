@@ -776,7 +776,8 @@ provisional: boolean, disclaimer: string, };
 /**
  * The Delay Repay fields both a leg's `delayRepay` (`GET /Journeys/{id}`)
  * and `GET /Journeys/reliability` serve (flattened into each), so the two
- * can never disagree.
+ * have one shape. Only a leg's `delayRepay` judges arrival on the evidence
+ * (`data::leg_arrival`); the reliability rollup does not yet (a follow-up).
  */
 export type DelayRepayFields = { 
 /**

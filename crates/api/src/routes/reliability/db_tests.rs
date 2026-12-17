@@ -511,9 +511,14 @@ async fn delay_repay_with_and_without_a_ticket_type() {
     let token = seed_session(&pool, USER).await;
     let other = seed_session(&pool, OTHER).await;
     let router = router(pool.clone());
-    let _now = pin_at(7, 0);
+    let now = pin_at(7, 0);
     let (journey_id, leg_id) = create_journey(&router, &token, "RL0001").await;
     record(&pool, journey_id, Some(125), false).await;
+    // A recorded outcome is served as measured once the train's data is
+    // settled (`data::leg_arrival`): the service date is over a day old.
+    drop(now);
+    let _later =
+        crate::routes::pin_london_now_for_tests(london(day(DATE) + chrono::Days::new(3), 7, 0));
 
     // No ticket: both readings of the 120-minute band.
     let response = reliability_of(&pool).await;
