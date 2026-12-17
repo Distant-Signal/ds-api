@@ -13,24 +13,38 @@
 //!
 //! The delay is the one the journey page shows: the train's public delay
 //! at the leg's own destination (`ds_store::trains::stop_delay`). A leg is
-//! recorded once, when its train is over ([`decide`]):
+//! recorded once, when its train is over ([`decide`]), and a delay is
+//! recorded only on the evidence of arrival the journey page uses
+//! ([`crate::data::leg_arrival::read_evidence_for`]): an ARRIVAL at the
+//! leg's destination after boarding, or, for a leg that is not a loop and
+//! does not end at its train's origin, a DEPARTURE there. A report at the
+//! destination before boarding (the origin departure of a loop or circle
+//! leg, or of a leg ending where its train started) is not evidence and is
+//! never recorded:
 //!
-//! - the train has reported at the leg's destination: the measured delay;
-//! - the train has terminated (`completed`): the measured delay, else no
-//!   delay (its report there never came; a forecast is never recorded,
-//!   because a reader cannot tell it from a measurement);
+//! - the evidence exists: the measured delay;
+//! - the train has terminated (`completed`): the measured delay when the
+//!   evidence gives one, else no delay (its arrival never came; a forecast
+//!   is never recorded, because a reader cannot tell it from a
+//!   measurement);
 //! - the train was cancelled, once its service date is past (a same-day
 //!   reinstatement is still possible): cancelled, with the measured delay
-//!   when it reported at the leg's destination before the cancellation
-//!   (it was cancelled after the passenger got off, so readers take the
-//!   pair as "arrived": `journey_tickets::with_recorded`);
+//!   only when the evidence exists, that is when it arrived at the leg's
+//!   destination before the cancellation (it was cancelled after the
+//!   passenger got off, so readers take the pair as "arrived":
+//!   `journey_tickets::with_recorded`);
 //! - two days after the service date, whatever has been measured by then,
 //!   which is nothing when no train was ever matched or its data is
 //!   already gone.
 //!
-//! Only a delay measured at the leg's own destination is recorded: a leg
-//! with no destination is recorded with no delay, never the delay at
+//! Only a delay measured at the leg's own destination, on that evidence,
+//! is recorded: a leg with no destination is recorded with no delay, never the delay at
 //! wherever the train last reported.
+//!
+//! Rows recorded before the evidence rule (2026-12) may hold a delay
+//! measured at a loop leg's origin departure or a cancelled train's, before
+//! the passenger arrived; the journey page does not trust them without
+//! evidence (`leg_arrival`), and nothing here rewrites a recorded leg.
 //!
 //! Rows recorded before 2026-11-17 may hold a forecast as the delay of a
 //! terminated train that never reported at the destination; nothing in
@@ -67,6 +81,7 @@
 use chrono::NaiveDate;
 use sqlx::PgPool;
 
+use crate::data::leg_arrival::{EvidenceQuery, read_evidence_for};
 use crate::data::leg_snapshot::{LegSnapshot, TrainFacts};
 use crate::data::stop_delay::{StopDelay, StopDelayTarget};
 
@@ -85,6 +100,10 @@ struct LegFacts {
     trains_id: Option<i64>,
     train_uid: Option<String>,
     destination_crs: Option<String>,
+    origin_crs: Option<String>,
+    /// The subscription's pin, else the train's: `leg_arrival`'s `planned`.
+    pin_origin_crs: Option<String>,
+    pin_scheduled_departure: Option<chrono::DateTime<chrono::Utc>>,
     status: Option<String>,
     working_delay_minutes: Option<i32>,
 }
@@ -103,12 +122,14 @@ pub(crate) enum Decision {
 
 /// Whether a leg's train is over, and what to record if it is. `today` is
 /// London's service date; `delay` the public delay at the leg's
-/// destination (`None` when not known).
+/// destination (`None` when not known), which only counts when `arrived`:
+/// the evidence of arrival exists (`leg_arrival`'s rule).
 pub(crate) fn decide(
     service_date: NaiveDate,
     today: NaiveDate,
     train_held: bool,
     status: Option<&str>,
+    arrived: bool,
     delay: Option<StopDelay>,
 ) -> Decision {
     // Matches `travel_order::train_arrived_sql`: two days on, every train
@@ -124,7 +145,9 @@ pub(crate) fn decide(
             Decision::Wait
         };
     }
-    let measured = delay.filter(|d| !d.provisional).map(|d| d.minutes);
+    let measured = delay
+        .filter(|d| arrived && !d.provisional)
+        .map(|d| d.minutes);
     match status {
         Some("cancelled") => {
             if service_date < today {
@@ -155,9 +178,13 @@ pub(crate) fn decide(
 static UNRECORDED_LEGS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let destination =
         ds_store::trains::leg_crs_sql(ds_store::trains::LegEnd::Destination, "jl", "ts", "tr");
+    let origin = ds_store::trains::leg_crs_sql(ds_store::trains::LegEnd::Origin, "jl", "ts", "tr");
     format!(
         "SELECT jl.id, jl.service_date, ts.trains_id, tr.train_uid, \
-                {destination} AS destination_crs, cs.status, \
+                {destination} AS destination_crs, {origin} AS origin_crs, \
+                COALESCE(ts.pin_origin_crs, tr.origin_crs) AS pin_origin_crs, \
+                COALESCE(ts.pin_scheduled_departure, tr.scheduled_departure) \
+                    AS pin_scheduled_departure, cs.status, \
                 cs.delay_minutes AS working_delay_minutes \
          FROM journey_legs jl \
          JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
@@ -417,16 +444,39 @@ async fn record_batch(pool: &PgPool, legs: &[LegFacts], today: NaiveDate) -> any
         }
     }
     let mut delays: Vec<Option<StopDelay>> = vec![None; legs.len()];
+    let mut arrived = vec![false; legs.len()];
     if !targets.is_empty() {
+        let queries: Vec<EvidenceQuery> = positions
+            .iter()
+            .zip(&targets)
+            .map(|(index, target)| {
+                let leg = &legs[*index];
+                let origin = leg.origin_crs.as_ref().map(|crs| crs.trim().to_uppercase());
+                let boards_at_pin = match (&leg.origin_crs, &leg.pin_origin_crs) {
+                    (Some(origin), Some(pin)) => origin.trim().eq_ignore_ascii_case(pin.trim()),
+                    _ => false,
+                };
+                EvidenceQuery {
+                    trains_id: target.trains_id,
+                    destination: target.stop_crs.clone().unwrap_or_default(),
+                    origin,
+                    planned_departure: boards_at_pin
+                        .then_some(leg.pin_scheduled_departure)
+                        .flatten(),
+                }
+            })
+            .collect();
+        let evidence = read_evidence_for(pool, &queries).await?;
         let found = crate::data::stop_delay::stop_delays(pool, &targets).await?;
-        for (index, delay) in positions.into_iter().zip(found) {
+        for (position, (index, delay)) in positions.into_iter().zip(found).enumerate() {
             delays[index] = delay;
+            arrived[index] = evidence.contains_key(&position);
         }
     }
     let mut ids = Vec::new();
     let mut minutes = Vec::new();
     let mut cancelled = Vec::new();
-    for (leg, delay) in legs.iter().zip(delays) {
+    for ((leg, delay), arrived) in legs.iter().zip(delays).zip(arrived) {
         if let Decision::Record {
             delay_minutes,
             cancelled: was_cancelled,
@@ -435,6 +485,7 @@ async fn record_batch(pool: &PgPool, legs: &[LegFacts], today: NaiveDate) -> any
             today,
             leg.trains_id.is_some(),
             leg.status.as_deref(),
+            arrived,
             delay,
         ) {
             ids.push(leg.id);
@@ -499,14 +550,83 @@ mod tests {
     fn a_train_that_reported_at_the_destination_is_recorded_at_once() {
         let today = d(TODAY);
         assert_eq!(
-            decide(today, today, true, Some("en_route"), Some(measured(0))),
+            decide(
+                today,
+                today,
+                true,
+                Some("en_route"),
+                true,
+                Some(measured(0))
+            ),
             record(Some(0), Some(false)),
             "on time"
         );
         assert_eq!(
-            decide(today, today, true, Some("en_route"), Some(measured(17))),
+            decide(
+                today,
+                today,
+                true,
+                Some("en_route"),
+                true,
+                Some(measured(17))
+            ),
             record(Some(17), Some(false)),
             "15 or more minutes late"
+        );
+    }
+
+    /// A measured delay without the evidence of arrival is a report before
+    /// boarding (a loop's own departure): never recorded.
+    #[test]
+    fn a_report_without_the_evidence_of_arrival_is_not_recorded() {
+        let today = d(TODAY);
+        assert_eq!(
+            decide(
+                today,
+                today,
+                true,
+                Some("en_route"),
+                false,
+                Some(measured(3))
+            ),
+            Decision::Wait,
+            "a running train"
+        );
+        assert_eq!(
+            decide(
+                today,
+                today,
+                true,
+                Some("completed"),
+                false,
+                Some(measured(3))
+            ),
+            record(None, Some(false)),
+            "a finished train: the arrival never came"
+        );
+        assert_eq!(
+            decide(
+                d("2026-11-05"),
+                today,
+                true,
+                Some("cancelled"),
+                false,
+                Some(measured(3))
+            ),
+            record(None, Some(true)),
+            "cancelled before the destination"
+        );
+        assert_eq!(
+            decide(
+                d("2026-11-04"),
+                today,
+                true,
+                Some("en_route"),
+                false,
+                Some(measured(3))
+            ),
+            record(None, Some(false)),
+            "stale"
         );
     }
 
@@ -514,11 +634,18 @@ mod tests {
     fn a_running_train_waits() {
         let today = d(TODAY);
         assert_eq!(
-            decide(today, today, true, Some("en_route"), Some(forecast(20))),
+            decide(
+                today,
+                today,
+                true,
+                Some("en_route"),
+                false,
+                Some(forecast(20))
+            ),
             Decision::Wait
         );
         assert_eq!(
-            decide(today, today, true, Some("awaiting_activation"), None),
+            decide(today, today, true, Some("awaiting_activation"), false, None),
             Decision::Wait
         );
         assert_eq!(
@@ -527,6 +654,7 @@ mod tests {
                 today,
                 true,
                 Some("en_route"),
+                false,
                 Some(forecast(4))
             ),
             Decision::Wait,
@@ -540,15 +668,29 @@ mod tests {
     fn a_terminated_train_with_no_report_at_the_destination_records_no_delay() {
         let today = d(TODAY);
         assert_eq!(
-            decide(today, today, true, Some("completed"), Some(forecast(14))),
+            decide(
+                today,
+                today,
+                true,
+                Some("completed"),
+                false,
+                Some(forecast(14))
+            ),
             record(None, Some(false))
         );
         assert_eq!(
-            decide(today, today, true, Some("completed"), Some(measured(14))),
+            decide(
+                today,
+                today,
+                true,
+                Some("completed"),
+                true,
+                Some(measured(14))
+            ),
             record(Some(14), Some(false))
         );
         assert_eq!(
-            decide(today, today, true, Some("completed"), None),
+            decide(today, today, true, Some("completed"), false, None),
             record(None, Some(false))
         );
     }
@@ -557,7 +699,7 @@ mod tests {
     fn a_cancellation_is_recorded_once_its_day_is_past() {
         let today = d(TODAY);
         assert_eq!(
-            decide(today, today, true, Some("cancelled"), None),
+            decide(today, today, true, Some("cancelled"), false, None),
             Decision::Wait,
             "it may yet be reinstated"
         );
@@ -567,6 +709,7 @@ mod tests {
                 today,
                 true,
                 Some("cancelled"),
+                false,
                 Some(forecast(3))
             ),
             record(None, Some(true))
@@ -577,6 +720,7 @@ mod tests {
                 today,
                 true,
                 Some("cancelled"),
+                true,
                 Some(measured(25))
             ),
             record(Some(25), Some(true)),
@@ -589,12 +733,19 @@ mod tests {
         let today = d(TODAY);
         let stale = d("2026-11-04");
         assert_eq!(
-            decide(stale, today, true, Some("en_route"), Some(forecast(12))),
+            decide(
+                stale,
+                today,
+                true,
+                Some("en_route"),
+                false,
+                Some(forecast(12))
+            ),
             record(None, Some(false)),
             "a forecast is not a measurement"
         );
         assert_eq!(
-            decide(stale, today, true, None, None),
+            decide(stale, today, true, None, false, None),
             record(None, None),
             "a train never activated"
         );
@@ -680,12 +831,12 @@ mod tests {
     fn a_leg_with_no_train_held_is_recorded_unknown_after_two_days() {
         let today = d(TODAY);
         assert_eq!(
-            decide(d("2026-11-05"), today, false, None, None),
+            decide(d("2026-11-05"), today, false, None, false, None),
             Decision::Wait,
             "it may still be matched"
         );
         assert_eq!(
-            decide(d("2026-11-04"), today, false, None, None),
+            decide(d("2026-11-04"), today, false, None, false, None),
             record(None, None),
             "never matched, or its data is gone"
         );
@@ -700,7 +851,8 @@ mod db_tests {
     const USER: &str = "legout-user";
 
     /// A `trains` row for `uid` on `date` with `status` and, when given, an
-    /// ARRIVAL at RDG `late` minutes after its public time. Returns its id.
+    /// ARRIVAL at RDG `late` minutes after its public time (three hours ago:
+    /// a report is only evidence once it has been made). Returns its id.
     async fn seed_train(
         pool: &PgPool,
         uid: &str,
@@ -740,10 +892,8 @@ mod db_tests {
                      (trains_id, dedup_key, msg_type, event_type, loc_crs, planned_timestamp, \
                       gbtt_timestamp, actual_timestamp, raw_body) \
                  VALUES ($1, 'legout-' || $1, '0003', 'ARRIVAL', 'RDG', \
-                         ($2::date + TIME '09:00') AT TIME ZONE 'Europe/London', \
-                         ($2::date + TIME '09:00') AT TIME ZONE 'Europe/London', \
-                         ($2::date + TIME '09:00') AT TIME ZONE 'Europe/London' \
-                             + make_interval(mins => $3::int), \
+                         now() - INTERVAL '3 hours', now() - INTERVAL '3 hours', \
+                         now() - INTERVAL '3 hours' + make_interval(mins => $3::int), \
                          '{}'::jsonb)",
             )
             .bind(trains_id)
@@ -902,5 +1052,313 @@ mod db_tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    // The evidence rule (DS-959): a delay is recorded only on an arrival at
+    // the leg's destination after boarding, never on a report before it.
+
+    /// A `trains` row on `date` running `origin` to `destination`, with
+    /// `status` (the train row's own destination is the leg's far end).
+    async fn seed_route_train(
+        pool: &PgPool,
+        uid: &str,
+        date: NaiveDate,
+        status: &str,
+        origin: &str,
+        destination: &str,
+    ) -> i64 {
+        sqlx::query("DELETE FROM trains WHERE train_uid = $1")
+            .bind(uid)
+            .execute(pool)
+            .await
+            .unwrap();
+        let trains_id: i64 = sqlx::query_scalar(
+            "INSERT INTO trains (train_uid, service_date, origin_crs, destination_crs) \
+             VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(uid)
+        .bind(date)
+        .bind(origin)
+        .bind(destination)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO train_current_state (trains_id, status) VALUES ($1, $2)")
+            .bind(trains_id)
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+        trains_id
+    }
+
+    /// A report at `crs`, planned `minute` minutes after 09:00 London on
+    /// the service date and made `late` minutes after that.
+    async fn seed_event(
+        pool: &PgPool,
+        trains_id: i64,
+        kind: &str,
+        crs: &str,
+        date: NaiveDate,
+        minute: i32,
+        late: i32,
+    ) {
+        sqlx::query(
+            "INSERT INTO train_movement_events \
+                 (trains_id, dedup_key, msg_type, event_type, loc_crs, planned_timestamp, \
+                  gbtt_timestamp, actual_timestamp, raw_body) \
+             VALUES ($1, 'legout-' || gen_random_uuid(), '0003', $2, $3, \
+                     ($4::date + TIME '09:00') AT TIME ZONE 'Europe/London' \
+                         + make_interval(mins => $5), \
+                     ($4::date + TIME '09:00') AT TIME ZONE 'Europe/London' \
+                         + make_interval(mins => $5), \
+                     ($4::date + TIME '09:00') AT TIME ZONE 'Europe/London' \
+                         + make_interval(mins => $5 + $6), \
+                     '{}'::jsonb)",
+        )
+        .bind(trains_id)
+        .bind(kind)
+        .bind(crs)
+        .bind(date)
+        .bind(minute)
+        .bind(late)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// A subscription of `trains_id` on `date`; returns its id.
+    async fn seed_subscription(pool: &PgPool, date: NaiveDate, trains_id: i64) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO train_subscriptions \
+                 (user_id, service_date, resolution_status, trains_id) \
+             VALUES ($1, $2, 'resolved', $3) RETURNING id",
+        )
+        .bind(USER)
+        .bind(date)
+        .bind(trains_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// A train leg `origin` to `destination` on `subscription`, in its own
+    /// journey.
+    async fn seed_route_leg(
+        pool: &PgPool,
+        date: NaiveDate,
+        subscription: i64,
+        origin: &str,
+        destination: &str,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "WITH j AS (INSERT INTO journeys (user_id) VALUES ($1) RETURNING id) \
+             INSERT INTO journey_legs (journey_id, leg_order, service_date, origin_crs, \
+                 destination_crs, match_mode, train_subscription_id) \
+             SELECT id, 1, $2, $3, $4, 'auto', $5 FROM j RETURNING id",
+        )
+        .bind(USER)
+        .bind(date)
+        .bind(origin)
+        .bind(destination)
+        .bind(subscription)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn reset(pool: &PgPool) {
+        cleanup(pool, "legout-").await;
+        sqlx::query("DELETE FROM trains WHERE train_uid LIKE 'LEGOUT%'")
+            .execute(pool)
+            .await
+            .unwrap();
+        seed_user(pool, USER).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn a_circle_leg_is_recorded_on_its_real_arrival_only() {
+        let pool = connect().await;
+        reset(&pool).await;
+        let today = crate::routes::london_today();
+        let date = today - chrono::Days::new(1);
+        // The train starts at ZLA; the passenger boards at ZLB and rides
+        // round to ZLA, where the train started.
+        let t = seed_route_train(&pool, "LEGOUT-C1", date, "en_route", "ZLA", "ZLA").await;
+        let sub = seed_subscription(&pool, date, t).await;
+        let leg = seed_route_leg(&pool, date, sub, "ZLB", "ZLA").await;
+
+        seed_event(&pool, t, "DEPARTURE", "ZLA", date, 0, 1).await;
+        record_final_arrivals(&pool, today).await.unwrap();
+        assert_eq!(
+            recorded(&pool, leg).await,
+            WAITING,
+            "the train's own departure from ZLA is not an arrival"
+        );
+
+        seed_event(&pool, t, "DEPARTURE", "ZLB", date, 10, 2).await;
+        record_final_arrivals(&pool, today).await.unwrap();
+        assert_eq!(recorded(&pool, leg).await, WAITING, "boarded, not arrived");
+
+        seed_event(&pool, t, "ARRIVAL", "ZLA", date, 40, 5).await;
+        assert_eq!(record_final_arrivals(&pool, today).await.unwrap(), 1);
+        assert_eq!(
+            recorded(&pool, leg).await,
+            (Some(5), Some(false), true),
+            "the real arrival's delay, not the origin departure's"
+        );
+
+        // Written once: a later report changes nothing.
+        seed_event(&pool, t, "ARRIVAL", "ZLA", date, 41, 9).await;
+        assert_eq!(record_final_arrivals(&pool, today).await.unwrap(), 0);
+        assert_eq!(recorded(&pool, leg).await, (Some(5), Some(false), true));
+        reset(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn a_loop_leg_is_recorded_on_its_real_arrival_only() {
+        let pool = connect().await;
+        reset(&pool).await;
+        let today = crate::routes::london_today();
+        let date = today - chrono::Days::new(1);
+        // WAT to WAT by way of KNG: the leg KNG to WAT ends at the train's
+        // origin; KNG to KNG ends where it began.
+        let t = seed_route_train(&pool, "LEGOUT-L1", date, "en_route", "WAT", "WAT").await;
+        let sub = seed_subscription(&pool, date, t).await;
+        let to_origin = seed_route_leg(&pool, date, sub, "KNG", "WAT").await;
+        let round = seed_route_leg(&pool, date, sub, "KNG", "KNG").await;
+
+        seed_event(&pool, t, "DEPARTURE", "WAT", date, 0, 0).await;
+        seed_event(&pool, t, "DEPARTURE", "KNG", date, 20, 3).await;
+        record_final_arrivals(&pool, today).await.unwrap();
+        assert_eq!(recorded(&pool, to_origin).await, WAITING);
+        assert_eq!(
+            recorded(&pool, round).await,
+            WAITING,
+            "the departure from KNG is the boarding"
+        );
+
+        seed_event(&pool, t, "ARRIVAL", "KNG", date, 50, 4).await;
+        record_final_arrivals(&pool, today).await.unwrap();
+        assert_eq!(recorded(&pool, to_origin).await, WAITING);
+        assert_eq!(recorded(&pool, round).await, (Some(4), Some(false), true));
+
+        seed_event(&pool, t, "ARRIVAL", "WAT", date, 70, 6).await;
+        record_final_arrivals(&pool, today).await.unwrap();
+        assert_eq!(
+            recorded(&pool, to_origin).await,
+            (Some(6), Some(false), true)
+        );
+        assert_eq!(recorded(&pool, round).await, (Some(4), Some(false), true));
+        reset(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn a_cancelled_train_is_recorded_with_a_delay_only_after_arrival() {
+        let pool = connect().await;
+        reset(&pool).await;
+        let today = crate::routes::london_today();
+        let date = today - chrono::Days::new(1);
+
+        // Cancelled after the passenger got off at MID.
+        let t = seed_route_train(&pool, "LEGOUT-X1", date, "cancelled", "ORI", "FAR").await;
+        let sub = seed_subscription(&pool, date, t).await;
+        let after = seed_route_leg(&pool, date, sub, "ORI", "MID").await;
+        seed_event(&pool, t, "DEPARTURE", "ORI", date, 0, 1).await;
+        seed_event(&pool, t, "ARRIVAL", "MID", date, 20, 4).await;
+        // Cancelled before it got to MID: only the departure was reported.
+        let t = seed_route_train(&pool, "LEGOUT-X2", date, "cancelled", "ORI", "FAR").await;
+        let sub = seed_subscription(&pool, date, t).await;
+        let before = seed_route_leg(&pool, date, sub, "ORI", "MID").await;
+        seed_event(&pool, t, "DEPARTURE", "ORI", date, 0, 7).await;
+        // A cancelled circle: the origin departure is not the arrival.
+        let t = seed_route_train(&pool, "LEGOUT-X3", date, "cancelled", "ZLA", "ZLA").await;
+        let sub = seed_subscription(&pool, date, t).await;
+        let circle = seed_route_leg(&pool, date, sub, "ZLB", "ZLA").await;
+        seed_event(&pool, t, "DEPARTURE", "ZLA", date, 0, 8).await;
+        // A station that reports only a departure: a departure counts for
+        // a leg that is neither a loop nor ends at its train's origin.
+        let t = seed_route_train(&pool, "LEGOUT-X4", date, "cancelled", "ORI", "FAR").await;
+        let sub = seed_subscription(&pool, date, t).await;
+        let departed = seed_route_leg(&pool, date, sub, "ORI", "MID").await;
+        seed_event(&pool, t, "DEPARTURE", "ORI", date, 0, 1).await;
+        seed_event(&pool, t, "DEPARTURE", "MID", date, 22, 3).await;
+        // Cancelled today: it may still be reinstated.
+        let t = seed_route_train(&pool, "LEGOUT-X5", today, "cancelled", "ORI", "FAR").await;
+        let sub = seed_subscription(&pool, today, t).await;
+        let reinstatable = seed_route_leg(&pool, today, sub, "ORI", "MID").await;
+
+        record_final_arrivals(&pool, today).await.unwrap();
+        assert_eq!(recorded(&pool, after).await, (Some(4), Some(true), true));
+        assert_eq!(recorded(&pool, before).await, (None, Some(true), true));
+        assert_eq!(recorded(&pool, circle).await, (None, Some(true), true));
+        assert_eq!(recorded(&pool, departed).await, (Some(3), Some(true), true));
+        assert_eq!(recorded(&pool, reinstatable).await, WAITING);
+        reset(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn two_legs_on_one_subscription_are_each_recorded_on_their_own_evidence() {
+        let pool = connect().await;
+        reset(&pool).await;
+        let today = crate::routes::london_today();
+        let date = today - chrono::Days::new(1);
+        let t = seed_route_train(&pool, "LEGOUT-T1", date, "en_route", "ORI", "FAR").await;
+        let sub = seed_subscription(&pool, date, t).await;
+        let first = seed_route_leg(&pool, date, sub, "ORI", "MID").await;
+        let second = seed_route_leg(&pool, date, sub, "MID", "FAR").await;
+        seed_event(&pool, t, "DEPARTURE", "ORI", date, 0, 1).await;
+        seed_event(&pool, t, "ARRIVAL", "MID", date, 20, 3).await;
+        seed_event(&pool, t, "DEPARTURE", "MID", date, 22, 4).await;
+
+        record_final_arrivals(&pool, today).await.unwrap();
+        assert_eq!(recorded(&pool, first).await, (Some(3), Some(false), true));
+        assert_eq!(recorded(&pool, second).await, WAITING);
+
+        seed_event(&pool, t, "ARRIVAL", "FAR", date, 50, 6).await;
+        record_final_arrivals(&pool, today).await.unwrap();
+        assert_eq!(recorded(&pool, first).await, (Some(3), Some(false), true));
+        assert_eq!(recorded(&pool, second).await, (Some(6), Some(false), true));
+        reset(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn a_completed_or_stale_train_with_no_arrival_records_no_delay() {
+        let pool = connect().await;
+        reset(&pool).await;
+        let today = crate::routes::london_today();
+        let date = today - chrono::Days::new(1);
+        // Completed, but the only report at the destination is the train's
+        // own departure from it: recorded, with no delay.
+        let t = seed_route_train(&pool, "LEGOUT-D1", date, "completed", "ZLA", "ZLA").await;
+        let sub = seed_subscription(&pool, date, t).await;
+        let completed = seed_route_leg(&pool, date, sub, "ZLB", "ZLA").await;
+        seed_event(&pool, t, "DEPARTURE", "ZLA", date, 0, 8).await;
+        // Completed with an arrival: the measured delay.
+        let t = seed_route_train(&pool, "LEGOUT-D2", date, "completed", "ORI", "FAR").await;
+        let sub = seed_subscription(&pool, date, t).await;
+        let arrived = seed_route_leg(&pool, date, sub, "ORI", "FAR").await;
+        seed_event(&pool, t, "DEPARTURE", "ORI", date, 0, 1).await;
+        seed_event(&pool, t, "ARRIVAL", "FAR", date, 40, 12).await;
+        // Two days on and never past its origin: recorded, with no delay.
+        let old = today - chrono::Days::new(3);
+        let t = seed_route_train(&pool, "LEGOUT-D3", old, "en_route", "ZLA", "ZLA").await;
+        let sub = seed_subscription(&pool, old, t).await;
+        let stale = seed_route_leg(&pool, old, sub, "ZLB", "ZLA").await;
+        seed_event(&pool, t, "DEPARTURE", "ZLA", old, 0, 8).await;
+
+        record_final_arrivals(&pool, today).await.unwrap();
+        assert_eq!(recorded(&pool, completed).await, (None, Some(false), true));
+        assert_eq!(
+            recorded(&pool, arrived).await,
+            (Some(12), Some(false), true)
+        );
+        assert_eq!(recorded(&pool, stale).await, (None, Some(false), true));
+        reset(&pool).await;
     }
 }
