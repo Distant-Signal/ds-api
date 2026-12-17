@@ -49,9 +49,17 @@
 //! Rows recorded before 2026-11-17 may hold a forecast as the delay of a
 //! terminated train that never reported at the destination; nothing in
 //! the row tells those apart, so they read as measured.
-//!   This is also the backfill: the first passes record every leg dated
-//!   before the columns existed, the ones whose trains are still held with
-//!   their outcome.
+//!
+//! This is also the backfill: the first passes record every leg dated
+//! before the columns existed, the ones whose trains are still held with
+//! their outcome.
+//!
+//! Known limits, unchanged by the evidence rule: a cancellation issued
+//! before an overnight train reaches the destination after midnight is
+//! recorded at 00:05 the next day as no delay, cancelled, permanently; and
+//! a leg taking a DEPARTURE as evidence takes the latest ARRIVAL at that
+//! station first, which on a route that visits the destination before the
+//! origin (a lasso) may be one made before boarding (theoretical).
 //!
 //! A leg with no subscription (never matched, or its train untracked) is
 //! not recorded. Untracked legs have no train and are skipped.

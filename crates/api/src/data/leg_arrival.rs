@@ -23,7 +23,10 @@
 //!    above exists, or the train is `completed`, or the data is settled
 //!    (the `trains` row is gone and the date is past, or the service date
 //!    is over a day old; an overnight train is still running after
-//!    midnight, so "before today" is not enough). A recorded cancellation is trusted only with the
+//!    midnight, so "before today" is not enough). The sweep used to record
+//!    on any measured report at the destination, a departure from a loop's
+//!    start among them, and rows recorded then still carry that delay; it
+//!    is why settled data is trusted only once it is over a day old. A recorded cancellation is trusted only with the
 //!    evidence. Then arrived; the delay is the measured one at the
 //!    destination when the evidence gives one, else the recorded one
 //!    (`delayBasis` `public`, not provisional), or none when none was
@@ -49,7 +52,10 @@
 //! Known limits: with no reported origin departure, and a leg not boarding
 //! at the subscription's origin, nothing bounds the boarding below; and a
 //! station the train visits twice uses the first origin departure, so an
-//! earlier visit's report can count.
+//! earlier visit's report can count; and a leg whose evidence is a
+//! DEPARTURE takes the latest ARRIVAL at the destination first, which on a
+//! route that visits the destination before the origin (a lasso) may be one
+//! made before boarding (theoretical).
 
 use std::collections::HashMap;
 
