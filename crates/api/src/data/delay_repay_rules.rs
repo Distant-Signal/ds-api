@@ -654,8 +654,9 @@ pub struct AssessInputs<'a> {
 
 /// The Delay Repay fields both a leg's `delayRepay` (`GET /Journeys/{id}`)
 /// and `GET /Journeys/reliability` serve (flattened into each), so the two
-/// have one shape. Only a leg's `delayRepay` judges arrival on the evidence
-/// (`data::leg_arrival`); the reliability rollup does not yet (a follow-up).
+/// have one shape. Both make the same arrival and delay judgement, on the
+/// same evidence (`data::leg_arrival`); `outcome` `notReached` is decided by
+/// each route's own rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DelayRepayFields {

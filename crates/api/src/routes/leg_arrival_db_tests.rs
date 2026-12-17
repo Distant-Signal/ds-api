@@ -1165,3 +1165,286 @@ async fn a_normal_leg_and_cancellations_keep_their_delay_repay_states() {
     assert_eq!(legs[3]["delayRepay"]["delayMinutes"], Value::Null);
     cleanup(&pool).await;
 }
+
+// ---------------------------------------------------------------------------
+// `GET /Journeys/reliability` judges a leg's arrival on the same evidence
+// ---------------------------------------------------------------------------
+
+async fn reliability(router: &axum::Router, cookie: &str) -> Value {
+    let (status, body) = send(router, "GET", "/Journeys/reliability", Some(cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// The reliability train and journey entries of `journey`.
+fn rollup(body: &Value, journey: i64) -> (Value, Value) {
+    let pick = |key: &str| {
+        body[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["journeyId"] == journey)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    (pick("trains"), pick("journeys"))
+}
+
+/// A leg of `journey` bound to the subscription of `leg_id`'s leg (one
+/// subscription serving two journeys' legs), to `destination`.
+async fn share_subscription(pool: &PgPool, leg_id: i64, journey: i64, destination: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO journey_legs (journey_id, leg_order, service_date, origin_crs, \
+             destination_crs, match_mode, train_subscription_id) \
+         SELECT $2, 1, service_date, origin_crs, $3, 'auto', train_subscription_id \
+         FROM journey_legs WHERE id = $1 RETURNING id",
+    )
+    .bind(leg_id)
+    .bind(journey)
+    .bind(destination)
+    .fetch_one(pool)
+    .await
+    .expect("share subscription")
+}
+
+/// The circle leg of `a_circle_leg_is_not_final_at_the_trains_own_departure`
+/// on the rollup: a row the sweep recorded on the train's own departure
+/// (7 late) is not a final estimate (the page shows none), and the real
+/// arrival is, with the measured delay, as on the page.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn the_rollup_does_not_trust_a_circle_row_recorded_at_the_departure() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    let cookie = session(&pool).await;
+    let journey = new_journey(&pool).await;
+    let (trains_id, leg_id) = seed_train_leg(
+        &pool,
+        journey,
+        1,
+        &Leg {
+            uid: "LEGARR60",
+            train_ends: ("ZLA", "ZLA"),
+            status: "en_route",
+            running_delay: 7,
+            ends: ("ZLB", "ZLA"),
+            date: today(),
+        },
+    )
+    .await;
+    event_ago(&pool, trains_id, ("r-dep", "DEPARTURE", "ZLA"), (67, 60)).await;
+    record_outcome(&pool, leg_id, Some(7), false).await;
+    let router = router(pool.clone());
+
+    let page = &read_detail(&router, &cookie, journey).await["legs"][0];
+    assert_eq!(page["arrivedAtDestination"], false);
+    let (train, journey_entry) = rollup(&reliability(&router, &cookie).await, journey);
+    assert_eq!(train["recorded"], false, "{train}");
+    assert_eq!(
+        train["delayMinutes"],
+        page["trackedTrainState"]["delayMinutes"]
+    );
+    assert_eq!(train["delayProvisional"], true, "{train}");
+    assert_eq!(journey_entry["provisional"], true, "{journey_entry}");
+
+    // The real arrival, 2 late: final, and the measured delay, not the 7.
+    event_ago(&pool, trains_id, ("r-arr", "ARRIVAL", "ZLA"), (12, 10)).await;
+    let (train, journey_entry) = rollup(&reliability(&router, &cookie).await, journey);
+    assert_eq!(train["recorded"], true, "{train}");
+    assert_eq!(train["delayMinutes"], 2);
+    assert_eq!(train["delayProvisional"], false, "{train}");
+    assert_eq!(journey_entry["provisional"], false, "{journey_entry}");
+    assert_eq!(journey_entry["delayMinutes"], 2);
+    cleanup(&pool).await;
+}
+
+/// The live fallback (not recorded yet): a report at the destination made
+/// before boarding is not a measured arrival.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn the_rollups_live_fallback_needs_the_evidence_too() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    let cookie = session(&pool).await;
+    let journey = new_journey(&pool).await;
+    let yesterday = today() - chrono::Days::new(1);
+    let (trains_id, _) = seed_train_leg(
+        &pool,
+        journey,
+        1,
+        &Leg {
+            uid: "LEGARR61",
+            train_ends: ("ZLA", "ZLA"),
+            status: "en_route",
+            running_delay: 7,
+            ends: ("ZLB", "ZLA"),
+            date: yesterday,
+        },
+    )
+    .await;
+    event_ago(&pool, trains_id, ("l-dep", "DEPARTURE", "ZLA"), (67, 60)).await;
+    let router = router(pool.clone());
+    let (train, journey_entry) = rollup(&reliability(&router, &cookie).await, journey);
+    assert_eq!(train["recorded"], false, "{train}");
+    assert_eq!(journey_entry["provisional"], true);
+    event_ago(&pool, trains_id, ("l-arr", "ARRIVAL", "ZLA"), (12, 11)).await;
+    let (_, journey_entry) = rollup(&reliability(&router, &cookie).await, journey);
+    assert_eq!(journey_entry["provisional"], false);
+    assert_eq!(journey_entry["delayMinutes"], 1);
+    cleanup(&pool).await;
+}
+
+/// A recorded outcome is trusted as the page trusts it: a finished train, or
+/// settled data (the date over a day old), without evidence; a pruned
+/// cancellation that carries a delay is a cancelled train whose arrival is
+/// unknown (no estimate, as the page); a pruned plain record, and a
+/// cancellation with no delay, stand as they were.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn the_rollup_trusts_a_recorded_outcome_as_the_page_does() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    let cookie = session(&pool).await;
+    let circle = |uid, status, date| Leg {
+        uid,
+        train_ends: ("ZLA", "ZLA"),
+        status,
+        running_delay: 7,
+        ends: ("ZLB", "ZLA"),
+        date,
+    };
+    // Held, no evidence, recorded on the departure: completed train;
+    // service date three days old; yesterday (still possibly running).
+    let mut held = Vec::new();
+    for (uid, status, date) in [
+        ("LEGARR62", "completed", today()),
+        ("LEGARR63", "en_route", today() - chrono::Days::new(3)),
+        ("LEGARR64", "en_route", today() - chrono::Days::new(1)),
+    ] {
+        let journey = new_journey(&pool).await;
+        let (trains_id, leg_id) =
+            seed_train_leg(&pool, journey, 1, &circle(uid, status, date)).await;
+        event_ago(&pool, trains_id, (uid, "DEPARTURE", "ZLA"), (67, 60)).await;
+        record_outcome(&pool, leg_id, Some(7), false).await;
+        held.push(journey);
+    }
+    // Pruned: a plain record, a cancellation with a delay, one without.
+    let old = Leg {
+        uid: "",
+        train_ends: ("ZLA", "ZLD"),
+        status: "",
+        running_delay: 0,
+        ends: ("ZLA", "ZLB"),
+        date: "2026-01-14".parse().unwrap(),
+    };
+    let mut pruned = Vec::new();
+    for (delay, cancelled) in [(Some(-3), false), (Some(20), true), (None, true)] {
+        let journey = new_journey(&pool).await;
+        let leg_id = seed_leg_row(&pool, journey, 1, &old, None).await;
+        record_outcome(&pool, leg_id, delay, cancelled).await;
+        pruned.push(journey);
+    }
+    let router = router(pool.clone());
+    let body = reliability(&router, &cookie).await;
+
+    for journey in &held[..2] {
+        let (train, entry) = rollup(&body, *journey);
+        assert_eq!(train["recorded"], true, "{train}");
+        assert_eq!(train["delayMinutes"], 7);
+        assert_eq!(entry["provisional"], false, "{entry}");
+    }
+    let (train, entry) = rollup(&body, held[2]);
+    assert_eq!(train["recorded"], false, "{train}");
+    assert_eq!(entry["provisional"], true, "{entry}");
+
+    let (train, entry) = rollup(&body, pruned[0]);
+    assert_eq!(train["delayMinutes"], -3);
+    assert_eq!(entry["provisional"], false, "{entry}");
+
+    // As the page: not arrived, so no delay and no estimate.
+    let page = read_detail(&router, &cookie, pruned[1]).await;
+    assert_eq!(page["legs"][0]["arrivedAtDestination"], false);
+    let (train, entry) = rollup(&body, pruned[1]);
+    assert_eq!(train["cancelled"], true, "{train}");
+    assert_eq!(train["delayMinutes"], Value::Null);
+    assert_eq!(entry, Value::Null, "no estimate, not `notReached`");
+
+    let (train, entry) = rollup(&body, pruned[2]);
+    assert_eq!(train["cancelled"], true);
+    assert_eq!(entry["outcome"], "notReached", "{entry}");
+
+    // Held, cancelled, recorded with a delay before the sweep needed the
+    // evidence (3 days old, no arrival): the page's `delayRepay` says
+    // `notReached`, and so does the rollup (a possible claim, not lost).
+    let journey = new_journey(&pool).await;
+    let held_leg = Leg {
+        uid: "LEGARR66",
+        train_ends: ("ZLA", "ZLD"),
+        status: "cancelled",
+        running_delay: 0,
+        ends: ("ZLA", "ZLB"),
+        date: today() - chrono::Days::new(3),
+    };
+    let (trains_id, leg_id) = seed_train_leg(&pool, journey, 7, &held_leg).await;
+    event_ago(&pool, trains_id, ("h-dep", "DEPARTURE", "ZLA"), (50, 50)).await;
+    cancel_reason(&pool, trains_id, "ON CALL").await;
+    record_outcome(&pool, leg_id, Some(5), true).await;
+    let page = read_detail(&router, &cookie, journey).await;
+    assert_eq!(
+        page["legs"][0]["delayRepay"]["outcome"], "notReached",
+        "{page}"
+    );
+    let body = reliability(&router, &cookie).await;
+    let (train, entry) = rollup(&body, journey);
+    assert_eq!(train["cancelled"], true, "{train}");
+    assert_eq!(train["delayMinutes"], Value::Null);
+    assert_eq!(
+        entry["outcome"], page["legs"][0]["delayRepay"]["outcome"],
+        "{entry}"
+    );
+    cleanup(&pool).await;
+}
+
+/// Two legs of two journeys on one subscription, to different stops, are
+/// judged on their own ends: the one whose destination the train reached
+/// is final, the later one a forecast.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn the_rollup_judges_two_legs_on_one_subscription_separately() {
+    let pool = connect().await;
+    cleanup(&pool).await;
+    let cookie = session(&pool).await;
+    let first = new_journey(&pool).await;
+    let second = new_journey(&pool).await;
+    let (trains_id, leg_id) = seed_train_leg(
+        &pool,
+        first,
+        1,
+        &Leg {
+            uid: "LEGARR65",
+            train_ends: ("ZLA", "ZLD"),
+            status: "en_route",
+            running_delay: 9,
+            ends: ("ZLA", "ZLB"),
+            date: today() - chrono::Days::new(1),
+        },
+    )
+    .await;
+    share_subscription(&pool, leg_id, second, "ZLD").await;
+    event_ago(&pool, trains_id, ("s-dep", "DEPARTURE", "ZLA"), (50, 50)).await;
+    event_ago(&pool, trains_id, ("s-arr", "ARRIVAL", "ZLB"), (30, 28)).await;
+    record_outcome(&pool, leg_id, Some(2), false).await;
+    let router = router(pool.clone());
+    let body = reliability(&router, &cookie).await;
+    let (train, entry) = rollup(&body, first);
+    assert_eq!(train["recorded"], true, "{train}");
+    assert_eq!(entry["provisional"], false, "{entry}");
+    assert_eq!(entry["delayMinutes"], 2);
+    // The second journey's leg, to ZLD, has no evidence yet: the forecast.
+    let (train, entry) = rollup(&body, second);
+    assert_eq!(train["recorded"], false, "{train}");
+    assert_eq!(train["delayMinutes"], 9);
+    assert_eq!(entry["provisional"], true, "{entry}");
+    assert_eq!(entry["provisional"], true);
+    cleanup(&pool).await;
+}

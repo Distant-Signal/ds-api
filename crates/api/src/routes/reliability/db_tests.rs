@@ -220,6 +220,23 @@ async fn record(pool: &PgPool, journey_id: i64, delay: Option<i32>, cancelled: b
     .execute(pool)
     .await
     .expect("record outcome");
+    if delay.is_some() && !cancelled {
+        // The sweep records on the evidence of arrival; these fixtures have
+        // no movements, so the train is finished instead (a trusted record,
+        // `data::leg_arrival`).
+        exec(
+            pool,
+            &format!(
+                "INSERT INTO train_current_state (trains_id, status) \
+                 SELECT ts.trains_id, 'completed' FROM journey_legs jl \
+                 JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
+                 WHERE jl.journey_id = {journey_id} AND ts.trains_id IS NOT NULL \
+                 ON CONFLICT (trains_id) WHERE trains_id IS NOT NULL DO UPDATE SET status = 'completed' \
+                 WHERE train_current_state.status IS DISTINCT FROM 'cancelled'"
+            ),
+        )
+        .await;
+    }
 }
 
 async fn reliability_of(pool: &PgPool) -> reliability::ReliabilityResponse {
