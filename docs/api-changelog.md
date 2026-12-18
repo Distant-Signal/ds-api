@@ -3,6 +3,54 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-18: group journey rows judge the leg like the page (DS-981)
+
+A change of meaning and two new fields. `GET /groups/{id}/journeys` and
+`GET /groups/shared-journeys` summarise a journey by its first train leg.
+They measured that leg's `delayMinutes` at the subscription's pin
+destination, often the train's terminus, so a member whose leg ended before
+the train did read the delay at a stop they never reach. They now judge the
+leg as `GET /Journeys/{id}` does (the 2026-12-16 and 2026-12-17 entries
+below, one shared rule, `data::leg_arrival`):
+
+- `delayMinutes`, `delayBasis` and `delayProvisional` are the delay at the
+  leg's own destination (the leg's code, else the pin's, else the train's),
+  measured only with the evidence of arrival there after boarding (an
+  ARRIVAL; a DEPARTURE for a leg that is not a loop and does not end at its
+  train's origin), a trusted recorded outcome (the evidence, a `completed`
+  train or settled data) otherwise, or else the running delay as a
+  forecast (`delayProvisional: true`, `delayBasis` `working`). A leg whose
+  train row is gone is served a recorded outcome other than a cancellation;
+  a recorded cancellation is trusted only with arrival evidence (which a
+  pruned train cannot give) or the leg's kept copy, so a pruned leg recorded
+  as cancelled with a delay shows that delay only when the copy was kept, as
+  on the page.
+- New on each row: `arrivedAtDestination` (bool) and `arrivedAt` (the
+  arrival report's time, `null` before it, for a departure and for a leg
+  recorded without one), the same as on a journey page's `legs[]`. `status`
+  is still the train's own, so a train cancelled after the passenger got
+  off reads `cancelled` with `arrivedAtDestination: true`.
+- Unchanged: the `pin*` fields still name the subscription's pin; the rows
+  carry no `delayRepay`, ticket or share token; an untracked leg or one with
+  no matched train has no delay. `GET /groups/{id}/trains` and
+  `GET /groups/shared-trains` are about the sharer's tracked train, not a
+  journey leg, and keep the delay at the sharer's pin destination.
+- Known differences from the page: a pruned leg dated the same day as the
+  read, with a plain recorded outcome, shows that outcome on a row (the
+  leg-snapshot contract) where the page, which trusts a record only with
+  evidence, a finished train or settled data, shows none; dated before
+  today they agree. A pruned leg's `status` on a row is the recorded
+  outcome's, where the page's is `null` without a copy. The row's
+  `serviceDate` is still the journey's first leg's date, as before; the
+  tracking phase, service mode, Irish-train and delay lookups now use the
+  summarised leg's train subscription's date (as the page's tracked state
+  has it), and an Irish train takes its board state
+  before the leg is judged, as on the page.
+- Cost: one extra batched read of the legs' recorded outcomes and one
+  evidence lookup per distinct leg (index-driven on
+  `train_movement_events (trains_id, received_at)`), however many groups
+  and members share a journey.
+
 ## 2026-12-17: the reliability rollup judges arrival like the page (DS-966)
 
 A change of meaning and one new field (`delayProvisional` on each of
@@ -7483,7 +7531,7 @@ means there:
 | `GET /Journeys/mine` | `[].delayMinutes` | the current leg's destination |
 | `GET /Journeys/{id}` (and its share-link twin) | each leg's tracked-train `delayMinutes` | the leg's own destination (2026-12-16; before, the subscription's pin destination) |
 | `GET /groups/{id}/trains`, `GET /groups/shared-trains` | `delayMinutes` | the sharer's pin destination |
-| `GET /groups/{id}/journeys`, `GET /groups/shared-journeys` | `delayMinutes` | the first leg's pin destination |
+| `GET /groups/{id}/journeys`, `GET /groups/shared-journeys` | `delayMinutes` | the first train leg's own destination (2026-12-18, as the page; before, the first leg's pin destination) |
 | `GET /Train/by-uid/{uid}/{date}` | `delayMinutes` | no stop of the user's own: the latest call the train reported at (an arrival or departure, never a pass); before any, TRUST's running delay with `delayBasis: "working"` |
 | `GET /public/lines/{id}/trains` | `liveStatus.delayMinutes` | as `by-uid` |
 

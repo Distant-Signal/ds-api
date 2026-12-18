@@ -13,10 +13,10 @@ use tower::ServiceExt;
 
 use crate::auth::hash_session_token;
 
-const USER: &str = "TEST-LEG-ARRIVAL";
-const DATE: &str = "2026-01-14";
+pub(super) const USER: &str = "TEST-LEG-ARRIVAL";
+pub(super) const DATE: &str = "2026-01-14";
 
-async fn connect() -> PgPool {
+pub(super) async fn connect() -> PgPool {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
@@ -25,7 +25,7 @@ async fn connect() -> PgPool {
         .expect("connect to postgres")
 }
 
-async fn cleanup(pool: &PgPool) {
+pub(super) async fn cleanup(pool: &PgPool) {
     for sql in [
         "DELETE FROM journeys WHERE user_id = $1",
         "DELETE FROM train_subscriptions WHERE user_id = $1",
@@ -40,7 +40,7 @@ async fn cleanup(pool: &PgPool) {
         .expect("delete trains");
 }
 
-async fn session(pool: &PgPool) -> String {
+pub(super) async fn session(pool: &PgPool) -> String {
     sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1) ON CONFLICT DO NOTHING")
         .bind(USER)
         .execute(pool)
@@ -59,13 +59,13 @@ async fn session(pool: &PgPool) -> String {
     raw
 }
 
-fn router(pool: PgPool) -> axum::Router {
+pub(super) fn router(pool: PgPool) -> axum::Router {
     crate::app::Router::new()
         .merge(super::journeys::router())
         .with_state(crate::test_support::inert_app(pool))
 }
 
-async fn send(
+pub(super) async fn send(
     router: &axum::Router,
     method: &str,
     uri: &str,
@@ -100,26 +100,26 @@ async fn send(
 }
 
 /// What a leg's train has done by the time of the read.
-struct Scenario {
-    uid: &'static str,
+pub(super) struct Scenario {
+    pub(super) uid: &'static str,
     /// The train's status, and TRUST's running delay.
-    status: &'static str,
-    running_delay: i32,
+    pub(super) status: &'static str,
+    pub(super) running_delay: i32,
     /// The leg's own destination (`None`: only the pin names one) and the
     /// subscription's pin destination.
-    leg_destination: Option<&'static str>,
-    pin_destination: &'static str,
+    pub(super) leg_destination: Option<&'static str>,
+    pub(super) pin_destination: &'static str,
     /// An ARRIVAL at the leg's effective destination: minutes after its
     /// public time (negative is early).
-    arrival_variation: Option<i32>,
+    pub(super) arrival_variation: Option<i32>,
     /// `(final_arrival_delay_minutes, final_train_cancelled)` once the leg's
     /// outcome is recorded.
-    recorded: Option<(Option<i32>, bool)>,
+    pub(super) recorded: Option<(Option<i32>, bool)>,
 }
 
 /// Seeds one leg of `journey` for `scenario`; the public time at the
 /// destination is 10:00 London (UTC in January).
-async fn seed_leg(pool: &PgPool, journey: i64, order: i32, scenario: &Scenario) -> i64 {
+pub(super) async fn seed_leg(pool: &PgPool, journey: i64, order: i32, scenario: &Scenario) -> i64 {
     let date: NaiveDate = DATE.parse().unwrap();
     let trains_id: i64 = sqlx::query_scalar(
         "INSERT INTO trains (train_uid, service_date, train_id, origin_crs, destination_crs) \
@@ -194,7 +194,7 @@ async fn seed_leg(pool: &PgPool, journey: i64, order: i32, scenario: &Scenario) 
 
 /// A TRUST movement of the train: public at `public` and reported at
 /// `actual` (London time, which is UTC in January).
-async fn event(
+pub(super) async fn event(
     pool: &PgPool,
     trains_id: i64,
     (key, kind, crs): (&str, &str, &str),
@@ -218,7 +218,7 @@ async fn event(
     .expect("seed event");
 }
 
-const SCENARIOS: [Scenario; 6] = [
+pub(super) const SCENARIOS: [Scenario; 6] = [
     // Past the passenger's stop, still running to the pin: arrived, 3 early.
     Scenario {
         uid: "LEGARR01",
@@ -281,7 +281,7 @@ const SCENARIOS: [Scenario; 6] = [
     },
 ];
 
-fn delay_fields(leg: &Value) -> Value {
+pub(super) fn delay_fields(leg: &Value) -> Value {
     let state = &leg["trackedTrainState"];
     json!({
         "delayMinutes": state["delayMinutes"],
@@ -292,7 +292,7 @@ fn delay_fields(leg: &Value) -> Value {
     })
 }
 
-async fn new_journey(pool: &PgPool) -> i64 {
+pub(super) async fn new_journey(pool: &PgPool) -> i64 {
     sqlx::query_scalar("INSERT INTO journeys (user_id) VALUES ($1) RETURNING id")
         .bind(USER)
         .fetch_one(pool)
@@ -386,7 +386,7 @@ async fn a_leg_is_judged_at_its_own_destination() {
 /// A train that runs ZLA, ZLB, ZLA (the loop's ends share a code), with its
 /// live state (running 5 late), and two legs bound to one subscription: the
 /// loop leg ZLA to ZLA, and ZLA to ZLB.
-async fn seed_loop_train(pool: &PgPool, journey: i64) -> i64 {
+pub(super) async fn seed_loop_train(pool: &PgPool, journey: i64) -> i64 {
     let date: NaiveDate = DATE.parse().unwrap();
     let trains_id: i64 = sqlx::query_scalar(
         "INSERT INTO trains (train_uid, service_date, train_id, origin_crs, destination_crs) \
@@ -502,7 +502,7 @@ async fn a_loop_leg_arrives_only_at_the_final_arrival_and_legs_on_one_train_are_
     cleanup(&pool).await;
 }
 
-fn today() -> NaiveDate {
+pub(super) fn today() -> NaiveDate {
     crate::routes::london_today()
 }
 
@@ -510,16 +510,21 @@ fn today() -> NaiveDate {
 /// of `service_date` bound to a leg of `journey` (`leg_origin` to
 /// `leg_destination`, in the journey's `order`); `trains_id` stays `None`
 /// for a pruned train.
-struct Leg<'a> {
-    uid: &'a str,
-    train_ends: (&'a str, &'a str),
-    status: &'a str,
-    running_delay: i32,
-    ends: (&'a str, &'a str),
-    date: NaiveDate,
+pub(super) struct Leg<'a> {
+    pub(super) uid: &'a str,
+    pub(super) train_ends: (&'a str, &'a str),
+    pub(super) status: &'a str,
+    pub(super) running_delay: i32,
+    pub(super) ends: (&'a str, &'a str),
+    pub(super) date: NaiveDate,
 }
 
-async fn seed_train_leg(pool: &PgPool, journey: i64, order: i32, leg: &Leg<'_>) -> (i64, i64) {
+pub(super) async fn seed_train_leg(
+    pool: &PgPool,
+    journey: i64,
+    order: i32,
+    leg: &Leg<'_>,
+) -> (i64, i64) {
     let trains_id: i64 = sqlx::query_scalar(
         "INSERT INTO trains (train_uid, service_date, train_id, origin_crs, destination_crs) \
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
@@ -546,7 +551,7 @@ async fn seed_train_leg(pool: &PgPool, journey: i64, order: i32, leg: &Leg<'_>) 
     (trains_id, leg_id)
 }
 
-async fn seed_leg_row(
+pub(super) async fn seed_leg_row(
     pool: &PgPool,
     journey: i64,
     order: i32,
@@ -584,7 +589,7 @@ async fn seed_leg_row(
 
 /// A TRUST movement `public_ago` minutes before now by the public timetable,
 /// reported `actual_ago` minutes before now.
-async fn event_ago(
+pub(super) async fn event_ago(
     pool: &PgPool,
     trains_id: i64,
     (key, kind, crs): (&str, &str, &str),
@@ -609,7 +614,7 @@ async fn event_ago(
     .expect("seed event");
 }
 
-async fn set_status(pool: &PgPool, trains_id: i64, status: &str) {
+pub(super) async fn set_status(pool: &PgPool, trains_id: i64, status: &str) {
     sqlx::query("UPDATE train_current_state SET status = $2 WHERE trains_id = $1")
         .bind(trains_id)
         .bind(status)
@@ -618,7 +623,12 @@ async fn set_status(pool: &PgPool, trains_id: i64, status: &str) {
         .expect("set status");
 }
 
-async fn record_outcome(pool: &PgPool, leg_id: i64, delay: Option<i32>, cancelled: bool) {
+pub(super) async fn record_outcome(
+    pool: &PgPool,
+    leg_id: i64,
+    delay: Option<i32>,
+    cancelled: bool,
+) {
     sqlx::query(
         "UPDATE journey_legs SET final_arrival_delay_minutes = $2, \
              final_train_cancelled = $3, final_recorded_at = now() WHERE id = $1",
@@ -631,7 +641,7 @@ async fn record_outcome(pool: &PgPool, leg_id: i64, delay: Option<i32>, cancelle
     .expect("record outcome");
 }
 
-async fn read_detail(router: &axum::Router, cookie: &str, journey: i64) -> Value {
+pub(super) async fn read_detail(router: &axum::Router, cookie: &str, journey: i64) -> Value {
     let (status, detail) = send(router, "GET", &format!("/Journeys/{journey}"), Some(cookie)).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     detail

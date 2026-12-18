@@ -65,6 +65,13 @@ yet, `false` once it is measured.
   destination, with `arrivedAtDestination` and `arrivedAt` saying whether it
   got there), measured once the train has reported there and forecast
   before then (`delayProvisional: true`).
+- Group journey rows (`GET /groups/{id}/journeys`, `GET
+  /groups/shared-journeys`) carry the same for the journey's first train
+  leg: `delayMinutes` at the leg's own destination, with
+  `arrivedAtDestination` and `arrivedAt`, judged by the same code as the
+  journey page (`data::leg_arrival`). `GET /groups/{id}/trains` and
+  `GET /groups/shared-trains` are a tracked train, not a leg, and stay at the
+  sharer's pin destination.
 - `status`, `lastReportedLocation`, `lastEventType`: the train's latest
   report, a fact.
 - `etaNext`, `etaSource`: an estimate (`etaSource` names its origin).
