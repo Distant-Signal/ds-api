@@ -54,6 +54,11 @@
 //! leg whose train data is still held; a leg whose train row is gone is
 //! read from its recorded outcome as above.
 //!
+//! The group lists (`GET /groups/{id}/journeys`, `GET
+//! /groups/shared-journeys`, `data::groups`) judge each row's summarised
+//! train leg the same way, through [`judge_legs`], so a member whose leg
+//! ends before the train does is not shown the delay at the pin.
+//!
 //! Each leg is judged on its own ends: two legs on one subscription do not
 //! share an answer. A leg with no destination at all keeps the delay the
 //! tracked train state was built with.
@@ -241,6 +246,34 @@ pub(crate) fn judge(
     })
 }
 
+/// What [`judge_legs`] needs to judge one train leg: the leg, its train and
+/// where the passenger boards and gets off. Built from a journey page's leg
+/// and tracked state ([`for_legs`]) or from a group row
+/// (`data::groups`), so every surface judges a leg the same way.
+#[derive(Debug, Clone)]
+pub(crate) struct LegInput {
+    pub leg_id: i64,
+    /// The leg's own service date (`journey_legs.service_date`), for
+    /// whether its data is settled.
+    pub leg_service_date: chrono::NaiveDate,
+    pub trains_id: Option<i64>,
+    pub train_uid: Option<String>,
+    /// The subscription's service date, for the delay read.
+    pub service_date: chrono::NaiveDate,
+    /// The leg's destination (`leg_crs_sql`: the leg's own, else the pin's,
+    /// else the train's), where the delay is measured.
+    pub destination: String,
+    /// The leg's origin, where the passenger boards.
+    pub origin: Option<String>,
+    pub working_delay_minutes: Option<i32>,
+    /// The subscription's pin origin and scheduled departure, each read as
+    /// `COALESCE(pin, the train's)`.
+    pub pin_origin_crs: Option<String>,
+    pub pin_scheduled_departure: Option<DateTime<Utc>>,
+    /// The train's current status is `completed`.
+    pub train_completed: bool,
+}
+
 /// [`decide`] for every leg of a journey, in the legs' order. `states` are
 /// the legs' tracked states by subscription id.
 pub async fn for_legs<S: std::hash::BuildHasher>(
@@ -248,30 +281,54 @@ pub async fn for_legs<S: std::hash::BuildHasher>(
     legs: &[JourneyLegWithNamesRow],
     states: &HashMap<i64, TrackedTrainState, S>,
 ) -> anyhow::Result<Vec<LegArrival>> {
-    let mut result = vec![LegArrival::default(); legs.len()];
-    // Legs with a tracked train and a destination, and, for those whose
-    // train row is held, the target at the leg's own destination.
-    let mut candidates: Vec<(usize, &TrackedTrainState, Option<StopDelayTarget>)> = Vec::new();
-    for (index, leg) in legs.iter().enumerate() {
-        let Some(state) = leg.train_subscription_id.and_then(|id| states.get(&id)) else {
+    let inputs: Vec<Option<LegInput>> = legs
+        .iter()
+        .map(|leg| {
+            let state = leg.train_subscription_id.and_then(|id| states.get(&id))?;
+            Some(LegInput {
+                leg_id: leg.id,
+                leg_service_date: leg.service_date,
+                trains_id: state.trains_id,
+                train_uid: state.train_uid.clone(),
+                service_date: state.service_date,
+                destination: leg.destination_crs.clone()?,
+                origin: leg.origin_crs.clone(),
+                working_delay_minutes: state.working_delay_minutes,
+                pin_origin_crs: state.pin_origin_crs.clone(),
+                pin_scheduled_departure: state.pin_scheduled_departure,
+                train_completed: state.status.as_deref() == Some("completed"),
+            })
+        })
+        .collect();
+    judge_legs(pool, &inputs).await
+}
+
+/// [`decide`] for each input, in order; a `None` input, or one with no
+/// destination, is left at the default (not retargeted). Three batched
+/// reads for the whole slice (outcomes, evidence, stop delays), however
+/// many legs.
+pub(crate) async fn judge_legs(
+    pool: &PgPool,
+    inputs: &[Option<LegInput>],
+) -> anyhow::Result<Vec<LegArrival>> {
+    let mut result = vec![LegArrival::default(); inputs.len()];
+    // Legs with a destination, and, for those whose train row is held, the
+    // target at the leg's own destination.
+    let mut candidates: Vec<(usize, &LegInput, Option<StopDelayTarget>)> = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        let Some(input) = input else { continue };
+        let destination = input.destination.trim();
+        if destination.is_empty() {
             continue;
-        };
-        let Some(destination) = leg
-            .destination_crs
-            .as_deref()
-            .map(str::trim)
-            .filter(|crs| !crs.is_empty())
-        else {
-            continue;
-        };
+        }
         let target = crate::data::stop_delay::target(
-            state.trains_id,
-            state.train_uid.as_deref(),
-            state.service_date,
+            input.trains_id,
+            input.train_uid.as_deref(),
+            input.service_date,
             Some(destination),
-            state.working_delay_minutes,
+            input.working_delay_minutes,
         );
-        candidates.push((index, state, target));
+        candidates.push((index, input, target));
     }
     if candidates.is_empty() {
         return Ok(result);
@@ -279,7 +336,7 @@ pub async fn for_legs<S: std::hash::BuildHasher>(
 
     let leg_ids: Vec<i64> = candidates
         .iter()
-        .map(|(index, ..)| legs[*index].id)
+        .map(|(_, input, _)| input.leg_id)
         .collect();
     let outcomes: HashMap<i64, Outcome> = sqlx::query_as::<_, Outcome>(
         "SELECT id, final_arrival_delay_minutes, final_train_cancelled, final_recorded_at \
@@ -293,11 +350,23 @@ pub async fn for_legs<S: std::hash::BuildHasher>(
     .collect();
 
     // The live legs, in a fixed order, for the two batched reads.
-    let live: Vec<(usize, &TrackedTrainState, &StopDelayTarget)> = candidates
+    let live: Vec<(usize, &LegInput, &StopDelayTarget)> = candidates
         .iter()
-        .filter_map(|(index, state, target)| Some((*index, *state, target.as_ref()?)))
+        .filter_map(|(index, input, target)| Some((*index, *input, target.as_ref()?)))
         .collect();
-    let evidence = read_evidence(pool, legs, &live).await?;
+    let queries: Vec<EvidenceQuery> = live
+        .iter()
+        .map(|(_, input, target)| {
+            EvidenceQuery::for_pin(
+                target.trains_id,
+                target.stop_crs.as_deref().unwrap_or_default(),
+                input.origin.as_deref(),
+                input.pin_origin_crs.as_deref(),
+                input.pin_scheduled_departure,
+            )
+        })
+        .collect();
+    let evidence = read_evidence_for(pool, &queries).await?;
     let plain: Vec<StopDelayTarget> = live.iter().map(|(.., t)| (*t).clone()).collect();
     let delays = crate::data::stop_delay::stop_delays(pool, &plain).await?;
 
@@ -305,15 +374,15 @@ pub async fn for_legs<S: std::hash::BuildHasher>(
     for (position, (index, ..)) in live.iter().enumerate() {
         live_position.insert(*index, position);
     }
-    for (index, state, target) in candidates {
+    for (index, input, target) in candidates {
         let position = live_position.get(&index).copied();
         let facts = Facts {
-            outcome: outcomes.get(&legs[index].id).copied(),
+            outcome: outcomes.get(&input.leg_id).copied(),
             evidence: position.and_then(|p| evidence.get(&p).copied()),
             stop_delay: position.and_then(|p| delays.get(p).copied().flatten()),
             working_delay: target.as_ref().and_then(|t| t.working_delay_minutes),
-            train_completed: state.status.as_deref() == Some("completed"),
-            settled: settled(target.is_none(), legs[index].service_date),
+            train_completed: input.train_completed,
+            settled: settled(target.is_none(), input.leg_service_date),
         };
         // A leg whose train row is gone is only served a recorded outcome.
         if target.is_none() && !facts.outcome.is_some_and(|o| o.arrived()) {
@@ -322,32 +391,6 @@ pub async fn for_legs<S: std::hash::BuildHasher>(
         result[index] = decide(facts);
     }
     Ok(result)
-}
-
-/// The evidence of arrival for each live leg, keyed by its position in
-/// `live`. One
-/// indexed lookup per leg (`(trains_id, received_at)`), the latest report
-/// preferring an ARRIVAL.
-async fn read_evidence(
-    pool: &PgPool,
-    legs: &[JourneyLegWithNamesRow],
-    live: &[(usize, &TrackedTrainState, &StopDelayTarget)],
-) -> anyhow::Result<HashMap<usize, Evidence>> {
-    if live.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let queries: Vec<EvidenceQuery> = live
-        .iter()
-        .map(|(index, state, target)| {
-            EvidenceQuery::for_leg(
-                target.trains_id,
-                target.stop_crs.as_deref().unwrap_or_default(),
-                legs[*index].origin_crs.as_deref(),
-                state,
-            )
-        })
-        .collect();
-    read_evidence_for(pool, &queries).await
 }
 
 /// One leg's question to [`read_evidence_for`]: the sweep

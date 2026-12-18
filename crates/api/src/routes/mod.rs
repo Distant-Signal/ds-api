@@ -22,6 +22,8 @@ mod delegated_db_tests;
 pub mod departures;
 pub mod feeds;
 pub mod freshness;
+#[cfg(test)]
+mod group_leg_arrival_db_tests;
 pub mod groups;
 pub mod health;
 pub mod history_retention;
