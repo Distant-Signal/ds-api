@@ -200,7 +200,7 @@ via (for example when two loops are near-equal).
 
 | Value | Means |
 | --- | --- |
-| `cancelled` | Darwin has cancelled the call. `cancelReason` is the reason's text when Darwin gave a known code. |
+| `cancelled` | Darwin has cancelled the call, or, on the departures board, the service has a later call and every later call is cancelled (it ends here, so nothing leaves). `cancelReason` is the reason's text when Darwin gave a known code. |
 | `delayed` | A Darwin forecast or actual at least a minute after the booked time (`delayMinutes`), or Darwin's "delayed, time unknown" (`delayMinutes` and `expected` are `null`). |
 | `onTime` | A Darwin forecast or actual within the booked minute or earlier (`delayMinutes` 0). |
 | `booked` | No live data. The board never says `onTime` without Darwin's word. A `booked` row stays on the board until 15 minutes after its booked time, so one in the past is a train with no word that it left: label it so. |

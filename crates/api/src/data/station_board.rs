@@ -502,6 +502,10 @@ pub struct LdbwsKey<'a> {
 
 /// One Push Port location at the station, as the board reads it.
 #[derive(Debug, Clone, sqlx::FromRow)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per column of the row Darwin gave"
+)]
 pub struct BoardCall {
     pub uid: String,
     pub ssd: NaiveDate,
@@ -513,9 +517,21 @@ pub struct BoardCall {
     pub arrival_at: Option<String>,
     pub arrival_delayed: bool,
     pub is_suppressed: bool,
+    /// Every later public call of the service is cancelled, and at least one
+    /// is (a part-cancelled service that now ends at this call, or never
+    /// leaves it: [`DARWIN_SQL`]). The train still reaches the call but
+    /// does not depart it, so the departures board reads it as cancelled
+    /// ([`BoardCall::cancelled_on`]); the arrivals board does not.
+    pub terminates_here: bool,
 }
 
 impl BoardCall {
+    /// Whether the call is cancelled as far as `kind`'s board is concerned.
+    #[must_use]
+    pub fn cancelled_on(&self, kind: BoardKind) -> bool {
+        self.call.is_cancelled || (kind == BoardKind::Departures && self.terminates_here)
+    }
+
     /// Hidden from the public: the platform flags of `DarwinCall`, or the
     /// location itself.
     #[must_use]
@@ -530,6 +546,16 @@ impl BoardCall {
             confirmed: self.call.platform_confirmed,
             hidden: self.hidden(),
             cancelled: self.call.is_cancelled,
+        }
+    }
+
+    /// [`Self::platform_view`] for `kind`'s board: a departure that will not
+    /// run has no platform.
+    #[must_use]
+    pub fn platform_view_on(&self, kind: BoardKind) -> DarwinPlatform<'_> {
+        DarwinPlatform {
+            cancelled: self.cancelled_on(kind),
+            ..self.platform_view()
         }
     }
 
@@ -551,7 +577,7 @@ impl BoardCall {
         };
         let actual = actual.and_then(darwin_minute);
         DarwinTimes {
-            cancelled: self.call.is_cancelled,
+            cancelled: self.cancelled_on(kind),
             expected_minute: actual.or_else(|| forecast.and_then(darwin_minute)),
             gone: actual.is_some(),
             delayed_unknown,
@@ -603,6 +629,26 @@ pub async fn station_is_known(pool: &PgPool, crs: &str) -> Result<bool> {
 /// The TIPLOCs of `crs` (`tiploc_crs_crs_idx`).
 pub const TIPLOCS_SQL: &str = "SELECT tiploc FROM tiploc_crs WHERE UPPER(crs) = ANY($1)";
 
+/// A Darwin working time (`HH:MM` or `HH:MM:SS` text) as seconds into the
+/// day, NULL where it is blank or malformed.
+macro_rules! seconds_of_day {
+    ($time:literal) => {
+        concat!(
+            "(CASE WHEN ",
+            $time,
+            " ~ '^[0-9]{2}:[0-9]{2}(:[0-9]{2})?$' THEN \
+                split_part(",
+            $time,
+            ", ':', 1)::int * 3600 + split_part(",
+            $time,
+            ", ':', 2)::int * 60 \
+                + COALESCE(NULLIF(split_part(",
+            $time,
+            ", ':', 3), '')::int, 0) END)"
+        )
+    };
+}
+
 /// The Push Port locations at the station's TIPLOCs for each
 /// `(uid, ssd)`: the live service Darwin heard of last and only the
 /// locations of its newest schedule, exactly the filter of
@@ -610,7 +656,21 @@ pub const TIPLOCS_SQL: &str = "SELECT tiploc FROM tiploc_crs WHERE UPPER(crs) = 
 /// narrowed to the station so a board reads a handful of rows, not every
 /// stop of every train. `darwin_services_uid_ssd`, then `darwin_calls`'
 /// primary key on `rid`. Never a scan of `darwin_calls` by station.
-pub const DARWIN_SQL: &str = "\
+///
+/// `terminates_here`: Darwin cancels a part-cancelled service call by call
+/// and leaves the last call it still runs to uncancelled, so the train
+/// reaches that call (and any call before it) but leaves it for nowhere. It
+/// is true where the service has a later public call and every later public
+/// call is cancelled. Darwin gives no sequence, so "later" is by working time:
+/// a call within 12 hours after this one's departure (its pass or arrival
+/// where it has none), around midnight. The window is modulo a day, so a
+/// call more than 12 hours ahead reads as earlier (which can hide a
+/// cancellation) and, on a service longer than 12 hours, a call more than 12
+/// hours before this one reads as later (which could misread an early call
+/// as a later one). The only call without a later public call is the
+/// destination, so this cannot reach a departures row of a real service.
+pub const DARWIN_SQL: &str = concat!(
+    "\
 WITH k AS (SELECT DISTINCT * FROM UNNEST($1::text[], $2::date[]) AS k(uid, ssd)), \
 s AS ( \
     SELECT DISTINCT ON (d.uid, d.ssd) d.rid, d.uid, d.ssd, d.cancel_reason \
@@ -622,11 +682,25 @@ SELECT s.uid, s.ssd, s.cancel_reason, c.tiploc, c.wta, c.wtd, c.wtp, c.planned_p
        c.is_cancelled, c.platform, c.platform_confirmed, c.platform_suppressed, \
        c.platform_cis_suppressed, c.platform_basis, c.arrival_et, c.departure_et, \
        c.updated_at, c.departure_at, c.departure_delayed, c.arrival_at, c.arrival_delayed, \
-       c.is_suppressed \
+       c.is_suppressed, COALESCE(e.terminates_here, FALSE) AS terminates_here \
 FROM s \
 JOIN darwin_calls c ON c.rid = s.rid AND c.tiploc = ANY($3::text[]) \
 CROSS JOIN LATERAL (SELECT max(x.schedule_ts) AS newest FROM darwin_calls x WHERE x.rid = s.rid) n \
-WHERE n.newest IS NULL OR GREATEST(c.schedule_ts, c.ts_ts) >= n.newest";
+CROSS JOIN LATERAL ( \
+    SELECT COALESCE(bool_or(l.is_cancelled), FALSE) \
+           AND NOT COALESCE(bool_or(NOT l.is_cancelled), FALSE) AS terminates_here \
+    FROM darwin_calls l \
+    WHERE l.rid = s.rid \
+      AND (l.pta IS NOT NULL OR l.ptd IS NOT NULL) \
+      AND (n.newest IS NULL OR GREATEST(l.schedule_ts, l.ts_ts) >= n.newest) \
+      AND ((",
+    seconds_of_day!("COALESCE(NULLIF(l.wta, ''), NULLIF(l.wtp, ''), NULLIF(l.wtd, ''))"),
+    " - ",
+    seconds_of_day!("COALESCE(NULLIF(c.wtd, ''), NULLIF(c.wtp, ''), NULLIF(c.wta, ''))"),
+    ") % 86400 + 86400) % 86400 BETWEEN 1 AND 43200 \
+) e \
+WHERE n.newest IS NULL OR GREATEST(c.schedule_ts, c.ts_ts) >= n.newest"
+);
 
 /// The booked calls at the station's TIPLOCs for each `(uid, service_date)`
 /// (`schedule_calling_points_full`'s primary key).
@@ -1372,6 +1446,7 @@ mod tests {
             arrival_at: None,
             arrival_delayed: false,
             is_suppressed: false,
+            terminates_here: false,
         }
     }
 

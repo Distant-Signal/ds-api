@@ -3,6 +3,19 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-20: a part-cancelled train is cancelled where it no longer leaves (DS-1003)
+
+A change of meaning, no new fields. Darwin cancels a part-cancelled service
+call by call and leaves the last call it still runs uncancelled. On
+`GET /public/stations/{crs}/board` with `board=departures`, a row whose
+service has a later public call, every one of them cancelled, is now
+`status: "cancelled"` (`isCancelled: true`, no platform), where it read as
+running: the train reaches the station but leaves for nowhere. The arrivals
+board is unchanged, as that train does arrive. The late-start prediction
+check on journey legs reads the same call, so at such a call it no longer
+counts Darwin's forecast and keeps the prediction, as it already does at a
+fully cancelled call.
+
 ## 2026-12-18: group journey rows judge the leg like the page (DS-981)
 
 A change of meaning and two new fields. `GET /groups/{id}/journeys` and
