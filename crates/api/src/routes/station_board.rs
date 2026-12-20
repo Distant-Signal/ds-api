@@ -462,7 +462,7 @@ struct Live<'a> {
 /// one or a hidden one, and the call is not cancelled.
 fn has_no_public_platform(darwin: Option<&BoardCall>) -> bool {
     darwin.is_none_or(|call| {
-        let view = call.platform_view();
+        let view = call.platform_view_on(BoardKind::Departures);
         !view.cancelled && (view.hidden || view.platform.is_none_or(|p| p.trim().is_empty()))
     })
 }
@@ -479,7 +479,7 @@ async fn ldbws_platforms(
     let needs = |live: &Live<'_>| match live.darwin {
         None => true,
         Some(call) => {
-            let view = call.platform_view();
+            let view = call.platform_view_on(BoardKind::Departures);
             !(view.cancelled || view.hidden || view.platform.is_some_and(|p| !p.trim().is_empty()))
         }
     };
@@ -960,7 +960,7 @@ async fn build_board(
         let times = live.darwin.map(|call| call.times(kind));
         let status = station_board::live_status(times, row.shown_total);
         let resolved = station_board::resolve_platform(
-            live.darwin.map(BoardCall::platform_view),
+            live.darwin.map(|call| call.platform_view_on(kind)),
             from_board.get(&index).map(String::as_str),
             inbound
                 .get(&(row.uid.clone(), row.service_date))
@@ -1419,6 +1419,7 @@ mod tests {
             arrival_at: actual.map(str::to_string),
             arrival_delayed: false,
             is_suppressed: false,
+            terminates_here: false,
         }
     }
 
@@ -1458,6 +1459,32 @@ mod tests {
         assert_eq!(
             station_board::live_status(Some(unknown.times(BoardKind::Arrivals)), 604).status,
             BoardStatus::Delayed
+        );
+    }
+
+    #[test]
+    fn a_call_the_service_ends_at_is_cancelled_as_a_departure_only() {
+        let mut ends = call(Some("10:04"), None);
+        ends.terminates_here = true;
+        let departing = ends.times(BoardKind::Departures);
+        assert!(departing.cancelled);
+        assert_eq!(
+            station_board::live_status(Some(departing), 606).status,
+            BoardStatus::Cancelled
+        );
+        let resolved = station_board::resolve_platform(
+            Some(ends.platform_view_on(BoardKind::Departures)),
+            None,
+            None,
+            Some("1"),
+            false,
+        );
+        assert_eq!(resolved.platform, None);
+        // The train does arrive.
+        assert!(!ends.times(BoardKind::Arrivals).cancelled);
+        assert_eq!(
+            ends.platform_view_on(BoardKind::Arrivals).platform,
+            Some("4")
         );
     }
 
@@ -2159,6 +2186,126 @@ mod db_tests {
             assert_eq!(held["delayMinutes"], Value::Null, "{uid}");
         }
         assert_eq!(board["hasMore"], false);
+    }
+
+    /// A later (or earlier) Push Port call of a service [`darwin`] gave a
+    /// call at [`TIPLOC`]: `public` says whether it is a passenger call.
+    async fn other_call(
+        pool: &PgPool,
+        uid: &str,
+        tiploc: &str,
+        working: &str,
+        public: bool,
+        cancelled: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO darwin_calls (rid, tiploc, wta, wtd, ssd, pta, is_cancelled) \
+             VALUES ($1, $2, $3, '', $4, $5, $6)",
+        )
+        .bind(format!("{DATE}-{uid}"))
+        .bind(tiploc)
+        .bind(working)
+        .bind(date(DATE))
+        .bind(public.then(|| working.get(..5).unwrap().to_string()))
+        .bind(cancelled)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// A part-cancelled service whose every later public call is cancelled
+    /// leaves the station for nowhere: its departure is cancelled (and has
+    /// no platform), while one with a later call still running, or with
+    /// only a passing point cancelled after it, is not.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_departure_with_every_later_call_cancelled_is_cancelled(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        let here = || Darwin {
+            platform: Some("3"),
+            confirmed: true,
+            forecast: Some("10:30"),
+            ..Darwin::default()
+        };
+        for (uid, later) in [
+            // Everything after this call is cancelled: not running.
+            (
+                "ZB0080",
+                vec![
+                    ("ZZZ1", "10:40:00", true, true),
+                    ("ZZZ2", "10:50:00", true, true),
+                ],
+            ),
+            // The last call is still running.
+            (
+                "ZB0081",
+                vec![
+                    ("ZZZ1", "10:40:00", true, true),
+                    ("ZZZ2", "10:50:00", true, false),
+                ],
+            ),
+            // A cancelled passing point is not a call.
+            ("ZB0082", vec![("ZZZ1", "10:40:00", false, true)]),
+            // The train really ends here (nothing later): booked data only.
+            ("ZB0083", vec![]),
+            // A call before this one (cancelled) is not a later call.
+            (
+                "ZB0084",
+                vec![
+                    ("ZZZ1", "10:10:00", true, true),
+                    ("ZZZ2", "10:50:00", true, false),
+                ],
+            ),
+        ] {
+            timetable(&pool, DATE, uid, "10:30:00", 0, None, None).await;
+            darwin(&pool, DATE, uid, "10:30:00", here()).await;
+            for (tiploc, working, public, cancelled) in later {
+                other_call(&pool, uid, tiploc, working, public, cancelled).await;
+            }
+        }
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+        let cancelled = row(&board, "ZB0080");
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["isCancelled"], true);
+        assert_eq!(cancelled["platformStatus"], "none");
+        for uid in ["ZB0081", "ZB0082", "ZB0083", "ZB0084"] {
+            assert_eq!(row(&board, uid)["isCancelled"], false, "{uid}");
+        }
+    }
+
+    /// The later calls are found across midnight, and a call hours before
+    /// this one is not "later".
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_end_of_a_part_cancelled_service_is_found_across_midnight(pool: PgPool) {
+        for (uid, here, later) in [
+            (
+                "ZB0090",
+                "23:50:00",
+                vec![("ZZZ1", "00:10:00", true), ("ZZZ2", "00:30:00", true)],
+            ),
+            ("ZB0091", "23:50:00", vec![("ZZZ1", "23:40:00", true)]),
+        ] {
+            darwin(&pool, DATE, uid, here, Darwin::default()).await;
+            for (tiploc, working, cancelled) in later {
+                other_call(&pool, uid, tiploc, working, true, cancelled).await;
+            }
+        }
+        let calls = station_board::darwin_calls_at(
+            &pool,
+            &[
+                ("ZB0090".to_string(), date(DATE)),
+                ("ZB0091".to_string(), date(DATE)),
+            ],
+            &[TIPLOC.to_string()],
+        )
+        .await
+        .unwrap();
+        let ends = |uid: &str| calls[&(uid.to_string(), date(DATE))][0].terminates_here;
+        assert!(ends("ZB0090"));
+        assert!(!ends("ZB0091"));
     }
 
     #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]

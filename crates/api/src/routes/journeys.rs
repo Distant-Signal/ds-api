@@ -3591,6 +3591,8 @@ async fn annotate_candidate_predicted_starts(
     match darwin {
         Ok(calls) => {
             for (key, calls) in calls {
+                // A call the train no longer leaves (cancelled, or every later
+                // call cancelled) gives no forecast, so the prediction is kept.
                 let forecast = calls.iter().any(|call| {
                     let times = call.times(crate::data::station_board::BoardKind::Departures);
                     !times.cancelled && times.expected_minute.is_some()
