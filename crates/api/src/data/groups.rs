@@ -1987,6 +1987,14 @@ pub struct GroupJourney {
     /// When the train reported its arrival at the leg's destination, when
     /// known; `null` before it, and for a leg recorded without one.
     pub arrived_at: Option<DateTime<Utc>>,
+    /// The service date of the leg the row summarises (additive,
+    /// 2026-12-24): the journey's first train leg, else its first leg. For
+    /// a leg with a train it is the date that train runs under, which for
+    /// one running past midnight is the day it started. `serviceDate` is
+    /// the journey's first leg's date, which can be earlier. An earlier
+    /// `legServiceDate` alone does not mean the train has finished: check
+    /// `status` too. Never `null`, as a journey always has a leg.
+    pub leg_service_date: chrono::NaiveDate,
     /// The summarised leg's own ends and ids, internal: what
     /// `data::leg_arrival` judges the leg on.
     #[serde(skip_serializing)]
@@ -2019,6 +2027,14 @@ impl From<GroupJourneyRow> for GroupJourney {
             &row.group_id,
             &row.added_by,
         );
+        let leg = SummarisedLeg {
+            id: row.leg_id,
+            service_date: row.leg_service_date,
+            subscription_service_date: row.sub_service_date,
+            origin_crs: row.leg_origin_crs,
+            destination_crs: row.leg_destination_crs,
+            train_completed: row.train_completed,
+        };
         GroupJourney {
             journey_id: row.journey_id,
             journey_public_id: row.journey_public_id,
@@ -2065,14 +2081,8 @@ impl From<GroupJourneyRow> for GroupJourney {
             snapshot_delay_minutes: row.snapshot_delay_minutes,
             arrived_at_destination: false,
             arrived_at: None,
-            leg: SummarisedLeg {
-                id: row.leg_id,
-                service_date: row.leg_service_date,
-                subscription_service_date: row.sub_service_date,
-                origin_crs: row.leg_origin_crs,
-                destination_crs: row.leg_destination_crs,
-                train_completed: row.train_completed,
-            },
+            leg_service_date: leg.lookup_date(),
+            leg,
         }
     }
 }
@@ -3157,6 +3167,14 @@ pub struct SharedJourney {
     /// When the train reported its arrival at the leg's destination, when
     /// known; `null` before it, and for a leg recorded without one.
     pub arrived_at: Option<DateTime<Utc>>,
+    /// The service date of the leg the row summarises (additive,
+    /// 2026-12-24): the journey's first train leg, else its first leg. For
+    /// a leg with a train it is the date that train runs under, which for
+    /// one running past midnight is the day it started. `serviceDate` is
+    /// the journey's first leg's date, which can be earlier. An earlier
+    /// `legServiceDate` alone does not mean the train has finished: check
+    /// `status` too. Never `null`, as a journey always has a leg.
+    pub leg_service_date: chrono::NaiveDate,
     /// The summarised leg's own ends and ids, internal: what
     /// `data::leg_arrival` judges the leg on.
     #[serde(skip_serializing)]
@@ -3189,6 +3207,14 @@ impl From<SharedJourneyRow> for SharedJourney {
             &row.group_id,
             &row.added_by,
         );
+        let leg = SummarisedLeg {
+            id: row.leg_id,
+            service_date: row.leg_service_date,
+            subscription_service_date: row.sub_service_date,
+            origin_crs: row.leg_origin_crs,
+            destination_crs: row.leg_destination_crs,
+            train_completed: row.train_completed,
+        };
         SharedJourney {
             group_id: row.group_id,
             group_name: row.group_name,
@@ -3237,14 +3263,8 @@ impl From<SharedJourneyRow> for SharedJourney {
             snapshot_delay_minutes: row.snapshot_delay_minutes,
             arrived_at_destination: false,
             arrived_at: None,
-            leg: SummarisedLeg {
-                id: row.leg_id,
-                service_date: row.leg_service_date,
-                subscription_service_date: row.sub_service_date,
-                origin_crs: row.leg_origin_crs,
-                destination_crs: row.leg_destination_crs,
-                train_completed: row.train_completed,
-            },
+            leg_service_date: leg.lookup_date(),
+            leg,
         }
     }
 }
@@ -8464,6 +8484,7 @@ mod group_train_wire_shape_tests {
             snapshot_delay_minutes: None,
             arrived_at_destination: false,
             arrived_at: None,
+            leg_service_date: "2026-10-21".parse().unwrap(),
             leg: SummarisedLeg::default(),
             kind: "untracked".to_string(),
             transit_mode: Some("walk".to_string()),
@@ -8511,6 +8532,7 @@ mod group_train_wire_shape_tests {
                 "lastDestinationCrs",
                 "lastDestinationName",
                 "legCount",
+                "legServiceDate",
                 "pinDestinationCrs",
                 "pinDestinationName",
                 "pinOriginCrs",
@@ -8673,6 +8695,7 @@ mod group_train_wire_shape_tests {
             snapshot_delay_minutes: None,
             arrived_at_destination: false,
             arrived_at: None,
+            leg_service_date: journey.leg_service_date,
             leg: SummarisedLeg::default(),
             kind: "train".to_string(),
             transit_mode: None,
@@ -8701,6 +8724,15 @@ mod group_train_wire_shape_tests {
                 );
             }
         }
+        // The shared list's journey row is the group's own row and which
+        // group it came through, nothing more.
+        let mut expected_keys = keys_of(&serde_json::to_value(&journey).unwrap());
+        expected_keys.extend(["groupId".to_string(), "groupName".to_string()]);
+        expected_keys.sort_unstable();
+        assert_eq!(
+            keys_of(&serde_json::to_value(&shared_journey).unwrap()),
+            expected_keys
+        );
     }
 }
 

@@ -561,6 +561,37 @@ async fn a_pruned_leg_dated_today_shows_its_record_on_the_row_but_not_the_page()
     clean(&pool).await;
 }
 
+/// A walk, first in `journey`, that ended yesterday.
+async fn seed_walk_yesterday(pool: &PgPool, journey: i64) {
+    sqlx::query(
+        "INSERT INTO journey_legs (journey_id, leg_order, service_date, match_mode, kind, \
+             transit_mode, planned_departure, planned_arrival) \
+         VALUES ($1, 1, $2, 'manual', 'untracked', 'walk', now() - INTERVAL '25 hours', \
+                 now() - INTERVAL '24 hours')",
+    )
+    .bind(journey)
+    .bind(today() - chrono::Days::new(1))
+    .execute(pool)
+    .await
+    .expect("seed walk");
+}
+
+/// The journey's row in the group list and in the member's shared list,
+/// which agree on both dates.
+async fn row_dates(pool: &PgPool, journey: i64) -> (Value, Value) {
+    let group = group_rows(pool).await;
+    let row = &group[&journey];
+    let dates = (row["serviceDate"].clone(), row["legServiceDate"].clone());
+    let shared = shared_rows(pool).await;
+    let (.., shared) = shared
+        .iter()
+        .find(|(id, ..)| *id == journey)
+        .expect("the journey is in the shared list");
+    assert_eq!(shared["serviceDate"], dates.0, "{shared}");
+    assert_eq!(shared["legServiceDate"], dates.1, "{shared}");
+    dates
+}
+
 /// A journey that starts with a walk the day before its train: the row's
 /// `serviceDate` is still the first leg's, but the lookups (tracking phase,
 /// the delay, the judgement) use the summarised train leg's own date, so the
@@ -573,17 +604,7 @@ async fn a_row_looks_its_train_up_on_the_trains_own_service_date() {
     let router = router(pool.clone());
     let journey = new_journey(&pool).await;
     let yesterday = today() - chrono::Days::new(1);
-    sqlx::query(
-        "INSERT INTO journey_legs (journey_id, leg_order, service_date, match_mode, kind, \
-             transit_mode, planned_departure, planned_arrival) \
-         VALUES ($1, 1, $2, 'manual', 'untracked', 'walk', now() - INTERVAL '25 hours', \
-                 now() - INTERVAL '24 hours')",
-    )
-    .bind(journey)
-    .bind(yesterday)
-    .execute(&pool)
-    .await
-    .expect("seed walk");
+    seed_walk_yesterday(&pool, journey).await;
     let (trains_id, _) = seed_train_leg(
         &pool,
         journey,
@@ -609,7 +630,110 @@ async fn a_row_looks_its_train_up_on_the_trains_own_service_date() {
         row["trackingPhase"], page["legs"][1]["trackedTrainState"]["trackingPhase"],
         "{row}"
     );
-    // The serialised `serviceDate` is unchanged: the first leg's.
-    assert_eq!(row["serviceDate"], yesterday.to_string());
+    // `serviceDate` is still the first leg's; `legServiceDate` is the
+    // train's.
+    assert_eq!(
+        row_dates(&pool, journey).await,
+        (json!(yesterday.to_string()), json!(today().to_string()))
+    );
+    assert_eq!(
+        row["legServiceDate"],
+        page["legs"][1]["trackedTrainState"]["serviceDate"]
+    );
+    clean(&pool).await;
+}
+
+/// `legServiceDate` is the date of the leg the row summarises: an overnight
+/// train keeps the day it started on, a later train leg does not count, and
+/// a journey with no train leg has its first leg's.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn a_row_carries_the_service_date_of_the_leg_it_summarises() {
+    let pool = connect().await;
+    let _cookie = setup(&pool).await;
+    let yesterday = today() - chrono::Days::new(1);
+    let tomorrow = today() + chrono::Days::new(1);
+    let train = |uid: &'static str, date: chrono::NaiveDate| Leg {
+        uid,
+        train_ends: ("ZLA", "ZLD"),
+        status: "en_route",
+        running_delay: 0,
+        ends: ("ZLA", "ZLB"),
+        date,
+    };
+
+    // Started yesterday, still running.
+    let overnight = new_journey(&pool).await;
+    seed_train_leg(&pool, overnight, 1, &train("LEGARR72", yesterday)).await;
+    // A walk yesterday, a train today, another tomorrow.
+    let several = new_journey(&pool).await;
+    seed_walk_yesterday(&pool, several).await;
+    seed_train_leg(&pool, several, 2, &train("LEGARR73", today())).await;
+    seed_train_leg(&pool, several, 3, &train("LEGARR74", tomorrow)).await;
+    let walk_only = new_journey(&pool).await;
+    seed_walk_yesterday(&pool, walk_only).await;
+    // A walk yesterday, then a leg today with no train picked.
+    let open = new_journey(&pool).await;
+    seed_walk_yesterday(&pool, open).await;
+    sqlx::query(
+        "INSERT INTO journey_legs (journey_id, leg_order, service_date, origin_crs, \
+             destination_crs, match_mode) \
+         VALUES ($1, 2, $2, 'ZLA', 'ZLB', 'unmatched')",
+    )
+    .bind(open)
+    .bind(today())
+    .execute(&pool)
+    .await
+    .expect("seed open leg");
+
+    for (journey, leg_date) in [
+        (overnight, yesterday),
+        (several, today()),
+        (walk_only, yesterday),
+        (open, today()),
+    ] {
+        share(&pool, journey, GROUP).await;
+        assert_eq!(
+            row_dates(&pool, journey).await,
+            (json!(yesterday.to_string()), json!(leg_date.to_string()))
+        );
+    }
+    clean(&pool).await;
+}
+
+/// A train's own date wins when the leg holds another: a client can bind a
+/// train of a different date to a leg without changing the leg's search.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn a_row_carries_its_trains_date_when_the_legs_own_differs() {
+    let pool = connect().await;
+    let _cookie = setup(&pool).await;
+    let yesterday = today() - chrono::Days::new(1);
+    let journey = new_journey(&pool).await;
+    seed_train_leg(
+        &pool,
+        journey,
+        1,
+        &Leg {
+            uid: "LEGARR75",
+            train_ends: ("ZLA", "ZLD"),
+            status: "en_route",
+            running_delay: 0,
+            ends: ("ZLA", "ZLB"),
+            date: today(),
+        },
+    )
+    .await;
+    sqlx::query("UPDATE journey_legs SET service_date = $2 WHERE journey_id = $1")
+        .bind(journey)
+        .bind(yesterday)
+        .execute(&pool)
+        .await
+        .expect("move the leg's own date");
+    share(&pool, journey, GROUP).await;
+    assert_eq!(
+        row_dates(&pool, journey).await,
+        (json!(yesterday.to_string()), json!(today().to_string()))
+    );
     clean(&pool).await;
 }

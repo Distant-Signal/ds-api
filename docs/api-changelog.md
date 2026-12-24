@@ -3,6 +3,19 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-24: group journey rows carry their leg's date (DS-989)
+
+One new field, no change of meaning. Each row of `GET /groups/{id}/journeys`
+and `GET /groups/shared-journeys` has `legServiceDate` (`"YYYY-MM-DD"`), the
+service date of the leg the row summarises: the journey's first train leg,
+else its first leg. It is the date the row's train, delay and tracking phase
+are read for. `serviceDate` stays the journey's first leg's date, which is
+earlier when, say, a walk late in the evening leads to a train after
+midnight. A train that runs past midnight keeps the date it started on, so an
+earlier `legServiceDate` alone does not mean the train has finished: check
+`status` too (`en_route` is still running). It is never `null`: a journey
+always has a leg. The other fields are unchanged.
+
 ## 2026-12-20: a part-cancelled train is cancelled where it no longer leaves (DS-1003)
 
 A change of meaning, no new fields. Darwin cancels a part-cancelled service
