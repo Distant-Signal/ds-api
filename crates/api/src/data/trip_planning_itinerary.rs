@@ -450,11 +450,12 @@ pub struct AlternativeRoute {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum OptionLabel {
-    /// Depart-after: arrives first (then fewest changes). Exactly one
-    /// journey.
+    /// Depart-after: arrives first (then fewest changes) of the journeys
+    /// with no cancelled train. One journey, or none when every one has a
+    /// cancelled train.
     Fastest,
     /// Arrive-by's counterpart of [`Self::Fastest`]: leaves last (then
-    /// arrives first). Exactly one journey.
+    /// arrives first), by the same rule.
     LeavesLatest,
     /// The fewest changes of any option, the best-ranked such journey;
     /// only when the options' change counts differ.
@@ -2716,7 +2717,8 @@ pub fn journey_summaries(
 /// Labels a `results=options` plan's journeys (DS-196), on every segment's
 /// part of each: [`OptionLabel::Fastest`] (arrive-by:
 /// [`OptionLabel::LeavesLatest`]) on the best-ranked journey
-/// (`trip_planner::options::rank`), [`OptionLabel::FewestChanges`] on the
+/// (`trip_planner::options::rank`) with no cancelled train,
+/// [`OptionLabel::FewestChanges`] on the
 /// best-ranked of those with the fewest changes when the change counts
 /// differ, and [`OptionLabel::Alternative`] on each alternative route.
 /// Run once the plan is final (after the live re-plans and the
@@ -2727,7 +2729,8 @@ pub fn label_options(
     time: TimeBound,
     prefer_codes: Option<&[String]>,
 ) {
-    // The labels read times and changes only, never `liveFeasible`.
+    // The labels read times, changes and cancelled trains only, never
+    // `liveFeasible`.
     let summaries = journey_summaries(segments, interchange, 0);
     if summaries.is_empty() {
         return;
@@ -2746,7 +2749,19 @@ pub fn label_options(
         )
     };
     let count = summaries.len();
-    let fastest = (0..count).min_by_key(|&j| rank(j));
+    // The live re-plans can run out on a journey whose train turned out to
+    // be cancelled: nobody can take it, however early it is booked to arrive.
+    let has_cancelled_train = |j: usize| {
+        segments
+            .iter()
+            .flat_map(|segment| &segment.itineraries[j].legs)
+            .any(|leg| {
+                matches!(leg, PlannedLeg::Train { live: Some(Some(live)), .. } if live.cancelled)
+            })
+    };
+    let fastest = (0..count)
+        .filter(|&j| !has_cancelled_train(j))
+        .min_by_key(|&j| rank(j));
     let fewest = summaries.iter().map(|s| s.change_count).min();
     let varied = summaries.iter().any(|s| Some(s.change_count) != fewest);
     let fewest_changes = (0..count)

@@ -12,8 +12,8 @@
 //!    [`trip_plan_live::TrainLive`] (read with
 //!    [`trip_plan_live::fetch_train_lives`] inside the live window, or with
 //!    `JOURNEY_TIGHT_CONNECTIONS` [`trip_plan_live::fetch_train_lives_with_darwin`],
-//!    which adds the Darwin Push Port where TRUST has nothing; else the
-//!    timetable alone): which calls still happen, and when;
+//!    which adds the Darwin Push Port's times where TRUST has nothing; else
+//!    the timetable alone): which calls still happen, and when;
 //! 2. [`evaluate_connections`] (pure) walks the legs in order and judges
 //!    each change with [`trip_plan_live::interchange_feasible`], charging
 //!    the minimum change time (`schedule_query::minimum_change_time`, MSN)

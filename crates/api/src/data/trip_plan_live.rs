@@ -19,7 +19,7 @@
 //!    docs/superpowers/specs/2026-10-22-trips-plan-in-search-live-design.md.
 //! 4. [`annotate`]: each planned train leg gets its [`LegLive`], its
 //!    timetable times restored, and each itinerary its `liveFeasible`. Pure.
-//! 5. [`fetch_train_lives`]: the batched reads behind (1). The re-planning
+//! 5. [`fetch_train_lives_for_plan`]: the batched reads behind (1). The re-planning
 //!    loop itself lives in `routes::trips`, which owns the blocking-pool
 //!    and permit handling.
 
@@ -218,8 +218,9 @@ fn delay_between(scheduled: DateTime<Utc>, observed: DateTime<Utc>) -> i32 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StopFact {
     /// `false` when Darwin or TRUST says the train no longer calls here
-    /// (`StopStatus::Skipped`) or the fresh board row says it is cancelled
-    /// at this station.
+    /// (`StopStatus::Skipped`), the fresh board row says it is cancelled at
+    /// this station, or the Push Port has cancelled the call and TRUST has
+    /// not reported the train there.
     pub served: bool,
     /// Minutes late departing (>= 0): TRUST actual, else a Darwin Push Port
     /// actual, else Darwin's board `etd`, else the TRUST-propagated
@@ -286,7 +287,7 @@ pub struct TrainLiveInput<'a> {
     pub status: Option<&'a str>,
     pub state_updated_at: Option<DateTime<Utc>>,
     pub reasons: &'a [ReasonRow],
-    /// The Push Port's times for each of `stops`, index for index
+    /// What the Push Port says of each of `stops`, index for index
     /// ([`crate::data::trip_plan_darwin::resolve`]); empty for none (the
     /// in-search snapshot, journey feasibility, or Darwin off).
     pub darwin: &'a [Option<StopDarwin>],
@@ -303,7 +304,9 @@ pub struct TrainLiveInput<'a> {
 /// - Push Port times (`input.darwin`) fill a call's arrival or departure
 ///   only where TRUST reported neither side of the call, by the rules in
 ///   [`crate::data::trip_plan_darwin`]: an actual over any estimate, TRUST's
-///   carried estimate over a Darwin forecast.
+///   carried estimate over a Darwin forecast;
+/// - a call the Push Port has cancelled is not served, unless TRUST reported
+///   an arrival or departure there. A call it does not know is untouched.
 pub fn train_live(input: TrainLiveInput<'_>) -> TrainLive {
     let date = input.date;
     let mut live = TrainLive {
@@ -331,10 +334,16 @@ pub fn train_live(input: TrainLiveInput<'_>) -> TrainLive {
         let board = stop.board.as_ref();
         let board_cancelled =
             board.is_some_and(|b| b.is_cancelled) && stop.actual_departure.is_none();
-        let delays = stop_delays(stop, input.darwin.get(position).copied().flatten());
+        let darwin = input.darwin.get(position).copied().flatten();
+        let darwin_cancelled = darwin.is_some_and(|d| d.cancelled)
+            && stop.actual_arrival.is_none()
+            && stop.actual_departure.is_none();
+        let delays = stop_delays(stop, darwin);
         live.darwin_fill.merge(delays.fill);
         let fact = StopFact {
-            served: stop.stop_status != StopStatus::Skipped && !board_cancelled,
+            served: stop.stop_status != StopStatus::Skipped
+                && !board_cancelled
+                && !darwin_cancelled,
             dep_delay: delays.departure,
             arr_delay: delays.arrival,
             arr_actual: delays.arrival_actual,
@@ -1780,6 +1789,34 @@ async fn darwin_calls_for(
     }
 }
 
+/// How [`read_train_lives`] uses the Darwin Push Port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DarwinUse {
+    Off,
+    /// Its times only.
+    Times,
+    /// Its times, and the calls it has cancelled.
+    TimesAndCancellations,
+}
+
+impl DarwinUse {
+    /// [`crate::data::trip_plan_darwin::resolve`], less what this use leaves
+    /// out.
+    fn resolve(
+        self,
+        stops: &[JourneyStop],
+        calls: &crate::data::trip_plan_darwin::TrainCalls,
+    ) -> Vec<Option<StopDarwin>> {
+        let mut resolved = crate::data::trip_plan_darwin::resolve(stops, calls);
+        if self != Self::TimesAndCancellations {
+            for stop in resolved.iter_mut().flatten() {
+                stop.cancelled = false;
+            }
+        }
+        resolved
+    }
+}
+
 /// Reads the live profile of every train in `uids` on `date`: one query for
 /// the `trains`/`train_current_state` rows, one for their calling points,
 /// one for `train_reasons`, then `build_journey_stops_batch`. A train with
@@ -1792,15 +1829,16 @@ pub async fn fetch_train_lives(
     config: &LiveConfig,
     now: DateTime<Utc>,
 ) -> anyhow::Result<HashMap<String, TrainLive>> {
-    read_train_lives(pool, date, uids, config, now, false).await
+    read_train_lives(pool, date, uids, config, now, DarwinUse::Off).await
 }
 
-/// [`fetch_train_lives`] for the plan being annotated or re-planned
-/// (`/Trips/plan`): where TRUST has no data for a train (no state, or a
-/// stale one) or for a call, the Darwin Push Port's times fill in, by the
-/// rules in [`crate::data::trip_plan_darwin`]; one more query for the whole
-/// list. With `config.darwin_fill` off, exactly [`fetch_train_lives`]. A
-/// train with no `trains` row is kept when Darwin gave it something.
+/// [`fetch_train_lives`] with the Darwin Push Port's times: where TRUST has
+/// no data for a train (no state, or a stale one) or for a call, they fill
+/// in, by the rules in [`crate::data::trip_plan_darwin`]; one more query for
+/// the whole list. With `config.darwin_fill` off, exactly [`fetch_train_lives`]. A
+/// train with no `trains` row is kept when Darwin gave it something. For
+/// journey feasibility: a call Darwin has cancelled only gives no times, as a
+/// profile that no longer serves it would open a journey break.
 pub async fn fetch_train_lives_with_darwin(
     pool: &PgPool,
     date: NaiveDate,
@@ -1808,7 +1846,31 @@ pub async fn fetch_train_lives_with_darwin(
     config: &LiveConfig,
     now: DateTime<Utc>,
 ) -> anyhow::Result<HashMap<String, TrainLive>> {
-    read_train_lives(pool, date, uids, config, now, config.darwin_fill).await
+    let darwin = if config.darwin_fill {
+        DarwinUse::Times
+    } else {
+        DarwinUse::Off
+    };
+    read_train_lives(pool, date, uids, config, now, darwin).await
+}
+
+/// [`fetch_train_lives_with_darwin`] for the plan being annotated or
+/// re-planned (`/Trips/plan`, and the searches made for a journey): a call
+/// the Push Port has cancelled is also no longer served, so a leg that boards
+/// or alights there is cancelled and the search avoids it (DS-1004).
+pub async fn fetch_train_lives_for_plan(
+    pool: &PgPool,
+    date: NaiveDate,
+    uids: &[String],
+    config: &LiveConfig,
+    now: DateTime<Utc>,
+) -> anyhow::Result<HashMap<String, TrainLive>> {
+    let darwin = if config.darwin_fill {
+        DarwinUse::TimesAndCancellations
+    } else {
+        DarwinUse::Off
+    };
+    read_train_lives(pool, date, uids, config, now, darwin).await
 }
 
 async fn read_train_lives(
@@ -1817,16 +1879,16 @@ async fn read_train_lives(
     uids: &[String],
     config: &LiveConfig,
     now: DateTime<Utc>,
-    darwin: bool,
+    darwin: DarwinUse,
 ) -> anyhow::Result<HashMap<String, TrainLive>> {
     if uids.is_empty() {
         return Ok(HashMap::new());
     }
     let mut trains = read_train_rows(pool, date, uids).await?;
-    let without_row = if darwin {
-        add_trains_without_rows(&mut trains, uids)
-    } else {
+    let without_row = if darwin == DarwinUse::Off {
         HashSet::new()
+    } else {
+        add_trains_without_rows(&mut trains, uids)
     };
     if trains.is_empty() {
         return Ok(HashMap::new());
@@ -1884,10 +1946,10 @@ async fn read_train_lives(
         })
         .collect();
     let built = crate::data::journey::build_journey_stops_batch(pool, &requests).await?;
-    let darwin_calls = if darwin {
-        darwin_calls_for(pool, date, &trains, &built).await
-    } else {
+    let darwin_calls = if darwin == DarwinUse::Off {
         HashMap::new()
+    } else {
+        darwin_calls_for(pool, date, &trains, &built).await
     };
 
     let mut out = HashMap::new();
@@ -1900,9 +1962,9 @@ async fn read_train_lives(
                 continue;
             }
         };
-        let darwin_times = darwin_calls
+        let darwin_stops = darwin_calls
             .get(&train.train_uid)
-            .map(|calls| crate::data::trip_plan_darwin::resolve(&stops, calls))
+            .map(|calls| darwin.resolve(&stops, calls))
             .unwrap_or_default();
         let profile = train_live(TrainLiveInput {
             date,
@@ -1913,7 +1975,7 @@ async fn read_train_lives(
                 .get(&train.trains_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
-            darwin: &darwin_times,
+            darwin: &darwin_stops,
         });
         if without_row.contains(&train.train_uid) && !profile.has_data() {
             continue;
@@ -3242,6 +3304,174 @@ mod tests {
         assert_eq!(fact.dep_delay, Some(0));
         assert_eq!(fact.arr_delay, None);
     }
+
+    // --- Calls the Darwin Push Port has cancelled (DS-1004) ---
+
+    /// [`stops`]' Push Port locations (BST: 08:00 is `480`), with the calls
+    /// in `cancelled` cancelled.
+    fn darwin_with_cancelled(stops: &[JourneyStop], cancelled: &[&str]) -> Vec<Option<StopDarwin>> {
+        let off = |tiploc: &str| cancelled.contains(&tiploc);
+        crate::data::trip_plan_darwin::resolve(
+            stops,
+            &crate::data::trip_plan_darwin::test_support::train_calls(&[
+                ("A", "", "08:00", off("A")),
+                ("B", "08:10", "08:11", off("B")),
+                ("C", "08:20", "08:21", off("C")),
+                ("D", "08:30", "", off("D")),
+            ]),
+        )
+    }
+
+    /// U1 planned `from` -> `to` on the timetable, then annotated with
+    /// `live`: the itinerary's `liveFeasible`, the leg's `live`, and whether
+    /// the plan is to be searched again.
+    fn annotated_leg(
+        (from, to): (&str, &str),
+        (dep, arr): (u32, u32),
+        live: TrainLive,
+    ) -> (Option<bool>, Option<LegLive>, bool) {
+        let connections = chain();
+        let mut interchange = InterchangeData {
+            station_of_crs: HashMap::new(),
+            modal_change: schedule_query::ModalChangeBuffer::default(),
+            change_time_by_tiploc: HashMap::new(),
+            tiploc_to_crs: HashMap::new(),
+            crs_to_tiplocs: HashMap::new(),
+            fixed_links_from_crs: HashMap::new(),
+        };
+        for tiploc in ["A", "B", "C", "D"] {
+            interchange
+                .tiploc_to_crs
+                .insert(tiploc.to_string(), tiploc.repeat(3));
+            interchange
+                .crs_to_tiplocs
+                .insert(tiploc.repeat(3), vec![tiploc.to_string()]);
+        }
+        let mut segments = crate::data::trip_planning_itinerary::plan_via_waypoints(
+            &connections,
+            &interchange,
+            date(),
+            &from.repeat(3),
+            &[],
+            &to.repeat(3),
+            NaiveTime::from_hms_opt(7, 50, 0).unwrap(),
+            "fastest",
+            2,
+        )
+        .unwrap();
+        let chains = chains_for(&connections, &HashSet::from(["U1".to_string()]));
+        annotate(
+            &mut segments,
+            &LiveContext {
+                date: date(),
+                now: utc(470),
+                config: &LiveConfig::default(),
+                interchange: &interchange,
+                chains: &chains,
+                lives: &HashMap::from([("U1".to_string(), live)]),
+                snapshot: None,
+                overlaid: &HashSet::new(),
+                overlaid_read: &HashSet::new(),
+                change_extra_minutes: 0,
+            },
+        );
+        let invalidated = plan_invalidated(&segments, &interchange, 0);
+        let itinerary = &segments[0].itineraries[0];
+        let PlannedLeg::Train {
+            live,
+            departure_min,
+            arrival_min,
+            ..
+        } = &itinerary.legs[0]
+        else {
+            panic!("expected a train leg: {:?}", itinerary.legs[0]);
+        };
+        assert_eq!((*departure_min, *arrival_min), (dep, arr));
+        (
+            itinerary.live_feasible,
+            live.clone().flatten().map(|live| *live),
+            invalidated,
+        )
+    }
+
+    #[test]
+    fn alighting_at_a_call_darwin_has_cancelled_is_a_cancelled_leg() {
+        let stops = stops();
+        let live = profile_with_darwin(&stops, &darwin_with_cancelled(&stops, &["C"]));
+        assert_eq!(
+            adjusted_connections("U1", &evaluate(&live)),
+            Some(vec![
+                conn("U1", "A", "B", 480, 490),
+                conn("U1", "B", "D", 491, 510)
+            ]),
+            "the next search runs through C"
+        );
+        let (feasible, leg, invalidated) = annotated_leg(("A", "C"), (480, 500), live.clone());
+        let leg = leg.expect("live data");
+        assert!(leg.cancelled);
+        assert_eq!(leg.status, "Cancelled");
+        assert_eq!((feasible, invalidated), (Some(false), true));
+        // Riding through the cancelled call is fine.
+        let (feasible, leg, invalidated) = annotated_leg(("A", "D"), (480, 510), live);
+        assert!(!leg.expect("live data").cancelled);
+        assert_eq!((feasible, invalidated), (Some(true), false));
+    }
+
+    /// Darwin leaves the last call a part-cancelled train still makes
+    /// uncancelled. Nobody can leave from it: every call they could alight
+    /// at is cancelled. Arriving there is fine.
+    #[test]
+    fn boarding_where_every_later_call_is_cancelled_is_a_cancelled_leg() {
+        let stops = stops();
+        let live = profile_with_darwin(&stops, &darwin_with_cancelled(&stops, &["C", "D"]));
+        assert_eq!(
+            adjusted_connections("U1", &evaluate(&live)),
+            Some(vec![conn("U1", "A", "B", 480, 490)]),
+            "nothing leaves B"
+        );
+        let (feasible, leg, _) = annotated_leg(("B", "D"), (491, 510), live.clone());
+        assert!(leg.expect("live data").cancelled);
+        assert_eq!(feasible, Some(false));
+        let (feasible, leg, invalidated) = annotated_leg(("A", "B"), (480, 490), live);
+        assert!(!leg.expect("live data").cancelled);
+        assert_eq!((feasible, invalidated), (Some(true), false));
+    }
+
+    #[test]
+    fn boarding_at_a_call_darwin_has_cancelled_is_a_cancelled_leg() {
+        let stops = stops();
+        let live = profile_with_darwin(&stops, &darwin_with_cancelled(&stops, &["B"]));
+        let (feasible, leg, _) = annotated_leg(("B", "D"), (491, 510), live);
+        assert!(leg.expect("live data").cancelled);
+        assert_eq!(feasible, Some(false));
+    }
+
+    #[test]
+    fn a_call_darwin_does_not_know_or_has_reinstated_is_not_cancelled() {
+        let stops = stops();
+        for darwin in [vec![None; 4], darwin_with_cancelled(&stops, &[])] {
+            let live = profile_with_darwin(&stops, &darwin);
+            assert!(!live.has_data());
+            assert_eq!(adjusted_connections("U1", &evaluate(&live)), None);
+            let (feasible, leg, invalidated) = annotated_leg(("A", "C"), (480, 500), live);
+            assert_eq!((feasible, leg, invalidated), (Some(true), None, false));
+        }
+    }
+
+    #[test]
+    fn a_trust_report_at_a_call_outranks_darwins_cancellation() {
+        let mut stops = stops();
+        stops[2].actual_arrival = Some(utc(503));
+        stops[2].last_event_type = Some("ARRIVAL".to_string());
+        stops[2].delay_minutes = Some(3);
+        let live = profile_with_darwin(&stops, &darwin_with_cancelled(&stops, &["C", "D"]));
+        let points = evaluate(&live);
+        assert_eq!(points[2].arr_delay, Some(3));
+        assert_eq!(
+            points.iter().map(|p| p.served).collect::<Vec<_>>(),
+            [true, true, true, false]
+        );
+    }
 }
 
 /// Pins [`service_minute`] and [`service_instant`] around both clock changes
@@ -3832,6 +4062,57 @@ mod darwin_read_tests {
         }
     }
 
+    /// A train booked 23:50 to 00:10 (the next day), which only Darwin knows,
+    /// forecasting the arrival at `arrival_et_b`.
+    async fn seed(pool: &PgPool, arrival_et_b: Option<&str>) {
+        let uid = "TDWMID1";
+        let rid = "TDW-TDWMID1";
+        let ts: DateTime<Utc> = "2026-10-05T20:00:00Z".parse().unwrap();
+        sqlx::query(
+            "INSERT INTO schedule_calling_points_full \
+             (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, day_offset) \
+             VALUES ($1, $2, 0, 'TDWMA', 'origin', NULL, '23:50', 0), \
+                    ($1, $2, 1, 'TDWMB', 'terminate', '00:10', NULL, 1)",
+        )
+        .bind(date())
+        .bind(uid)
+        .execute(pool)
+        .await
+        .expect("seed schedule");
+        sqlx::query(
+            "INSERT INTO darwin_services (rid, uid, ssd, toc, is_passenger, is_deleted, \
+                                          schedule_ts, message_ts) \
+             VALUES ($1, $2, $3, 'LS', TRUE, FALSE, $4, $4)",
+        )
+        .bind(rid)
+        .bind(uid)
+        .bind(date())
+        .bind(ts)
+        .execute(pool)
+        .await
+        .expect("seed darwin_services");
+        for (tiploc, wta, wtd, arrival_et) in [
+            ("TDWMA", "", "23:50", None),
+            ("TDWMB", "00:10", "", arrival_et_b),
+        ] {
+            sqlx::query(
+                "INSERT INTO darwin_calls (rid, tiploc, wta, wtd, wtp, ssd, arrival_et, \
+                                           schedule_ts, ts_ts) \
+                 VALUES ($1, $2, $3, $4, '', $5, $6, $7, $7)",
+            )
+            .bind(rid)
+            .bind(tiploc)
+            .bind(wta)
+            .bind(wtd)
+            .bind(date())
+            .bind(arrival_et)
+            .bind(ts)
+            .execute(pool)
+            .await
+            .expect("seed darwin_calls");
+        }
+    }
+
     /// A train booked 23:50 to 00:10 (the next day) with Darwin forecasting
     /// the arrival at "00:25": 15 late, not 23 hours and 45 minutes early,
     /// and the same arrival at "23:58" (the evening before the booked
@@ -3842,8 +4123,6 @@ mod darwin_read_tests {
     async fn a_darwin_forecast_across_midnight_is_dated_by_the_service_day() {
         let pool = connect().await;
         let uid = "TDWMID1";
-        let rid = "TDW-TDWMID1";
-        let ts: DateTime<Utc> = "2026-10-05T20:00:00Z".parse().unwrap();
         let connections = [Connection {
             operator: schedule_query::OperatorId::UNKNOWN,
             uid: uid.to_string().into(),
@@ -3860,49 +4139,7 @@ mod darwin_read_tests {
 
         for (forecast, delay) in [("00:25", 15), ("23:58", 0)] {
             cleanup(&pool).await;
-            sqlx::query(
-                "INSERT INTO schedule_calling_points_full \
-                 (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, day_offset) \
-                 VALUES ($1, $2, 0, 'TDWMA', 'origin', NULL, '23:50', 0), \
-                        ($1, $2, 1, 'TDWMB', 'terminate', '00:10', NULL, 1)",
-            )
-            .bind(date())
-            .bind(uid)
-            .execute(&pool)
-            .await
-            .expect("seed schedule");
-            sqlx::query(
-                "INSERT INTO darwin_services (rid, uid, ssd, toc, is_passenger, is_deleted, \
-                                              schedule_ts, message_ts) \
-                 VALUES ($1, $2, $3, 'LS', TRUE, FALSE, $4, $4)",
-            )
-            .bind(rid)
-            .bind(uid)
-            .bind(date())
-            .bind(ts)
-            .execute(&pool)
-            .await
-            .expect("seed darwin_services");
-            for (tiploc, wta, wtd, arrival_et) in [
-                ("TDWMA", "", "23:50", None),
-                ("TDWMB", "00:10", "", Some(forecast)),
-            ] {
-                sqlx::query(
-                    "INSERT INTO darwin_calls (rid, tiploc, wta, wtd, wtp, ssd, arrival_et, \
-                                               schedule_ts, ts_ts) \
-                     VALUES ($1, $2, $3, $4, '', $5, $6, $7, $7)",
-                )
-                .bind(rid)
-                .bind(tiploc)
-                .bind(wta)
-                .bind(wtd)
-                .bind(date())
-                .bind(arrival_et)
-                .bind(ts)
-                .execute(&pool)
-                .await
-                .expect("seed darwin_calls");
-            }
+            seed(&pool, Some(forecast)).await;
 
             let config = LiveConfig::default();
             let now: DateTime<Utc> = "2026-10-05T21:00:00Z".parse().unwrap();
@@ -3923,6 +4160,65 @@ mod darwin_read_tests {
                 .await
                 .unwrap();
             assert!(plain.is_empty(), "{plain:?}");
+        }
+        cleanup(&pool).await;
+    }
+
+    /// The same overnight train, its call after midnight cancelled by Darwin,
+    /// then reinstated: only `/Trips/plan`'s read stops serving it, and only
+    /// while it is cancelled.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api \
+                data::trip_plan_live -- --ignored --test-threads=1`"]
+    async fn a_call_after_midnight_darwin_cancels_is_not_served_until_reinstated() {
+        let pool = connect().await;
+        let uid = "TDWMID1";
+        let connections = [Connection {
+            operator: schedule_query::OperatorId::UNKNOWN,
+            uid: uid.to_string().into(),
+            from_tiploc: "TDWMA".to_string().into(),
+            to_tiploc: "TDWMB".to_string().into(),
+            departure_min: 1430,
+            arrival_min: 1450,
+            working_departure_min: 1430,
+            working_arrival_min: 1450,
+            can_board: true,
+            can_alight: true,
+        }];
+        let chain: Vec<&Connection> = connections.iter().collect();
+        let config = LiveConfig::default();
+        let now: DateTime<Utc> = "2026-10-05T21:00:00Z".parse().unwrap();
+        let uids = [uid.to_string()];
+
+        cleanup(&pool).await;
+        seed(&pool, None).await;
+        for cancelled in [true, false] {
+            sqlx::query(
+                "UPDATE darwin_calls SET is_cancelled = $1 \
+                 WHERE rid = 'TDW-TDWMID1' AND tiploc = 'TDWMB'",
+            )
+            .bind(cancelled)
+            .execute(&pool)
+            .await
+            .expect("set is_cancelled");
+            let plan = fetch_train_lives_for_plan(&pool, date(), &uids, &config, now)
+                .await
+                .unwrap();
+            if cancelled {
+                let live = plan.get(uid).expect("a profile from Darwin alone");
+                let served: Vec<bool> = evaluate_chain(&chain, live)
+                    .iter()
+                    .map(|p| p.served)
+                    .collect();
+                assert_eq!(served, [true, false]);
+            } else {
+                assert!(plan.is_empty(), "nothing known: {plan:?}");
+            }
+            // Journey feasibility's read takes no cancellation from Darwin.
+            let journeys = fetch_train_lives_with_darwin(&pool, date(), &uids, &config, now)
+                .await
+                .unwrap();
+            assert!(journeys.is_empty(), "{journeys:?}");
         }
         cleanup(&pool).await;
     }

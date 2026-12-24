@@ -3093,14 +3093,9 @@ async fn plan_live(
         if wanted.is_empty() {
             break;
         }
-        let fetched = trip_plan_live::fetch_train_lives_with_darwin(
-            &app.database,
-            date,
-            &wanted,
-            config,
-            now,
-        )
-        .await?;
+        let fetched =
+            trip_plan_live::fetch_train_lives_for_plan(&app.database, date, &wanted, config, now)
+                .await?;
         read.extend(wanted);
         let new_uids: HashSet<String> = fetched.keys().cloned().collect();
         let graph_for_chains = graph.clone();

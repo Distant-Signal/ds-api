@@ -9,7 +9,10 @@
 //! **Matching.** A stop matches the Darwin location with its TIPLOC and one
 //! of its working times (arrival, departure, pass) to the minute, Europe/
 //! London local, which is how Darwin itself tells a circular train's two
-//! visits apart. Failing that, a TIPLOC the train visits once on each side
+//! visits apart. Two locations can match one visit: where a train now ends
+//! or starts at a call, Darwin may cancel the booked location and add one
+//! with only the arrival or only the departure. The one not cancelled is
+//! the match. Failing a shared time, a TIPLOC the train visits once on each side
 //! matches by itself (a schedule that lost a time, say).
 //!
 //! **What a match does.**
@@ -91,8 +94,14 @@ pub(crate) fn find_call(
         .filter(|(_, call)| call.tiploc == tiploc)
         .map(|(i, _)| i)
         .collect();
-    if let Some(&i) = at_tiploc.iter().find(|&&i| same_visit(stop, &calls[i])) {
-        return Some(i);
+    // The first match, one Darwin has not cancelled before one it has.
+    let matched = at_tiploc
+        .iter()
+        .copied()
+        .filter(|&i| same_visit(stop, &calls[i]))
+        .min_by_key(|&i| calls[i].is_cancelled);
+    if matched.is_some() {
+        return matched;
     }
     let visits = stops
         .iter()
