@@ -735,7 +735,7 @@ pub fn train_leg_timing(
         live_dep: instant(board.live_dep.or(board.sched_dep))?,
         sched_arr: instant(alight.sched_arr)?,
         live_arr: instant(alight.live_arr.or(alight.sched_arr))?,
-        served: board.served && alight.served,
+        served: board.boards && alight.alights,
         departed: live
             .is_some_and(|live| live.departed_from(&board.tiploc, board.work_arr, board.work_dep)),
     })
@@ -1461,6 +1461,65 @@ mod tests {
 
         // Not calling at the destination after the origin: no timing.
         assert!(train_leg_timing("A1", date(), &stops, "YRK", "PBO", None).is_none());
+    }
+
+    /// The train now ends at York, whose departure board shows it cancelled:
+    /// the leg to York still works, so it opens no break.
+    #[test]
+    fn alighting_where_a_train_now_ends_short_is_no_break() {
+        let stops = vec![
+            stop("KGX", "KNGX", None, Some(480)),
+            stop("PBO", "PBRO", Some(530), Some(531)),
+            stop("YRK", "YORK", Some(600), Some(602)),
+            stop("EDB", "EDINBUR", Some(760), None),
+        ];
+        let mut cut_short = stops.clone();
+        let york = cut_short
+            .iter_mut()
+            .find(|stop| stop.crs.as_deref() == Some("YRK"))
+            .unwrap();
+        york.board = Some(crate::data::stop_board::StopBoard {
+            delay_reason: None,
+            cancel_reason: None,
+            is_cancelled: true,
+            delay_minutes: None,
+            estimated: "Cancelled".to_string(),
+            observed_at: at(500),
+        });
+        let live = trip_plan_live::train_live(trip_plan_live::TrainLiveInput {
+            date: date(),
+            stops: &cut_short,
+            status: Some("en_route"),
+            state_updated_at: None,
+            reasons: &[],
+            darwin: &[],
+        });
+        let timing = train_leg_timing("A1", date(), &stops, "PBO", "YRK", Some(&live)).unwrap();
+        assert!(timing.served, "the train still arrives");
+        let detected = |timing: TrainLegTiming| {
+            crate::data::journey_breaks::detect(
+                &[crate::data::journey_breaks::LegFacts {
+                    leg_id: 1,
+                    is_train: true,
+                    trains_id: Some(1),
+                    whole_cancelled: false,
+                    skipped: false,
+                    travelled: false,
+                    arrived: false,
+                }],
+                &[LegTiming::Train(timing)],
+                &[None],
+            )
+            .map(|found| found.cause)
+        };
+        assert_eq!(detected(timing.clone()), None);
+        assert_eq!(
+            detected(TrainLegTiming {
+                served: false,
+                ..timing
+            }),
+            Some(crate::data::journey_breaks::Cause::PartCancelled)
+        );
     }
 
     const TIGHT: ConnectionRules = ConnectionRules {

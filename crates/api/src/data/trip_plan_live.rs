@@ -217,11 +217,16 @@ fn delay_between(scheduled: DateTime<Utc>, observed: DateTime<Utc>) -> i32 {
 )]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StopFact {
-    /// `false` when Darwin or TRUST says the train no longer calls here
-    /// (`StopStatus::Skipped`), the fresh board row says it is cancelled at
-    /// this station, or the Push Port has cancelled the call and TRUST has
-    /// not reported the train there.
-    pub served: bool,
+    /// A passenger can leave from here: `false` when they cannot alight
+    /// either, and when the fresh departure board row says the train is
+    /// cancelled at this station.
+    pub can_board: bool,
+    /// The train still reaches this call: `false` when Darwin or TRUST says
+    /// it no longer calls here (`StopStatus::Skipped`), or the Push Port has
+    /// cancelled the call and TRUST has not reported the train there. A
+    /// departure board alone never says so: where a train now ends short, it
+    /// shows the departure cancelled and the train still arrives.
+    pub can_alight: bool,
     /// Minutes late departing (>= 0): TRUST actual, else a Darwin Push Port
     /// actual, else Darwin's board `etd`, else the TRUST-propagated
     /// estimate, else (no fresh TRUST state) the Push Port's forecast.
@@ -306,7 +311,9 @@ pub struct TrainLiveInput<'a> {
 ///   [`crate::data::trip_plan_darwin`]: an actual over any estimate, TRUST's
 ///   carried estimate over a Darwin forecast;
 /// - a call the Push Port has cancelled is not served, unless TRUST reported
-///   an arrival or departure there. A call it does not know is untouched.
+///   an arrival or departure there. A call it does not know is untouched;
+/// - a call whose departure board row is cancelled cannot be boarded at. The
+///   train may still arrive there, as its new last stop.
 pub fn train_live(input: TrainLiveInput<'_>) -> TrainLive {
     let date = input.date;
     let mut live = TrainLive {
@@ -332,18 +339,17 @@ pub fn train_live(input: TrainLiveInput<'_>) -> TrainLive {
             .map(|t| normalize_tiploc(t).to_ascii_uppercase())
             .unwrap_or_default();
         let board = stop.board.as_ref();
-        let board_cancelled =
-            board.is_some_and(|b| b.is_cancelled) && stop.actual_departure.is_none();
+        let board_cancelled = board_cancelled(stop);
         let darwin = input.darwin.get(position).copied().flatten();
         let darwin_cancelled = darwin.is_some_and(|d| d.cancelled)
             && stop.actual_arrival.is_none()
             && stop.actual_departure.is_none();
+        let calls = stop.stop_status != StopStatus::Skipped && !darwin_cancelled;
         let delays = stop_delays(stop, darwin);
         live.darwin_fill.merge(delays.fill);
         let fact = StopFact {
-            served: stop.stop_status != StopStatus::Skipped
-                && !board_cancelled
-                && !darwin_cancelled,
+            can_board: calls && !board_cancelled,
+            can_alight: calls,
             dep_delay: delays.departure,
             arr_delay: delays.arrival,
             arr_actual: delays.arrival_actual,
@@ -369,6 +375,12 @@ pub fn train_live(input: TrainLiveInput<'_>) -> TrainLive {
 
     apply_reasons(&mut live, &call_minutes, input.status, input.reasons);
     live
+}
+
+/// Whether the fresh departure board row shows the train cancelled at `stop`
+/// and TRUST has not reported it leaving.
+fn board_cancelled(stop: &JourneyStop) -> bool {
+    stop.board.as_ref().is_some_and(|b| b.is_cancelled) && stop.actual_departure.is_none()
 }
 
 /// One call's delays, from [`stop_delays`].
@@ -563,7 +575,8 @@ impl TrainLive {
             .map(|&i| &self.facts[i])
     }
 
-    /// Whether the call booked at `arrival`/`departure` still happens. The
+    /// Whether a passenger can still board, and alight, at the call booked at
+    /// `arrival`/`departure`. The
     /// cut and new-origin minutes are the call's own booked minutes, so a
     /// call is compared by its earlier minute against a cut and by its later
     /// one against a new origin.
@@ -572,20 +585,19 @@ impl TrainLive {
         arrival: Option<u32>,
         departure: Option<u32>,
         fact: Option<&StopFact>,
-    ) -> bool {
-        if fact.is_some_and(|f| !f.served) {
-            return false;
-        }
+    ) -> (bool, bool) {
+        let known = fact.map_or((true, true), |f| (f.can_board, f.can_alight));
         let (Some(earliest), Some(latest)) = (arrival.or(departure), departure.or(arrival)) else {
-            return true;
+            return known;
         };
         if self.last_reported_min.is_some_and(|r| earliest <= r) {
             // Already reached: history, not a plan.
-            return true;
+            return known;
         }
-        !(self.whole_cancelled
+        let withdrawn = self.whole_cancelled
             || self.last_served_min.is_some_and(|cut| earliest > cut)
-            || self.first_served_min.is_some_and(|origin| latest < origin))
+            || self.first_served_min.is_some_and(|origin| latest < origin);
+        if withdrawn { (false, false) } else { known }
     }
 
     /// Whether anything in this profile is known at all (a delay, a
@@ -596,7 +608,11 @@ impl TrainLive {
             || self.first_served_min.is_some()
             || self.last_reported_min.is_some()
             || self.facts.iter().any(|f| {
-                !f.served || f.dep_delay.is_some() || f.arr_delay.is_some() || f.delayed_unknown
+                !f.can_board
+                    || !f.can_alight
+                    || f.dep_delay.is_some()
+                    || f.arr_delay.is_some()
+                    || f.delayed_unknown
             })
     }
 }
@@ -630,7 +646,10 @@ pub struct ChainPoint {
     /// `arr_delay` is a reported actual for this very call, not a forecast
     /// or a delay carried forward from an earlier one.
     pub arr_actual: bool,
-    pub served: bool,
+    /// A passenger can still leave from here, and still get here (see
+    /// [`StopFact::can_board`] and [`StopFact::can_alight`]).
+    pub boards: bool,
+    pub alights: bool,
     /// The call's direction flags, carried from the connections (see
     /// `schedule_query::Connection::can_board`/`can_alight`), so a
     /// replacement connection keeps them.
@@ -735,8 +754,10 @@ pub fn evaluate_chain(chain: &[&Connection], live: &TrainLive) -> Vec<ChainPoint
                 floor = t;
                 t
             });
+            let (boards, alights) = live.served(work_arr, work_dep, fact);
             ChainPoint {
-                served: live.served(work_arr, work_dep, fact),
+                boards,
+                alights,
                 tiploc,
                 sched_arr,
                 sched_dep,
@@ -755,16 +776,18 @@ pub fn evaluate_chain(chain: &[&Connection], live: &TrainLive) -> Vec<ChainPoint
 }
 
 /// The connections `points` leave in the graph: one between each pair of
-/// consecutive served calls, at live times. `None` when that is exactly the
-/// timetable (nothing to replace).
+/// consecutive calls the train still makes, at live times; one it reaches
+/// but nobody can leave from (or the reverse) keeps its connections, not
+/// boardable (or alightable) there. `None` when that is exactly the timetable
+/// (nothing to replace).
 pub fn adjusted_connections(uid: &str, points: &[ChainPoint]) -> Option<Vec<Connection>> {
     let unchanged = points
         .iter()
-        .all(|p| p.served && p.live_arr == p.sched_arr && p.live_dep == p.sched_dep);
+        .all(|p| p.boards && p.alights && p.live_arr == p.sched_arr && p.live_dep == p.sched_dep);
     if unchanged {
         return None;
     }
-    let served: Vec<&ChainPoint> = points.iter().filter(|p| p.served).collect();
+    let served: Vec<&ChainPoint> = points.iter().filter(|p| p.boards || p.alights).collect();
     Some(
         served
             .windows(2)
@@ -779,8 +802,8 @@ pub fn adjusted_connections(uid: &str, points: &[ChainPoint]) -> Option<Vec<Conn
                     arrival_min: to.live_arr?,
                     working_departure_min: from.work_dep?,
                     working_arrival_min: to.work_arr?,
-                    can_board: from.can_board,
-                    can_alight: to.can_alight,
+                    can_board: from.can_board && from.boards,
+                    can_alight: to.can_alight && to.alights,
                 })
             })
             .collect(),
@@ -927,7 +950,8 @@ pub fn snapshot_train_live(
             };
             let index = live.facts.len();
             live.facts.push(StopFact {
-                served: true,
+                can_board: true,
+                can_alight: true,
                 dep_delay: shift(call.sched_dep, call.work_dep),
                 arr_delay: shift(call.sched_arr, call.work_arr),
                 ..StopFact::default()
@@ -1339,7 +1363,7 @@ pub fn seed_became_catchable(
         };
         let refs: Vec<&Connection> = chain.iter().collect();
         evaluate_chain(&refs, live).iter().any(|p| {
-            p.served
+            p.boards
                 && origins.contains(normalize_tiploc(&p.tiploc))
                 && p.sched_dep.is_some_and(|d| d < depart_after_min)
                 && p.live_dep.is_some_and(|d| d >= depart_after_min)
@@ -1558,7 +1582,7 @@ pub fn annotate(segments: &mut [SegmentResult], ctx: &LiveContext<'_>) {
                                 return None;
                             }
                             let fact = train_live.fact(&board.tiploc, [board.work_dep, None]);
-                            let cancelled = !board.served || !alight.served;
+                            let cancelled = !board.boards || !alight.alights;
                             let (reason, reason_source) = if cancelled {
                                 match fact.and_then(|f| f.cancel_reason.clone()) {
                                     Some(text) => (Some(text), Some("darwin")),
@@ -1765,35 +1789,69 @@ fn add_trains_without_rows(trains: &mut Vec<TrainRow>, uids: &[String]) -> HashS
     added
 }
 
-/// One read of the Push Port's locations for every train that has stops.
-/// Best effort: a failed read is logged and the plan is annotated from TRUST
-/// and boards only.
+/// One read of the Push Port's locations for every train that has stops and
+/// that `darwin` reads.
+/// Best effort: a failed read is logged and gives `None`, which is not "no
+/// record" (see [`darwin_stops`]).
 async fn darwin_calls_for(
     pool: &PgPool,
     date: NaiveDate,
     trains: &[TrainRow],
     built: &[anyhow::Result<Option<Vec<JourneyStop>>>],
-) -> HashMap<String, crate::data::trip_plan_darwin::TrainCalls> {
+    darwin: DarwinUse,
+) -> Option<HashMap<String, crate::data::trip_plan_darwin::TrainCalls>> {
     let with_stops: Vec<&str> = trains
         .iter()
         .zip(built)
-        .filter(|(_, stops)| matches!(stops, Ok(Some(_))))
+        .filter(|(_, stops)| matches!(stops, Ok(Some(stops)) if darwin.reads(stops)))
         .map(|(train, _)| train.train_uid.as_str())
         .collect();
     match crate::data::trip_plan_darwin::fetch_calls(pool, date, &with_stops).await {
-        Ok(calls) => calls,
+        Ok(calls) => Some(calls),
         Err(err) => {
             tracing::warn!(error = ?err, "trip plan live: Darwin read failed; using TRUST and boards only");
-            HashMap::new()
+            None
         }
     }
+}
+
+/// What the Push Port says of each of train `uid`'s `stops`, as `darwin` uses
+/// it, from [`darwin_calls_for`]'s `calls`. Where that read failed there is
+/// nothing to say whether the train still arrives where a departure board
+/// shows it cancelled, so the board counts for alighting too: otherwise one
+/// failed read would end a real break as recovered, and the next would open
+/// it again.
+fn darwin_stops(
+    darwin: DarwinUse,
+    uid: &str,
+    stops: &[JourneyStop],
+    calls: Option<&HashMap<String, crate::data::trip_plan_darwin::TrainCalls>>,
+) -> Vec<Option<StopDarwin>> {
+    let Some(calls) = calls else {
+        return stops
+            .iter()
+            .map(|stop| {
+                board_cancelled(stop).then(|| StopDarwin {
+                    cancelled: true,
+                    ..StopDarwin::default()
+                })
+            })
+            .collect();
+    };
+    calls
+        .get(uid)
+        .map(|calls| darwin.resolve(stops, calls))
+        .unwrap_or_default()
 }
 
 /// How [`read_train_lives`] uses the Darwin Push Port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DarwinUse {
     Off,
-    /// Its times only.
+    /// Only whether it agrees with a departure board that shows a call
+    /// cancelled: whether the train still arrives there.
+    BoardCancellations,
+    /// Its times, and as [`Self::BoardCancellations`].
     Times,
     /// Its times, and the calls it has cancelled.
     TimesAndCancellations,
@@ -1808,19 +1866,40 @@ impl DarwinUse {
         calls: &crate::data::trip_plan_darwin::TrainCalls,
     ) -> Vec<Option<StopDarwin>> {
         let mut resolved = crate::data::trip_plan_darwin::resolve(stops, calls);
-        if self != Self::TimesAndCancellations {
-            for stop in resolved.iter_mut().flatten() {
-                stop.cancelled = false;
-            }
+        if self == Self::TimesAndCancellations {
+            return resolved;
+        }
+        for (stop, found) in stops.iter().zip(&mut resolved) {
+            let Some(found) = found else { continue };
+            let cancelled = found.cancelled && board_cancelled(stop);
+            *found = StopDarwin {
+                cancelled,
+                ..if self == Self::Times {
+                    *found
+                } else {
+                    StopDarwin::default()
+                }
+            };
         }
         resolved
+    }
+
+    /// Whether a train with these stops is read from the Push Port.
+    fn reads(self, stops: &[JourneyStop]) -> bool {
+        match self {
+            Self::Off => false,
+            Self::BoardCancellations => stops.iter().any(board_cancelled),
+            Self::Times | Self::TimesAndCancellations => true,
+        }
     }
 }
 
 /// Reads the live profile of every train in `uids` on `date`: one query for
 /// the `trains`/`train_current_state` rows, one for their calling points,
 /// one for `train_reasons`, then `build_journey_stops_batch`. A train with
-/// no `trains` row is absent. TRUST and boards only: journey feasibility
+/// no `trains` row is absent. TRUST and boards only, except that the Push
+/// Port is asked whether a train still arrives where a departure board shows
+/// it cancelled (unless `config.darwin_fill` is off): journey feasibility
 /// reads trains this way. Never writes.
 pub async fn fetch_train_lives(
     pool: &PgPool,
@@ -1829,16 +1908,22 @@ pub async fn fetch_train_lives(
     config: &LiveConfig,
     now: DateTime<Utc>,
 ) -> anyhow::Result<HashMap<String, TrainLive>> {
-    read_train_lives(pool, date, uids, config, now, DarwinUse::Off).await
+    let darwin = if config.darwin_fill {
+        DarwinUse::BoardCancellations
+    } else {
+        DarwinUse::Off
+    };
+    read_train_lives(pool, date, uids, config, now, darwin).await
 }
 
 /// [`fetch_train_lives`] with the Darwin Push Port's times: where TRUST has
 /// no data for a train (no state, or a stale one) or for a call, they fill
 /// in, by the rules in [`crate::data::trip_plan_darwin`]; one more query for
-/// the whole list. With `config.darwin_fill` off, exactly [`fetch_train_lives`]. A
-/// train with no `trains` row is kept when Darwin gave it something. For
-/// journey feasibility: a call Darwin has cancelled only gives no times, as a
-/// profile that no longer serves it would open a journey break.
+/// the whole list. With `config.darwin_fill` off, exactly
+/// [`fetch_train_lives`]. A train with no `trains` row is kept when Darwin
+/// gave it something. For journey feasibility: a call only Darwin has cancelled gives no times and
+/// nothing else, as a profile that no longer serves it would open a journey
+/// break.
 pub async fn fetch_train_lives_with_darwin(
     pool: &PgPool,
     date: NaiveDate,
@@ -1885,10 +1970,11 @@ async fn read_train_lives(
         return Ok(HashMap::new());
     }
     let mut trains = read_train_rows(pool, date, uids).await?;
-    let without_row = if darwin == DarwinUse::Off {
-        HashSet::new()
-    } else {
-        add_trains_without_rows(&mut trains, uids)
+    let without_row = match darwin {
+        DarwinUse::Off | DarwinUse::BoardCancellations => HashSet::new(),
+        DarwinUse::Times | DarwinUse::TimesAndCancellations => {
+            add_trains_without_rows(&mut trains, uids)
+        }
     };
     if trains.is_empty() {
         return Ok(HashMap::new());
@@ -1946,11 +2032,7 @@ async fn read_train_lives(
         })
         .collect();
     let built = crate::data::journey::build_journey_stops_batch(pool, &requests).await?;
-    let darwin_calls = if darwin == DarwinUse::Off {
-        HashMap::new()
-    } else {
-        darwin_calls_for(pool, date, &trains, &built).await
-    };
+    let darwin_calls = darwin_calls_for(pool, date, &trains, &built, darwin).await;
 
     let mut out = HashMap::new();
     for (train, stops) in trains.iter().zip(built) {
@@ -1962,10 +2044,7 @@ async fn read_train_lives(
                 continue;
             }
         };
-        let darwin_stops = darwin_calls
-            .get(&train.train_uid)
-            .map(|calls| darwin.resolve(&stops, calls))
-            .unwrap_or_default();
+        let darwin_stops = darwin_stops(darwin, &train.train_uid, &stops, darwin_calls.as_ref());
         let profile = train_live(TrainLiveInput {
             date,
             stops: &stops,
@@ -2096,7 +2175,7 @@ mod tests {
     #[test]
     fn a_whole_cancellation_withdraws_every_connection() {
         let live = profile(&stops(), Some("cancelled"), &[]);
-        assert!(evaluate(&live).iter().all(|p| !p.served));
+        assert!(evaluate(&live).iter().all(|p| !p.boards && !p.alights));
         assert_eq!(adjusted_connections("U1", &evaluate(&live)), Some(vec![]));
     }
 
@@ -2254,13 +2333,128 @@ mod tests {
     }
 
     #[test]
-    fn a_board_cancelled_call_is_not_served() {
+    fn a_board_cancelled_departure_cannot_be_boarded_but_the_train_may_still_arrive() {
         let mut stops = stops();
         stops[1].board = Some(board("Cancelled", None, true));
         let live = profile(&stops, None, &[]);
-        let points = evaluate(&live);
-        assert!(!points[1].served);
-        assert!(points[0].served && points[2].served);
+        let sides = |live: &TrainLive| -> Vec<(bool, bool)> {
+            evaluate(live)
+                .iter()
+                .map(|p| (p.boards, p.alights))
+                .collect()
+        };
+        let whole = (true, true);
+        assert_eq!(sides(&live), [whole, (false, true), whole, whole]);
+        assert_eq!(
+            adjusted_connections("U1", &evaluate(&live)),
+            Some(vec![
+                conn("U1", "A", "B", 480, 490),
+                Connection {
+                    can_board: false,
+                    ..conn("U1", "B", "C", 491, 500)
+                },
+                conn("U1", "C", "D", 501, 510),
+            ])
+        );
+
+        // TRUST reports the train arriving: still so.
+        stops[1].actual_arrival = Some(utc(490));
+        stops[1].last_event_type = Some("ARRIVAL".to_string());
+        stops[1].delay_minutes = Some(0);
+        let live = profile_with_darwin(&stops, &darwin_with_cancelled(&stops, &["B", "C", "D"]));
+        let gone = (false, false);
+        assert_eq!(sides(&live), [whole, (false, true), gone, gone]);
+    }
+
+    /// The train ends at B: the departure boards at B and C both show it
+    /// cancelled, and Darwin has cancelled C and D. Getting off at B works;
+    /// at C it does not. Darwin counts for a saved journey only where a board
+    /// agrees, and for a planned one always.
+    #[test]
+    fn where_a_train_ends_short_only_the_calls_after_it_cannot_be_reached() {
+        let mut stops = stops();
+        for index in [1, 2] {
+            stops[index].board = Some(board("Cancelled", None, true));
+        }
+        let calls = crate::data::trip_plan_darwin::test_support::train_calls(&[
+            ("A", "", "08:00", false),
+            ("B", "08:10", "08:11", false),
+            ("C", "08:20", "08:21", true),
+            ("D", "08:30", "", true),
+        ]);
+        for (darwin, reaches_d) in [
+            (DarwinUse::BoardCancellations, true),
+            (DarwinUse::Times, true),
+            (DarwinUse::TimesAndCancellations, false),
+        ] {
+            let live = profile_with_darwin(&stops, &darwin.resolve(&stops, &calls));
+            let alights: Vec<bool> = evaluate(&live).iter().map(|p| p.alights).collect();
+            assert_eq!(alights, [true, true, false, reaches_d], "{darwin:?}");
+            let boards: Vec<bool> = evaluate(&live).iter().map(|p| p.boards).collect();
+            assert_eq!(boards, [true, false, false, reaches_d], "{darwin:?}");
+
+            let (feasible, leg, invalidated) = annotated_leg(("A", "B"), (480, 490), live.clone());
+            assert!(!leg.expect("live data").cancelled, "{darwin:?}");
+            assert_eq!((feasible, invalidated), (Some(true), false), "{darwin:?}");
+            let (feasible, leg, _) = annotated_leg(("A", "C"), (480, 500), live);
+            assert!(leg.expect("live data").cancelled, "{darwin:?}");
+            assert_eq!(feasible, Some(false), "{darwin:?}");
+        }
+    }
+
+    /// A failed read is not "Darwin has no record": the board's cancellation
+    /// counts for alighting, so a real break is not ended by it. With no
+    /// record, it does not.
+    #[tokio::test]
+    async fn after_a_failed_push_port_read_a_cancelled_board_counts_for_alighting() {
+        // Nothing listens there: the read fails.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        let mut trains = Vec::new();
+        add_trains_without_rows(&mut trains, &["U1".to_string()]);
+        let mut stops = stops();
+        stops[2].board = Some(board("Cancelled", None, true));
+        let built = [Ok(Some(stops.clone()))];
+        let no_record = HashMap::new();
+        for darwin in [
+            DarwinUse::BoardCancellations,
+            DarwinUse::Times,
+            DarwinUse::TimesAndCancellations,
+        ] {
+            let failed = darwin_calls_for(&pool, date(), &trains, &built, darwin).await;
+            assert!(failed.is_none(), "{darwin:?}");
+            let alights = |stops: &[JourneyStop], calls| -> Vec<bool> {
+                let live = profile_with_darwin(stops, &darwin_stops(darwin, "U1", stops, calls));
+                evaluate(&live).iter().map(|p| p.alights).collect()
+            };
+            assert_eq!(
+                alights(&stops, failed.as_ref()),
+                [true, true, false, true],
+                "{darwin:?}"
+            );
+            assert_eq!(alights(&stops, Some(&no_record)), [true; 4], "{darwin:?}");
+            // TRUST has reported the train arriving there: it did.
+            let mut arrived = stops.clone();
+            arrived[2].actual_arrival = Some(utc(500));
+            assert_eq!(alights(&arrived, failed.as_ref()), [true; 4], "{darwin:?}");
+        }
+        // Switched off, nothing is read, so nothing fails.
+        let off = darwin_calls_for(&pool, date(), &trains, &built, DarwinUse::Off).await;
+        assert!(off.is_some_and(|calls| calls.is_empty()));
+    }
+
+    #[test]
+    fn only_a_board_cancelled_train_is_read_from_the_push_port_for_a_saved_journey() {
+        let mut stops = stops();
+        assert!(!DarwinUse::BoardCancellations.reads(&stops));
+        stops[1].board = Some(board("Cancelled", None, true));
+        assert!(DarwinUse::BoardCancellations.reads(&stops));
+        assert!(!DarwinUse::Off.reads(&stops));
+        // Left since: the board row is out of date.
+        stops[1].actual_departure = Some(utc(491));
+        assert!(!DarwinUse::BoardCancellations.reads(&stops));
     }
 
     /// A -> B on U1 (08:00-08:10), change at B (default 5 minutes), B -> C on
@@ -2572,7 +2766,7 @@ mod tests {
         let live = snapshot_train_live(date(), &refs, &cut, &config, utc(475));
         let points = evaluate_chain(&refs, &live);
         assert_eq!(
-            points.iter().map(|p| p.served).collect::<Vec<_>>(),
+            points.iter().map(|p| p.alights).collect::<Vec<_>>(),
             [true, true, true, false]
         );
     }
@@ -3468,7 +3662,7 @@ mod tests {
         let points = evaluate(&live);
         assert_eq!(points[2].arr_delay, Some(3));
         assert_eq!(
-            points.iter().map(|p| p.served).collect::<Vec<_>>(),
+            points.iter().map(|p| p.alights).collect::<Vec<_>>(),
             [true, true, true, false]
         );
     }
@@ -4208,7 +4402,7 @@ mod darwin_read_tests {
                 let live = plan.get(uid).expect("a profile from Darwin alone");
                 let served: Vec<bool> = evaluate_chain(&chain, live)
                     .iter()
-                    .map(|p| p.served)
+                    .map(|p| p.alights)
                     .collect();
                 assert_eq!(served, [true, false]);
             } else {
