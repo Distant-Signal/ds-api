@@ -14,7 +14,9 @@ The shared crates come from
 tag (`Cargo.toml`, `[workspace.dependencies]`; `scripts/check-core-pin.py`).
 The schema, migrations, grants, Redis ACL and line catalogue are ds-core's:
 a change that needs a migration or a grant starts there, ships in a ds-core
-release, then comes here as a tag bump. To build against a local ds-core
+release, then comes here as a tag bump. The bump pull request also moves
+`MIGRATE` in `scripts/compare-api-images.py` to that release's `ds-migrate`
+image, by digest (a unit test fails until it does). To build against a local ds-core
 checkout, pass a `--config 'patch...'` per crate (README.md, "ds-core");
 never commit it. The chart that deploys this repository's images is
 [ds-deploy](https://github.com/Distant-Signal/ds-deploy)'s, and the
@@ -77,6 +79,7 @@ uv sync --locked --group lint
 uv run --no-sync python ../ci/scripts/lint-scripts.py   # shellcheck, shfmt, ruff, mypy, actionlint, hadolint... (--fix: shfmt, ruff)
 uv run --no-sync python -m unittest discover -s scripts/tests -v
 python3 ../ci/scripts/gen-rust-dockerfiles.py --check   # docker/*.Dockerfile vs docker/services.toml (rewrite without --check)
+python3 scripts/compare-api-images.py OLD NEW --seed SEED   # both images answer alike. For a change that must not alter answers (chrono to jiff): run compare-images.yml by hand after it merges, on the images just before and after, and link the run in the deploy request
 python3 scripts/check-core-pin.py            # every ds-core crate on one tag
 python3 scripts/release-order.py labels      # the image version labels
 ```
