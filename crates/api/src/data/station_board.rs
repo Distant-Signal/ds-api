@@ -251,7 +251,9 @@ impl ResolvedPlatform {
         }
     }
 
-    fn without(status: BoardPlatformStatus) -> Self {
+    /// No platform, and why.
+    #[must_use]
+    pub fn without(status: BoardPlatformStatus) -> Self {
         Self {
             platform: None,
             status,

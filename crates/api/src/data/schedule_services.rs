@@ -61,11 +61,18 @@ impl ServiceMode {
     /// Parses [`Self::as_db_str`]; anything else (there is a CHECK
     /// constraint, so nothing should be) reads as a train.
     pub fn from_db_str(value: &str) -> Self {
+        Self::known_from_db_str(value).unwrap_or(Self::Train)
+    }
+
+    /// Parses [`Self::as_db_str`]; `None` for anything else, for a reader
+    /// that tells unknown from a train.
+    pub fn known_from_db_str(value: &str) -> Option<Self> {
         match value {
-            "replacement_bus" => Self::ReplacementBus,
-            "bus" => Self::Bus,
-            "ferry" => Self::Ferry,
-            _ => Self::Train,
+            "train" => Some(Self::Train),
+            "replacement_bus" => Some(Self::ReplacementBus),
+            "bus" => Some(Self::Bus),
+            "ferry" => Some(Self::Ferry),
+            _ => None,
         }
     }
 
@@ -75,6 +82,18 @@ impl ServiceMode {
     /// cannot be told from a `BBR` replacement one; it reads as a bus.
     pub fn from_train_status(train_status: Option<char>) -> Self {
         Self::from(schedule_query::service_mode(train_status, None))
+    }
+
+    /// Classifies from the headcode alone, for a service whose mode could
+    /// not be read: the timetable gives every bus `0B00` and every ferry
+    /// `0S00`, and no train either. A replacement bus reads as a bus.
+    /// `None` for any other headcode: probably a train, but not known.
+    pub fn from_headcode(headcode: Option<&str>) -> Option<Self> {
+        match headcode {
+            Some("0B00") => Some(Self::Bus),
+            Some("0S00") => Some(Self::Ferry),
+            _ => None,
+        }
     }
 
     /// Whether TRUST reports this service live. Only a train.
@@ -393,6 +412,33 @@ pub async fn all_modes_for_date(
     Ok(rows
         .into_iter()
         .map(|(uid, mode)| (uid, ServiceMode::from_db_str(&mode)))
+        .collect())
+}
+
+/// The [`ServiceMode`] of every pair that has one, trains included: unlike
+/// [`modes_for_pairs`], a pair absent from the map is of UNKNOWN mode (no
+/// row, or a word this build does not know), not a train.
+pub async fn known_modes_for_pairs(
+    pool: &PgPool,
+    pairs: &[(String, NaiveDate)],
+) -> Result<HashMap<(String, NaiveDate), ServiceMode>> {
+    if pairs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let uids: Vec<&str> = pairs.iter().map(|(uid, _)| uid.as_str()).collect();
+    let dates: Vec<NaiveDate> = pairs.iter().map(|(_, date)| *date).collect();
+    let rows: Vec<(String, NaiveDate, String)> = sqlx::query_as(
+        "SELECT s.uid, s.service_date, s.mode \
+         FROM UNNEST($1::text[], $2::date[]) AS p(uid, service_date) \
+         JOIN schedule_services s ON s.uid = p.uid AND s.service_date = p.service_date",
+    )
+    .bind(&uids)
+    .bind(&dates)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(uid, date, mode)| Some(((uid, date), ServiceMode::known_from_db_str(&mode)?)))
         .collect())
 }
 

@@ -3,6 +3,18 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-24: station board rows say what they are (DS-1015)
+
+Two new fields on every row of `GET /public/stations/{crs}/board`, departures
+and arrivals: `serviceMode` (`train`, `replacementBus`, `bus` or `ferry`) and
+`liveTracking` (`false` for anything but a train), as on the train search.
+Unlike there, **both are left out when what the service is is unknown** (its
+mode is not published yet or could not be read): do not read that as a train.
+Where the mode is unknown, headcode `0B00` still gives `bus` (a replacement bus
+then reads as `bus` too) and `0S00` gives `ferry`.
+A row of unknown mode keeps its platform. A bus or ferry no longer shows one:
+`platform` is `null` and `platformStatus` `none`.
+
 ## 2026-12-24: the station board keeps late trains (DS-1015)
 
 One new field and a change of meaning. On `GET /public/stations/{crs}/board`,
