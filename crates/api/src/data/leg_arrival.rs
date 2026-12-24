@@ -59,14 +59,25 @@
 //! train leg the same way, through [`judge_legs`], so a member whose leg
 //! ends before the train does is not shown the delay at the pin.
 //!
+//! **A train that calls twice** at the leg's origin or destination is judged
+//! at the leg's own calls (`leg_visit`): the evidence, the arrival time and
+//! the delay are that one call's ([`read_legs`]), and a leg whose call the
+//! train did not make has not arrived, with no delay. An arrival already
+//! recorded for the leg stands: it is not taken back. An outcome recorded as
+//! not known is no arrival while the call can still be read. A recorded
+//! cancellation with a delay still needs the evidence, at the leg's own call:
+//! old rows hold a delay measured on the wrong call. The evidence rule above,
+//! which only knows the station, stands when the train's timetable is not held.
+//!
 //! Each leg is judged on its own ends: two legs on one subscription do not
 //! share an answer. A leg with no destination at all keeps the delay the
 //! tracked train state was built with.
 //!
 //! Known limits: with no reported origin departure, and a leg not boarding
 //! at the subscription's origin, nothing bounds the boarding below; and a
-//! station the train visits twice uses the first origin departure, so an
-//! earlier visit's report can count; and a leg whose evidence is a
+//! station the train visits twice, with no timetable held, uses the first
+//! origin departure and the latest arrival, so another visit's report can
+//! count; and a leg whose evidence is a
 //! DEPARTURE takes the latest ARRIVAL at the destination first, which on a
 //! route that visits the destination before the origin (a lasso) may be one
 //! made before boarding (theoretical).
@@ -77,6 +88,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 use crate::data::journeys::JourneyLegWithNamesRow;
+use crate::data::leg_visit::{ChosenCalls, LegVisit};
 use crate::data::stop_delay::{DelayBasis, StopDelay, StopDelayTarget};
 use crate::data::train_tracking::TrackedTrainState;
 
@@ -89,6 +101,9 @@ pub struct LegArrival {
     pub delay: Option<StopDelay>,
     pub arrived: bool,
     pub arrived_at: Option<DateTime<Utc>>,
+    /// The leg's own calls, on a train that calls twice at either end, for
+    /// the page to time its connections at.
+    pub calls: Option<ChosenCalls>,
 }
 
 /// A leg's recorded outcome, as `leg_outcomes` writes it.
@@ -142,20 +157,31 @@ struct Facts {
     /// `leg_outcomes::decide`'s `stale`). Not merely "before today": an
     /// overnight train is still running.
     settled: bool,
+    /// The leg's own call, when it was chosen (`leg_visit`): the evidence
+    /// above is then about that call alone.
+    visit: Option<LegVisit>,
 }
 
 /// The pure decision.
 fn decide(facts: Facts) -> LegArrival {
     let at = facts.evidence.and_then(Evidence::at);
+    let calls = facts.visit.and_then(|visit| visit.chosen);
     if let Some(outcome) = facts.outcome.filter(Outcome::arrived) {
         // A recorded cancellation is an arrival only with evidence that the
         // train reached the destination; any other record needs that
         // evidence, or a finished train, or settled data.
-        let trusted = if outcome.final_train_cancelled == Some(true) {
-            facts.evidence.is_some()
-        } else {
-            facts.evidence.is_some() || facts.train_completed || facts.settled
-        };
+        // On a train that calls twice any other record stands without: it may
+        // have been made on a report since given to another call, and an
+        // arrival once saved is not taken back. One that says nothing is known
+        // is no arrival while the call can still be read and shows no report.
+        let known = outcome.final_arrival_delay_minutes.is_some()
+            || outcome.final_train_cancelled.is_some();
+        let trusted = facts.evidence.is_some()
+            || (outcome.final_train_cancelled != Some(true)
+                && match facts.visit {
+                    Some(_) => known,
+                    None => facts.train_completed || facts.settled,
+                });
         if trusted {
             // With evidence the measured delay at the stop is the current
             // truth (a record made on an earlier report may differ); the
@@ -176,6 +202,7 @@ fn decide(facts: Facts) -> LegArrival {
                 delay: measured.or(recorded),
                 arrived: true,
                 arrived_at: at,
+                calls,
             };
         }
     }
@@ -185,6 +212,14 @@ fn decide(facts: Facts) -> LegArrival {
             delay: facts.stop_delay.filter(|delay| !delay.provisional),
             arrived: true,
             arrived_at: at,
+            calls,
+        };
+    }
+    if facts.visit.is_some_and(|visit| visit.missed) {
+        return LegArrival {
+            retargeted: true,
+            calls,
+            ..LegArrival::default()
         };
     }
     // Not arrived: never a measured delay without the evidence.
@@ -201,6 +236,7 @@ fn decide(facts: Facts) -> LegArrival {
         delay,
         arrived: false,
         arrived_at: None,
+        calls,
     }
 }
 
@@ -230,6 +266,7 @@ pub(crate) fn judge(
     working_delay: Option<i32>,
     train_completed: bool,
     settled: bool,
+    visit: Option<LegVisit>,
 ) -> LegArrival {
     decide(Facts {
         outcome: recorded.map(|(delay, cancelled)| Outcome {
@@ -243,6 +280,7 @@ pub(crate) fn judge(
         working_delay,
         train_completed,
         settled,
+        visit,
     })
 }
 
@@ -304,9 +342,9 @@ pub async fn for_legs<S: std::hash::BuildHasher>(
 }
 
 /// [`decide`] for each input, in order; a `None` input, or one with no
-/// destination, is left at the default (not retargeted). Three batched
-/// reads for the whole slice (outcomes, evidence, stop delays), however
-/// many legs.
+/// destination, is left at the default (not retargeted). A few batched
+/// reads for the whole slice (outcomes, then [`read_legs`]), however many
+/// legs.
 pub(crate) async fn judge_legs(
     pool: &PgPool,
     inputs: &[Option<LegInput>],
@@ -358,6 +396,7 @@ pub(crate) async fn judge_legs(
         .iter()
         .map(|(_, input, target)| {
             EvidenceQuery::for_pin(
+                Some(input.leg_id),
                 target.trains_id,
                 target.stop_crs.as_deref().unwrap_or_default(),
                 input.origin.as_deref(),
@@ -366,23 +405,26 @@ pub(crate) async fn judge_legs(
             )
         })
         .collect();
-    let evidence = read_evidence_for(pool, &queries).await?;
     let plain: Vec<StopDelayTarget> = live.iter().map(|(.., t)| (*t).clone()).collect();
-    let delays = crate::data::stop_delay::stop_delays(pool, &plain).await?;
+    let readings = read_legs(pool, &queries, &plain).await?;
 
     let mut live_position: HashMap<usize, usize> = HashMap::new();
     for (position, (index, ..)) in live.iter().enumerate() {
         live_position.insert(*index, position);
     }
     for (index, input, target) in candidates {
-        let position = live_position.get(&index).copied();
+        let reading = live_position
+            .get(&index)
+            .and_then(|&position| readings.get(position).copied())
+            .unwrap_or_default();
         let facts = Facts {
             outcome: outcomes.get(&input.leg_id).copied(),
-            evidence: position.and_then(|p| evidence.get(&p).copied()),
-            stop_delay: position.and_then(|p| delays.get(p).copied().flatten()),
+            evidence: reading.evidence,
+            stop_delay: reading.delay,
             working_delay: target.as_ref().and_then(|t| t.working_delay_minutes),
             train_completed: input.train_completed,
             settled: settled(target.is_none(), input.leg_service_date),
+            visit: reading.visit,
         };
         // A leg whose train row is gone is only served a recorded outcome.
         if target.is_none() && !facts.outcome.is_some_and(|o| o.arrived()) {
@@ -393,10 +435,52 @@ pub(crate) async fn judge_legs(
     Ok(result)
 }
 
-/// One leg's question to [`read_evidence_for`]: the sweep
-/// (`leg_outcomes`) and the journey page ask it the same way.
+/// What was read about one leg at its destination.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LegReading {
+    pub evidence: Option<Evidence>,
+    /// The delay there, measured or forecast, whatever the evidence.
+    pub delay: Option<StopDelay>,
+    /// The leg's own calls, on a train that calls twice at either end; the
+    /// other two fields are then this one's.
+    pub visit: Option<LegVisit>,
+}
+
+/// Each leg's [`LegReading`], in order: the one read behind the journey
+/// page, the group rows, Delay Repay, the reliability page and the recorded
+/// outcomes. `targets` are the same legs' delay targets.
+pub(crate) async fn read_legs(
+    pool: &PgPool,
+    queries: &[EvidenceQuery],
+    targets: &[StopDelayTarget],
+) -> anyhow::Result<Vec<LegReading>> {
+    let evidence = read_evidence_for(pool, queries).await?;
+    let delays = crate::data::stop_delay::stop_delays(pool, targets).await?;
+    let visits = crate::data::leg_visit::read(pool, queries, targets).await?;
+    Ok(delays
+        .into_iter()
+        .zip(visits)
+        .enumerate()
+        .map(|(position, (delay, visit))| match visit {
+            Some(own) => LegReading {
+                evidence: own.evidence,
+                delay: own.delay,
+                visit,
+            },
+            None => LegReading {
+                evidence: evidence.get(&position).copied(),
+                delay,
+                visit,
+            },
+        })
+        .collect())
+}
+
+/// One leg's question to [`read_legs`], asked the same way by every caller.
 #[derive(Debug, Clone)]
 pub(crate) struct EvidenceQuery {
+    /// The leg, for its departure window (`leg_visit`), when there is one.
+    pub leg_id: Option<i64>,
     pub trains_id: i64,
     /// The leg's destination, upper case.
     pub destination: String,
@@ -413,12 +497,14 @@ impl EvidenceQuery {
     /// (`journey_tickets::leg_delay_repays`): `destination` is where the
     /// delay is measured, `leg_origin` where the passenger boards.
     pub(crate) fn for_leg(
+        leg_id: i64,
         trains_id: i64,
         destination: &str,
         leg_origin: Option<&str>,
         state: &TrackedTrainState,
     ) -> Self {
         Self::for_pin(
+            Some(leg_id),
             trains_id,
             destination,
             leg_origin,
@@ -431,6 +517,7 @@ impl EvidenceQuery {
     /// scheduled departure, each read as `COALESCE(pin, the train's)`), for
     /// a caller with no `TrackedTrainState`: `GET /Journeys/reliability`.
     pub(crate) fn for_pin(
+        leg_id: Option<i64>,
         trains_id: i64,
         destination: &str,
         leg_origin: Option<&str>,
@@ -442,6 +529,7 @@ impl EvidenceQuery {
             _ => false,
         };
         Self {
+            leg_id,
             trains_id,
             destination: destination.to_string(),
             origin: leg_origin.map(|crs| crs.trim().to_uppercase()),
@@ -454,7 +542,8 @@ impl EvidenceQuery {
     }
 }
 
-/// The evidence of arrival for each query, keyed by its position. One
+/// The evidence of arrival for each query, keyed by its position, by station
+/// alone: [`read_legs`] sets it aside for a leg with its own calls. One
 /// indexed lookup per leg.
 pub(crate) async fn read_evidence_for(
     pool: &PgPool,
@@ -545,6 +634,90 @@ mod tests {
         assert!(got.retargeted && !got.arrived);
         assert_eq!(got.delay, Some(delay(50, true)));
         assert_eq!(got.arrived_at, None);
+    }
+
+    #[test]
+    fn a_leg_whose_own_call_was_missed_has_not_arrived_unless_recorded_so() {
+        let call = |missed| {
+            Some(LegVisit {
+                evidence: None,
+                delay: None,
+                reported_beyond: true,
+                missed,
+                due: None,
+                ordinal: 0,
+                chosen: None,
+                boarding: None,
+            })
+        };
+        let missed = Facts {
+            stop_delay: Some(delay(3, true)),
+            working_delay: Some(3),
+            visit: call(true),
+            ..Facts::default()
+        };
+        let got = decide(missed);
+        assert!(got.retargeted && !got.arrived);
+        assert_eq!((got.delay, got.arrived_at), (None, None));
+        // An arrival saved before the rule, on the train's other call, is
+        // kept with its delay, whether or not the call is now known missed,
+        // and while the train still runs.
+        for missed_now in [true, false] {
+            let got = decide(Facts {
+                outcome: Some(recorded(Some(7), false)),
+                visit: call(missed_now),
+                ..missed
+            });
+            assert!(got.arrived, "{missed_now}");
+            let recorded_delay = StopDelay {
+                basis: DelayBasis::Public,
+                ..delay(7, false)
+            };
+            assert_eq!(got.delay, Some(recorded_delay));
+            assert_eq!(got.arrived_at, None);
+        }
+        // One saved as not known is not an arrival while the call is held,
+        // however old; once it is pruned nothing tells it apart.
+        let unknown = Facts {
+            outcome: Some(Outcome {
+                final_train_cancelled: None,
+                ..recorded(None, false)
+            }),
+            visit: call(false),
+            train_completed: true,
+            settled: true,
+            ..missed
+        };
+        assert!(!decide(unknown).arrived);
+        let pruned = decide(Facts {
+            visit: None,
+            stop_delay: None,
+            working_delay: None,
+            ..unknown
+        });
+        assert!(pruned.arrived);
+        assert_eq!((pruned.delay, pruned.arrived_at), (None, None));
+        // A recorded cancellation, with no delay or with one that may be the
+        // other call's, is an arrival only on the evidence at this call.
+        for (minutes, missed_now) in [(None, true), (Some(7), true), (Some(7), false)] {
+            let cancelled = Facts {
+                outcome: Some(recorded(minutes, true)),
+                visit: call(missed_now),
+                train_completed: true,
+                settled: true,
+                ..missed
+            };
+            assert!(!decide(cancelled).arrived, "{minutes:?} {missed_now}");
+        }
+        let reported = decide(Facts {
+            outcome: Some(recorded(Some(7), true)),
+            evidence: Some(Evidence::Arrival(at(14))),
+            stop_delay: Some(delay(2, false)),
+            visit: call(false),
+            ..Facts::default()
+        });
+        assert!(reported.arrived);
+        assert_eq!(reported.delay, Some(delay(2, false)));
     }
 
     #[test]

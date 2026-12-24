@@ -6,7 +6,7 @@
 //! CRS:
 //! - whether the train ARRIVED (or, at a station that reports only that,
 //!   DEPARTED) there: the evidence of arrival the journey page and the
-//!   sweep use (`leg_arrival::read_evidence_for`, given in
+//!   sweep use (`leg_arrival::read_legs`, given in
 //!   [`OutcomeTarget::evidence`]), which counts only a report made after
 //!   the passenger boarded. A report before boarding, such as a circle
 //!   train's own departure from the station it started at, is neither;
@@ -28,6 +28,7 @@ use sqlx::PgPool;
 
 use crate::data::delay_repay_rules::{CancelPosition, Outcome, OutcomeFacts, classify_outcome};
 use crate::data::leg_arrival::Evidence;
+use crate::data::leg_visit::LegVisit;
 
 /// One train and the ticket destination on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +41,9 @@ pub struct OutcomeTarget {
     /// The evidence the train got there (`leg_arrival`): an arrival is
     /// `arrived`, a departure alone `departed`, none neither.
     pub(crate) evidence: Option<Evidence>,
+    /// The leg's own call there, on a train that calls twice at either end:
+    /// what was passed, skipped or reported beyond is then about that call.
+    pub(crate) visit: Option<LegVisit>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -55,23 +59,26 @@ struct FactsRow {
 }
 
 impl FactsRow {
-    fn facts(&self, evidence: Option<Evidence>) -> OutcomeFacts {
+    fn facts(&self, evidence: Option<Evidence>, visit: Option<LegVisit>) -> OutcomeFacts {
         let cancelled = (self.status.as_deref() == Some("cancelled"))
             .then(|| cancel_position(self.canx_type.as_deref(), self.canx_seq, self.first_seq));
         OutcomeFacts {
             arrived: matches!(evidence, Some(Evidence::Arrival(_))),
             departed: matches!(evidence, Some(Evidence::Departure)),
-            passed: self.passed,
-            darwin_skipped: self.darwin_skipped,
-            reported_beyond: self.reported_beyond,
+            // A call the train did not make is one it ran through.
+            passed: visit.map_or(self.passed, |visit| visit.missed),
+            // The train's skipped stations name no call: `missed` has weighed
+            // them.
+            darwin_skipped: visit.is_none() && self.darwin_skipped,
+            reported_beyond: visit.map_or(self.reported_beyond, |visit| visit.reported_beyond),
             cancelled,
         }
     }
 }
 
 /// Where a `0002` applies: an `EN ROUTE` cancellation from the call at
-/// `canx_seq`, against the destination's first call at `first_seq`; any
-/// other type is the whole train.
+/// `canx_seq`, against the destination's call at `first_seq` (the leg's own,
+/// else the first); any other type is the whole train.
 fn cancel_position(
     canx_type: Option<&str>,
     canx_seq: Option<i32>,
@@ -104,12 +111,18 @@ pub async fn outcomes(
         .iter()
         .map(|t| t.destination_crs.trim().to_uppercase())
         .collect();
+    // Which of the train's calls at the station is the leg's own, from 0;
+    // -1 for a train that calls once at each end.
+    let ordinals: Vec<i32> = targets
+        .iter()
+        .map(|t| t.visit.map_or(-1, |visit| visit.ordinal))
+        .collect();
     let rows: Vec<FactsRow> = sqlx::query_as(
         "WITH k AS ( \
-             SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::date[], $4::text[]) \
-                 WITH ORDINALITY AS k(trains_id, uid, service_date, crs, ord) \
+             SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::date[], $4::text[], $6::int[]) \
+                 WITH ORDINALITY AS k(trains_id, uid, service_date, crs, ordinal, ord) \
          ), calls AS ( \
-             SELECT k.ord, c.seq::int AS seq, x.crs \
+             SELECT k.ord, c.seq::int AS seq, x.crs, c.working_pass IS NULL AS stops \
              FROM k \
              JOIN schedule_calling_points_full c \
                ON c.service_date = k.service_date AND c.uid = k.uid \
@@ -126,10 +139,15 @@ pub async fn outcomes(
                  ) m ORDER BY m.priority LIMIT 1 \
              ) x ON TRUE \
          ), dest AS ( \
-             SELECT calls.ord, MIN(calls.seq) AS first_seq, MAX(calls.seq) AS last_seq \
+             SELECT calls.ord, \
+                 COALESCE( \
+                     (ARRAY_AGG(calls.seq ORDER BY calls.seq) FILTER (WHERE calls.stops)) \
+                         [NULLIF(k.ordinal, -1) + 1], \
+                     MIN(calls.seq)) AS first_seq, \
+                 MAX(calls.seq) AS last_seq \
              FROM calls JOIN k ON k.ord = calls.ord \
              WHERE calls.crs = k.crs \
-             GROUP BY calls.ord \
+             GROUP BY calls.ord, k.ordinal \
          ) \
          SELECT k.ord, \
              EXISTS (SELECT 1 FROM train_movement_events e \
@@ -161,13 +179,14 @@ pub async fn outcomes(
     .bind(&dates)
     .bind(&crs)
     .bind(crate::data::corpus_crosswalk::fallback_enabled())
+    .bind(&ordinals)
     .fetch_all(pool)
     .await?;
     let mut out = vec![None; targets.len()];
     for row in rows {
         let index = usize::try_from(row.ord - 1)?;
         if let Some(slot) = out.get_mut(index) {
-            *slot = classify_outcome(row.facts(targets[index].evidence));
+            *slot = classify_outcome(row.facts(targets[index].evidence, targets[index].visit));
         }
     }
     Ok(out)
@@ -399,6 +418,7 @@ mod tests {
                 service_date: date,
                 destination_crs: "zzb".to_string(),
                 evidence: None,
+                visit: None,
             });
         }
 
@@ -411,6 +431,7 @@ mod tests {
         let queries: Vec<crate::data::leg_arrival::EvidenceQuery> = targets
             .iter()
             .map(|t| crate::data::leg_arrival::EvidenceQuery {
+                leg_id: None,
                 trains_id: t.trains_id,
                 destination: "ZZB".to_string(),
                 origin: None,

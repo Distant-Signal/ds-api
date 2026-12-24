@@ -704,6 +704,203 @@ async fn movement_events_for_trains(
     Ok(grouped)
 }
 
+/// A train's stops in order, with everything reported about its calls, for
+/// `leg_visit`: built as [`build_journey_stops_batch`] builds them, but with
+/// nothing overlaid.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TrainCalls {
+    pub stops: Vec<JourneyStop>,
+    /// The stops stored when the train was first tracked, when `stops` are
+    /// the published ones: what a time picked before a retiming refers to.
+    pub stored: Vec<JourneyStop>,
+    /// Oldest received first.
+    pub events: Vec<queries::MovementEventRow>,
+    /// Darwin's cancelled calls, captured when the train was pinned.
+    pub skipped_stations: Vec<String>,
+    /// The Push Port's calls (empty while darwin-relay is off).
+    pub darwin: Vec<ds_store::darwin::DarwinCall>,
+}
+
+#[derive(sqlx::FromRow)]
+struct TrainCallsRow {
+    id: i64,
+    train_uid: Option<String>,
+    service_date: NaiveDate,
+    calling_points: Option<serde_json::Value>,
+    skipped_stations: Option<Vec<String>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct FullCallRow {
+    uid: String,
+    service_date: NaiveDate,
+    #[sqlx(flatten)]
+    call: queries::ScheduleCallingPointFullRowForTrain,
+}
+
+/// Of these `(trains.id, CRS)` pairs, the trains that may call more than once
+/// at that station, by the published or the stored timetable. A cheap filter
+/// before the calls themselves are read: a TIPLOC counts for any station it
+/// is listed under, so it can only name too many.
+pub(crate) async fn trains_calling_twice(
+    pool: &PgPool,
+    ends: &[(i64, String)],
+) -> anyhow::Result<Vec<i64>> {
+    if ends.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (ids, crs): (Vec<i64>, Vec<String>) = ends.iter().cloned().unzip();
+    Ok(sqlx::query_scalar(
+        "WITH ends AS ( \
+             SELECT DISTINCT * FROM UNNEST($1::bigint[], $2::text[]) AS e(id, crs) \
+         ), codes AS MATERIALIZED ( \
+             SELECT DISTINCT UPPER(m.crs) AS crs, m.tiploc FROM ( \
+                 SELECT crs, tiploc FROM tiploc_crs \
+                 UNION ALL SELECT crs, tiploc FROM stanox_crs \
+                 UNION ALL SELECT crs, tiploc FROM corpus_tiploc_crs WHERE $3 \
+             ) m WHERE UPPER(m.crs) = ANY($2) \
+         ) \
+         SELECT DISTINCT t.id FROM ends e JOIN trains t ON t.id = e.id \
+         WHERE (SELECT COUNT(*) FROM schedule_calling_points_full c \
+                 WHERE c.uid = t.train_uid AND c.service_date = t.service_date \
+                   AND c.working_pass IS NULL \
+                   AND UPPER(TRIM(c.tiploc)) IN \
+                       (SELECT k.tiploc FROM codes k WHERE k.crs = e.crs)) > 1 \
+            OR (SELECT COUNT(*) FROM jsonb_array_elements( \
+                    CASE WHEN jsonb_typeof(t.calling_points) = 'array' \
+                         THEN t.calling_points ELSE '[]'::jsonb END) p \
+                 WHERE UPPER(TRIM(p->>'tiploc')) IN \
+                       (SELECT k.tiploc FROM codes k WHERE k.crs = e.crs)) > 1",
+    )
+    .bind(&ids)
+    .bind(&crs)
+    .bind(crate::data::corpus_crosswalk::fallback_enabled())
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The published calls of these trains, by UID and date, in stopping order.
+async fn published_calling_points(
+    pool: &PgPool,
+    trains: &[TrainCallsRow],
+) -> anyhow::Result<HashMap<(String, NaiveDate), Vec<RawCallingPoint>>> {
+    let (uids, dates): (Vec<String>, Vec<NaiveDate>) = trains
+        .iter()
+        .filter_map(|row| Some((row.train_uid.clone()?, row.service_date)))
+        .unzip();
+    let mut published: HashMap<(String, NaiveDate), Vec<RawCallingPoint>> = HashMap::new();
+    if uids.is_empty() {
+        return Ok(published);
+    }
+    let rows: Vec<FullCallRow> = sqlx::query_as(
+        "SELECT c.uid, c.service_date, c.tiploc, c.kind, c.booked_arrival, c.booked_departure, \
+                c.day_offset, c.platform, c.public_arrival, c.public_departure, \
+                c.working_arrival, c.working_departure, c.working_pass, \
+                c.can_board, c.can_alight, c.request_stop \
+         FROM schedule_calling_points_full c \
+         JOIN (SELECT DISTINCT * FROM UNNEST($1::text[], $2::date[])) AS k(uid, service_date) \
+           ON c.uid = k.uid AND c.service_date = k.service_date \
+         ORDER BY c.service_date, c.uid, c.seq",
+    )
+    .bind(&uids)
+    .bind(&dates)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        if let Some(point) = raw_calling_point_from_full_row(&row.call) {
+            published
+                .entry((row.uid, row.service_date))
+                .or_default()
+                .push(point);
+        }
+    }
+    Ok(published)
+}
+
+/// [`TrainCalls`] for the trains of `trains_ids` that `wanted` picks from
+/// their stops. The published timetable's calls where it is held, else the
+/// ones stored with the train, which are never updated after a retiming. A
+/// train with neither (or ones that don't parse) is left out. The reports are read only for the
+/// trains picked.
+pub(crate) async fn calls_for_trains(
+    pool: &PgPool,
+    trains_ids: &[i64],
+    wanted: impl Fn(i64, &[JourneyStop]) -> bool,
+) -> anyhow::Result<HashMap<i64, TrainCalls>> {
+    let mut ids = trains_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<TrainCallsRow> = sqlx::query_as(
+        "SELECT id, train_uid, service_date, calling_points, skipped_stations \
+         FROM trains WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let published = published_calling_points(pool, &rows).await?;
+    let timetabled: Vec<(TrainCallsRow, Vec<RawCallingPoint>, Vec<RawCallingPoint>)> = rows
+        .into_iter()
+        .filter_map(|mut row| {
+            let stored = row.calling_points.take();
+            let current = row
+                .train_uid
+                .clone()
+                .and_then(|uid| published.get(&(uid, row.service_date)).cloned());
+            let stored: Option<Vec<RawCallingPoint>> =
+                stored.and_then(|stored| serde_json::from_value(stored).ok());
+            Some(match current {
+                Some(calls) => (row, calls, stored.unwrap_or_default()),
+                None => (row, stored?, Vec::new()),
+            })
+        })
+        .collect();
+    let mut tiplocs: Vec<String> = timetabled
+        .iter()
+        .flat_map(|(_, raw, stored)| raw.iter().chain(stored))
+        .map(|point| tiploc_key(&point.tiploc))
+        .collect();
+    tiplocs.sort();
+    tiplocs.dedup();
+    if tiplocs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let crosswalk = queries::crs_for_tiplocs_batch(pool, &tiplocs).await?;
+    let mut picked: Vec<(TrainCallsRow, Vec<JourneyStop>, Vec<JourneyStop>)> = Vec::new();
+    for (row, raw, stored) in timetabled {
+        let stops = stops_from_calling_points(&raw, &crosswalk, row.service_date);
+        if wanted(row.id, &stops) {
+            let stored = stops_from_calling_points(&stored, &crosswalk, row.service_date);
+            picked.push((row, stops, stored));
+        }
+    }
+    let picked_ids: Vec<i64> = picked.iter().map(|(row, ..)| row.id).collect();
+    let mut events = movement_events_for_trains(pool, &picked_ids).await?;
+    let keys: Vec<(String, NaiveDate)> = picked
+        .iter()
+        .filter_map(|(row, ..)| Some((row.train_uid.clone()?, row.service_date)))
+        .collect();
+    let darwin = ds_store::darwin::calls_for_trains(pool, &keys).await?;
+    Ok(picked
+        .into_iter()
+        .map(|(row, stops, stored)| {
+            let calls = TrainCalls {
+                stops,
+                stored,
+                events: events.remove(&row.id).unwrap_or_default(),
+                skipped_stations: row.skipped_stations.unwrap_or_default(),
+                darwin: row
+                    .train_uid
+                    .and_then(|uid| darwin.get(&(uid, row.service_date)).cloned())
+                    .unwrap_or_default(),
+            };
+            (row.id, calls)
+        })
+        .collect())
+}
+
 /// Merges the train's reported movement events onto its ordered stop list
 /// (design doc §3.3) -- split out of [`build_journey_stops`] so the merge
 /// itself is a pure, directly-testable function of its two arguments, with

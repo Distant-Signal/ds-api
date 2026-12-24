@@ -32,6 +32,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 
 use crate::data::journey::JourneyStop;
+use crate::data::leg_visit::{self, BoardingHint};
 use crate::data::trip_plan_live::{self, LiveConfig, TrainLive};
 use crate::data::trip_planning::{self, GraphCache};
 
@@ -689,13 +690,16 @@ fn chain_from_stops(uid: &str, date: NaiveDate, stops: &[JourneyStop]) -> Vec<Co
 
 /// A train leg's timing from its train's stops and live profile (`None`:
 /// the timetable alone). `None` when the train doesn't call at both
-/// stations, in order.
+/// stations, in order. On a train that calls at either twice, the calls are
+/// the ones the leg's arrival is judged at (`leg_visit::choose`, with
+/// `boarding`).
 pub fn train_leg_timing(
     uid: &str,
     date: NaiveDate,
     stops: &[JourneyStop],
     board_crs: &str,
     alight_crs: &str,
+    boarding: &BoardingHint,
     live: Option<&TrainLive>,
 ) -> Option<TrainLegTiming> {
     let crs_by_tiploc: HashMap<String, String> = stops
@@ -716,13 +720,22 @@ pub fn train_leg_timing(
             .get(&normalize_tiploc(tiploc).to_ascii_uppercase())
             .is_some_and(|c| c.eq_ignore_ascii_case(crs))
     };
-    let board_index = points
-        .iter()
-        .position(|p| p.sched_dep.is_some() && at(&p.tiploc, board_crs))?;
+    let chosen = leg_visit::choose(stops, board_crs, alight_crs, boarding);
+    let minute =
+        |at: Option<DateTime<Utc>>| at.and_then(|at| trip_plan_live::service_minute(date, at));
+    let board_min = chosen.and_then(|c| minute(stops[c.board].timetable.scheduled_departure()));
+    let alight_min = chosen.and_then(|c| minute(stops[c.alight].timetable.scheduled_arrival()));
+    let board_index = points.iter().position(|p| {
+        p.sched_dep.is_some()
+            && at(&p.tiploc, board_crs)
+            && (board_min.is_none() || p.sched_dep == board_min)
+    })?;
     let board = &points[board_index];
-    let alight = points[board_index + 1..]
-        .iter()
-        .find(|p| p.sched_arr.is_some() && at(&p.tiploc, alight_crs))?;
+    let alight = points[board_index + 1..].iter().find(|p| {
+        p.sched_arr.is_some()
+            && at(&p.tiploc, alight_crs)
+            && (alight_min.is_none() || p.sched_arr == alight_min)
+    })?;
     let instant =
         |minute: Option<u32>| minute.and_then(|m| trip_plan_live::service_instant(date, m));
     Some(TrainLegTiming {
@@ -767,6 +780,8 @@ pub struct TrainInput<'a> {
     pub uid: &'a str,
     pub date: NaiveDate,
     pub stops: &'a [JourneyStop],
+    /// What the leg stores about where it boards.
+    pub boarding: BoardingHint,
 }
 
 static LIVE_CONFIG: LazyLock<LiveConfig> = LazyLock::new(LiveConfig::from_env);
@@ -970,9 +985,15 @@ pub async fn journey_timings(
     let mut wanted: HashMap<NaiveDate, HashSet<String>> = HashMap::new();
     if config.enabled {
         for (train, board, alight) in resolved.iter().flatten() {
-            let Some(timing) =
-                train_leg_timing(train.uid, train.date, train.stops, board, alight, None)
-            else {
+            let Some(timing) = train_leg_timing(
+                train.uid,
+                train.date,
+                train.stops,
+                board,
+                alight,
+                &train.boarding,
+                None,
+            ) else {
                 continue;
             };
             let window_start = now - chrono::Duration::minutes(config.lookback_minutes);
@@ -1029,6 +1050,7 @@ pub async fn journey_timings(
                 train.stops,
                 board,
                 alight,
+                &train.boarding,
                 lives.get(&(train.date, train.uid.to_string())),
             )
             .map_or(LegTiming::Unknown, LegTiming::Train),
@@ -1436,7 +1458,16 @@ mod tests {
             stop("YRK", "YORK", Some(600), Some(602)),
             stop("EDB", "EDINBUR", Some(760), None),
         ];
-        let timing = train_leg_timing("A1", date(), &stops, "PBO", "YRK", None).unwrap();
+        let timing = train_leg_timing(
+            "A1",
+            date(),
+            &stops,
+            "PBO",
+            "YRK",
+            &BoardingHint::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(timing.board_tiploc, "PBRO");
         assert_eq!((timing.sched_dep, timing.live_dep), (at(531), at(531)));
         assert_eq!((timing.sched_arr, timing.live_arr), (at(600), at(600)));
@@ -1455,12 +1486,68 @@ mod tests {
             reasons: &[],
             darwin: &[],
         });
-        let timing = train_leg_timing("A1", date(), &stops, "PBO", "YRK", Some(&live)).unwrap();
+        let timing = train_leg_timing(
+            "A1",
+            date(),
+            &stops,
+            "PBO",
+            "YRK",
+            &BoardingHint::default(),
+            Some(&live),
+        )
+        .unwrap();
         assert_eq!(timing.live_dep, at(540));
         assert_eq!(timing.live_arr, at(609));
 
         // Not calling at the destination after the origin: no timing.
-        assert!(train_leg_timing("A1", date(), &stops, "YRK", "PBO", None).is_none());
+        assert!(
+            train_leg_timing(
+                "A1",
+                date(),
+                &stops,
+                "YRK",
+                "PBO",
+                &BoardingHint::default(),
+                None
+            )
+            .is_none()
+        );
+    }
+
+    /// The calls a connection is judged on are the ones the leg's arrival is
+    /// (`leg_visit`).
+    #[test]
+    fn a_train_calling_twice_is_timed_at_the_legs_own_calls() {
+        let stops = vec![
+            stop("EUS", "EUSTON", None, Some(600)),
+            stop("MKC", "MKNSCEN", Some(630), Some(631)),
+            stop("NMP", "NMPTN", Some(650), Some(651)),
+            stop("MKC", "MKNSCEN", Some(670), Some(671)),
+            stop("STA", "STAFFRD", Some(700), None),
+        ];
+        let timing = |from: &str, to: &str, hint: &BoardingHint| {
+            let timing = train_leg_timing("A1", date(), &stops, from, to, hint, None).unwrap();
+            (timing.sched_dep, timing.sched_arr)
+        };
+        let unknown = BoardingHint::default();
+        assert_eq!(timing("EUS", "MKC", &unknown), (at(600), at(630)));
+        assert_eq!(timing("MKC", "STA", &unknown), (at(631), at(700)));
+        let later = BoardingHint {
+            service_date: Some(date()),
+            depart_after: "11:00".parse().ok(),
+            ..BoardingHint::default()
+        };
+        assert_eq!(timing("MKC", "STA", &later), (at(671), at(700)));
+        // The calls the arrival was judged at, whatever these times say.
+        let nth = |index, of| leg_visit::Nth { index, of };
+        let chosen = BoardingHint {
+            chosen: Some(leg_visit::ChosenCalls {
+                board: nth(0, 2),
+                alight: nth(0, 1),
+            }),
+            ..later
+        };
+        assert_eq!(timing("MKC", "STA", &chosen), (at(631), at(700)));
     }
 
     /// The train now ends at York, whose departure board shows it cancelled:
@@ -1494,7 +1581,16 @@ mod tests {
             reasons: &[],
             darwin: &[],
         });
-        let timing = train_leg_timing("A1", date(), &stops, "PBO", "YRK", Some(&live)).unwrap();
+        let timing = train_leg_timing(
+            "A1",
+            date(),
+            &stops,
+            "PBO",
+            "YRK",
+            &BoardingHint::default(),
+            Some(&live),
+        )
+        .unwrap();
         assert!(timing.served, "the train still arrives");
         let detected = |timing: TrainLegTiming| {
             crate::data::journey_breaks::detect(

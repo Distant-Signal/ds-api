@@ -55,6 +55,7 @@ use sqlx::PgPool;
 use crate::data::delay_repay_rules::{self, DelayRepayFields, Outcome};
 use crate::data::leg_arrival::{self, Evidence, EvidenceQuery};
 use crate::data::leg_tickets::LegTicket;
+use crate::data::leg_visit::LegVisit;
 use crate::data::stop_delay::{StopDelay, StopDelayTarget};
 
 /// Journeys read at most, newest first: about a year of daily commuting.
@@ -319,8 +320,10 @@ struct LegLive {
     /// whatever the evidence.
     stop_delay: Option<StopDelay>,
     /// The evidence of arrival there after boarding
-    /// (`data::leg_arrival::read_evidence_for`).
+    /// (`data::leg_arrival::read_legs`).
     evidence: Option<Evidence>,
+    /// The leg's own call there, on a train that calls twice.
+    visit: Option<LegVisit>,
 }
 
 /// [`LegRun`] for one leg, judging its arrival as the journey page does
@@ -342,6 +345,7 @@ fn leg_run(row: &LegRow, live: Option<LegLive>, today: NaiveDate) -> Option<LegR
         row.working_delay,
         row.status.as_deref() == Some("completed"),
         leg_arrival::settled_on(today, !held, row.service_date),
+        live.visit,
     );
     if row.recorded {
         if arrival.arrived {
@@ -372,7 +376,9 @@ fn leg_run(row: &LegRow, live: Option<LegLive>, today: NaiveDate) -> Option<LegR
         // departure, a report before boarding): not a final estimate, so
         // the leg is read as not recorded (the forecast), as on the page.
     }
-    let cancelled = row.status.as_deref() == Some("cancelled");
+    // A call the train did not make is one it was cancelled at.
+    let cancelled =
+        live.visit.is_some_and(|visit| visit.missed) || row.status.as_deref() == Some("cancelled");
     if arrival.delay.is_none() && !cancelled {
         return None;
     }
@@ -497,6 +503,7 @@ async fn read_live(pool: &PgPool, legs: &[LegRow]) -> anyhow::Result<HashMap<i64
         .iter()
         .map(|(leg, target)| {
             EvidenceQuery::for_pin(
+                Some(leg.leg_id),
                 target.trains_id,
                 target.stop_crs.as_deref().unwrap_or_default(),
                 leg.boarding_crs.as_deref(),
@@ -505,19 +512,18 @@ async fn read_live(pool: &PgPool, legs: &[LegRow]) -> anyhow::Result<HashMap<i64
             )
         })
         .collect();
-    let evidence = leg_arrival::read_evidence_for(pool, &queries).await?;
     let targets: Vec<StopDelayTarget> = wanted.iter().map(|(_, t)| t.clone()).collect();
-    let delays = crate::data::stop_delay::stop_delays(pool, &targets).await?;
+    let readings = leg_arrival::read_legs(pool, &queries, &targets).await?;
     Ok(wanted
         .iter()
-        .zip(delays)
-        .enumerate()
-        .map(|(position, ((leg, _), stop_delay))| {
+        .zip(readings)
+        .map(|((leg, _), reading)| {
             (
                 leg.leg_id,
                 LegLive {
-                    stop_delay,
-                    evidence: evidence.get(&position).copied(),
+                    stop_delay: reading.delay,
+                    evidence: reading.evidence,
+                    visit: reading.visit,
                 },
             )
         })
@@ -812,6 +818,7 @@ mod tests {
                     provisional: true,
                 }),
                 evidence: None,
+                visit: None,
             },
         );
         let response = assemble(&input);
@@ -897,6 +904,7 @@ mod tests {
                     provisional: true,
                 }),
                 evidence: None,
+                visit: None,
             },
         );
         let forecast = &assemble(&input).journeys[0];
@@ -913,6 +921,7 @@ mod tests {
                     provisional: false,
                 }),
                 evidence: Some(Evidence::Departure),
+                visit: None,
             },
         );
         assert!(assemble(&input).journeys[0].is_measured);
@@ -1034,6 +1043,7 @@ mod tests {
                     provisional: false,
                 }),
                 evidence: Some(Evidence::Arrival("2026-11-02T09:20:00Z".parse().unwrap())),
+                visit: None,
             },
         );
         let response = assemble(&input);

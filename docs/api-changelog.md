@@ -3,6 +3,44 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-24: a leg ends at one call on a train that calls twice (DS-987)
+
+A change of meaning, no new fields. On a train that calls twice at a leg's
+origin or destination, everything about the leg's end is now read at one
+call: `arrivedAtDestination`, `arrivedAt`, `trackedTrainState.delayMinutes`,
+`delayRepay`, `connection` (`GET /Journeys/{id}`), the group journey rows and
+`GET /Journeys/reliability`. Before, the arrival was the latest one reported at
+the station, so it moved when the train came back.
+
+- The leg boards at the only call inside its departure window, else the one the
+  pinned departure names (among the window's calls first), else the first; it
+  ends at the first call after that where passengers can get off. A pinned
+  departure still names its call after the train is retimed, unless the retiming
+  puts another call at exactly that minute.
+- No arrival is claimed from another call. When the train did not make the
+  leg's call (it ran through, or Darwin cancelled it and the train has reported
+  beyond it), `arrivedAtDestination` is `false` and `delayRepay.outcome` is
+  `notReached`, even if the train calls there later. When it is not clear which
+  call was cancelled, or which one a report is for, nothing is claimed.
+- The delay is against that call's own public time.
+- `delayRepay.boardingActualDeparture` and `boardingDelayMinutes` are from the
+  call the leg boards at.
+- With no timetable held for the train, the old rule stands.
+- `GET /Journeys/{id}/legs/{legId}/candidates` (`legDestinationArrival` and the
+  arrival window) uses the first call too, where it gave the terminus time for
+  a train that also ends at the station.
+
+Outcomes already recorded for finished legs are not rewritten, and an arrival
+already recorded stays an arrival, except a recorded cancellation with a delay,
+which needs a report at the leg's own call. A call the train did not make is
+recorded once the service date is past and three hours after it was booked, so a
+late report still counts. So is a call with nothing reported on a train that has
+finished, as not known: `arrivedAtDestination` is `false` while the train's data
+is held, and after that `true` with no delay or time, as for any leg with no
+known outcome. While a train's data is held, a recent
+finished leg's delay is read afresh from its own call, so the delay it shows can
+change.
+
 ## 2026-12-24: station board rows say what they are (DS-1015)
 
 Two new fields on every row of `GET /public/stations/{crs}/board`, departures

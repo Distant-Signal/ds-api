@@ -110,6 +110,16 @@ pub(crate) fn find_call(
     (visits == 1 && at_tiploc.len() == 1).then(|| at_tiploc[0])
 }
 
+/// Whether Darwin cancelled the call `stops[index]`; `None` when it has no
+/// location for that call.
+pub(crate) fn call_cancelled(
+    stops: &[JourneyStop],
+    index: usize,
+    calls: &[DarwinCall],
+) -> Option<bool> {
+    find_call(stops, index, calls).map(|call| calls[call].is_cancelled)
+}
+
 /// Lays `calls` (one train's Push Port locations) over its `stops`. See
 /// the module docs.
 pub fn apply_pushport_platforms(stops: &mut [JourneyStop], calls: &[DarwinCall]) {
