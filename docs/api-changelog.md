@@ -3,6 +3,29 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-24: a date before 4713 BC is a 400
+
+A bad date that used to get a server error. A date the database cannot hold,
+one before 4713 BC such as `-9999-01-01`, is now
+`400 That date is too far in the past.` on every route that looks it up or
+saves it, where it was a 500:
+
+- `date` on `GET /public/lines/{id}/schedule`, `/trains` and `/timetable`, and
+  on `GET /Trips/plan`;
+- `date` on `GET /public/transit/{network}/lines/{line}` and its `/timetable`,
+  and on `/stops/{stop}` and its `/departures`, for a network whose timetable
+  gives no first day (otherwise such a date is outside the timetable, as
+  before);
+- the date in `GET /Train/by-uid/{trainUid}/{date}` and
+  `GET /public/island-of-ireland/trains/{trainCode}/{date}`;
+- `serviceDate` on the journey leg candidates and on the routes that add a
+  journey, a leg or an itinerary;
+- `startsOn` on a saved regular journey, and the date of a skip, an extra date
+  or a journey made from it;
+- `departureDate` on a leg's ticket saved from a Wallet pass.
+
+No other date is answered differently.
+
 ## 2026-12-24: one Wallet pass read at a time per user (DS-1016)
 
 `POST /Journeys/{id}/legs/{legId}/ticket/pkpass` answers `429` while the
