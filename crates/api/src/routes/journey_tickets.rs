@@ -26,7 +26,8 @@ use std::sync::LazyLock;
 
 use axum::Json;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -282,16 +283,18 @@ async fn post_leg_ticket_pkpass(
     JourneyId(journey_id): JourneyId,
     LegId(leg_id): LegId,
     multipart: Multipart,
-) -> Result<Json<LegTicketPrefill>, (StatusCode, String)> {
+) -> Result<Json<LegTicketPrefill>, PkpassUploadError> {
     let leg_date = match leg_tickets::lookup_leg(&app.database, &user.id, journey_id, leg_id)
         .await
         .map_err(internal_error("read journey leg"))?
     {
-        LegLookup::NotFound => return Err(not_found()),
-        LegLookup::NoTrain => return Err((StatusCode::CONFLICT, NO_TRAIN_MESSAGE.to_string())),
+        LegLookup::NotFound => return Err(not_found().into()),
+        LegLookup::NoTrain => {
+            return Err((StatusCode::CONFLICT, NO_TRAIN_MESSAGE.to_string()).into());
+        }
         LegLookup::Train { service_date, .. } => service_date,
     };
-    let ticket = handle_pkpass_upload(&TICKET_PARSER, multipart).await?;
+    let ticket = handle_pkpass_upload(&TICKET_PARSER, &user.id, multipart).await?;
     let token = crate::ticket_prefill::issue(
         &app.config.sso_client_secret,
         &user.id,
@@ -303,6 +306,35 @@ async fn post_leg_ticket_pkpass(
     Ok(Json(prefill(&ticket, leg_date, token)))
 }
 
+/// The `Retry-After` of a 429 from [`post_leg_ticket_pkpass`], in seconds.
+/// The parse it waits for ends by [`TICKET_PARSE_TIMEOUT`] at the latest and
+/// normally much sooner.
+const ALREADY_PARSING_RETRY_AFTER_SECS: u64 = 2;
+
+/// A failed upload: a status and a plain-text message, with `Retry-After` on
+/// a 429 as on every other 429 the api sends.
+struct PkpassUploadError(StatusCode, String);
+
+impl From<(StatusCode, String)> for PkpassUploadError {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        Self(status, message)
+    }
+}
+
+impl IntoResponse for PkpassUploadError {
+    fn into_response(self) -> Response {
+        let Self(status, message) = self;
+        let mut response = (status, message).into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(ALREADY_PARSING_RETRY_AFTER_SECS),
+            );
+        }
+        response
+    }
+}
+
 /// Read the file, pre-check it, parse it in a child process.
 ///
 /// 1. [`ticket_precheck`] rejects the common pathological shapes (wrong
@@ -312,11 +344,12 @@ async fn post_leg_ticket_pkpass(
 ///    `api parse-ticket pkpass`, a child with `RLIMIT_AS`/`RLIMIT_CPU`,
 ///    `SIGKILLed` at [`TICKET_PARSE_TIMEOUT`] (504) or when this future is
 ///    dropped. Its slots count live children, so a stuck parse holds a slot
-///    for at most the timeout.
+///    for at most the timeout. It runs one parse at a time per user.
 ///
 /// Status mapping: see [`ticket_parse_failure_response`].
 async fn handle_pkpass_upload(
     parser: &TicketParser,
+    user_id: &str,
     mut multipart: Multipart,
 ) -> Result<ticket_extraction::PartialTicket, (StatusCode, String)> {
     let bytes = read_single_file_field(&mut multipart, "file").await?;
@@ -324,7 +357,7 @@ async fn handle_pkpass_upload(
         return Err(ticket_precheck_response(&rejection));
     }
     parser
-        .parse(TicketKind::Pkpass, bytes)
+        .parse(user_id, TicketKind::Pkpass, bytes)
         .await
         .map_err(ticket_parse_failure_response)
 }
@@ -338,14 +371,19 @@ fn ticket_precheck_response(rejection: &ticket_precheck::Rejection) -> (StatusCo
     (status, rejection.message().to_string())
 }
 
-/// `Busy` 503, `TimedOut` 504, `Unparseable`/`ChildDied` 422 (a file that
-/// crashes or exhausts the parser is a bad file, not a server fault; the
-/// detail goes to the log), `Internal` 500.
+/// `Busy` 503, `AlreadyParsing` 429, `TimedOut` 504, `Unparseable`/`ChildDied`
+/// 422 (a file that crashes or exhausts the parser is a bad file, not a
+/// server fault; the detail goes to the log), `Internal` 500.
 fn ticket_parse_failure_response(failure: ParseFailure) -> (StatusCode, String) {
     match failure {
         ParseFailure::Busy => (
             StatusCode::SERVICE_UNAVAILABLE,
             "too many ticket uploads are being processed right now; please retry in a moment"
+                .to_string(),
+        ),
+        ParseFailure::AlreadyParsing => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "your last ticket upload is still being processed; please retry in a moment"
                 .to_string(),
         ),
         ParseFailure::Unparseable(err) => (
@@ -1421,7 +1459,9 @@ mod tests {
     async fn every_slot_busy_is_a_503() {
         let parser = unreachable_parser(0);
         let multipart = multipart_with(&fixtures::train_pkpass()).await;
-        let err = handle_pkpass_upload(&parser, multipart).await.unwrap_err();
+        let err = handle_pkpass_upload(&parser, "user", multipart)
+            .await
+            .unwrap_err();
         assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE, "{}", err.1);
         assert!(err.1.contains("retry"), "{}", err.1);
     }
@@ -1448,7 +1488,7 @@ mod tests {
             ),
         ];
         for (bytes, expected) in cases {
-            let err = handle_pkpass_upload(&parser, multipart_with(&bytes).await)
+            let err = handle_pkpass_upload(&parser, "user", multipart_with(&bytes).await)
                 .await
                 .unwrap_err();
             assert_eq!(err.0, expected, "{}", err.1);
@@ -1460,6 +1500,7 @@ mod tests {
     fn parse_failures_map_to_their_statuses() {
         let cases = [
             (ParseFailure::Busy, StatusCode::SERVICE_UNAVAILABLE),
+            (ParseFailure::AlreadyParsing, StatusCode::TOO_MANY_REQUESTS),
             (ParseFailure::TimedOut, StatusCode::GATEWAY_TIMEOUT),
             (
                 ParseFailure::Unparseable("nope".into()),
@@ -1480,6 +1521,28 @@ mod tests {
         for (failure, expected) in cases {
             assert_eq!(ticket_parse_failure_response(failure).0, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_429_carries_retry_after_and_its_body_stays_plain_text() {
+        let failure = ticket_parse_failure_response(ParseFailure::AlreadyParsing);
+        let message = failure.1.clone();
+        let response = PkpassUploadError::from(failure).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, message.as_bytes());
+
+        let timed_out = ticket_parse_failure_response(ParseFailure::TimedOut);
+        let response = PkpassUploadError::from(timed_out).into_response();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[test]

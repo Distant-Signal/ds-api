@@ -42,15 +42,18 @@
 //!   503). The permit is released only once the child has been reaped (or,
 //!   on drop, `SIGKILLed`), so it now counts live processes, and a slot can no
 //!   longer be held forever by a stuck parse.
+//!   One user has at most one parse at a time (per pod): a second is
+//!   [`ParseFailure::AlreadyParsing`], a 429, before it takes a slot.
 //! - **Panics:** the child still wraps the parse in `catch_unwind` (and
 //!   so a parser panic comes back as an
 //!   ordinary parse error rather than a crash.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -181,6 +184,8 @@ impl Default for ChildLimits {
 pub enum ParseFailure {
     /// Every slot has a live child: 503.
     Busy,
+    /// This user's previous parse is still running: 429.
+    AlreadyParsing,
     /// The child ran and the parser rejected the file (or panicked, caught
     /// by `catch_unwind`): 422, with a user-facing message.
     Unparseable(String),
@@ -194,10 +199,47 @@ pub enum ParseFailure {
     Internal(anyhow::Error),
 }
 
-/// Spawns parse children, bounded by a fixed number of slots.
+/// The users with a parse running now, in this process.
+#[derive(Default)]
+struct UsersParsing(Mutex<HashSet<String>>);
+
+impl UsersParsing {
+    /// Marks `user_id` as parsing until the returned guard is dropped;
+    /// `None` if they already are.
+    fn start(&self, user_id: &str) -> Option<UserParse<'_>> {
+        self.lock().insert(user_id.to_string()).then(|| UserParse {
+            users: self,
+            user_id: user_id.to_string(),
+        })
+    }
+
+    /// No code panics while holding the lock, and the set stays valid if one
+    /// did, so a poisoned lock is still usable.
+    fn lock(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One user's running parse. Dropping it, however the parse ends (an
+/// answer, an error, a timeout, a dropped request or a panic), lets them
+/// start another.
+struct UserParse<'a> {
+    users: &'a UsersParsing,
+    user_id: String,
+}
+
+impl Drop for UserParse<'_> {
+    fn drop(&mut self) {
+        self.users.lock().remove(&self.user_id);
+    }
+}
+
+/// Spawns parse children, bounded by a fixed number of slots and to one at
+/// a time per user.
 pub struct TicketParser {
     exe: PathBuf,
     slots: Arc<tokio::sync::Semaphore>,
+    users: UsersParsing,
     timeout: Duration,
     limits: ChildLimits,
     test_hooks: bool,
@@ -211,6 +253,7 @@ impl TicketParser {
         Self {
             exe,
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            users: UsersParsing::default(),
             timeout,
             limits,
             test_hooks: false,
@@ -239,16 +282,31 @@ impl TicketParser {
         self.slots.available_permits()
     }
 
-    /// Parses `bytes` as `kind` in a child process.
+    /// Parses `bytes` as `kind` in a child process, for `user_id`.
     pub async fn parse(
         &self,
+        user_id: &str,
         kind: TicketKind,
         bytes: Vec<u8>,
     ) -> Result<PartialTicket, ParseFailure> {
-        self.run(ChildMode::Parse(kind), bytes).await
+        self.run_for(user_id, ChildMode::Parse(kind), bytes).await
     }
 
     /// [`Self::parse`] with any [`ChildMode`], for tests.
+    #[doc(hidden)]
+    pub async fn run_for(
+        &self,
+        user_id: &str,
+        mode: ChildMode,
+        bytes: Vec<u8>,
+    ) -> Result<PartialTicket, ParseFailure> {
+        let Some(_parse) = self.users.start(user_id) else {
+            return Err(ParseFailure::AlreadyParsing);
+        };
+        self.run(mode, bytes).await
+    }
+
+    /// [`Self::run_for`] without the per-user limit, for tests.
     #[doc(hidden)]
     pub async fn run(
         &self,

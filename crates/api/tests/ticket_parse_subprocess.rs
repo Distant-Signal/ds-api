@@ -3,6 +3,7 @@
 //! `routes::train` does in production.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,7 @@ async fn a_pkpass_parsed_in_the_child_matches_the_in_process_parse() {
     let bytes = fixtures::train_pkpass();
     let expected = ticket_extraction::parse_pkpass(&bytes).expect("in-process parse");
     let got = default_parser()
-        .parse(TicketKind::Pkpass, bytes)
+        .parse("user", TicketKind::Pkpass, bytes)
         .await
         .expect("child parse");
     assert_eq!(got, expected);
@@ -52,7 +53,10 @@ async fn a_parser_error_in_the_child_comes_back_as_unparseable() {
     let in_process = ticket_extraction::parse_pkpass(&bytes)
         .unwrap_err()
         .to_string();
-    match default_parser().parse(TicketKind::Pkpass, bytes).await {
+    match default_parser()
+        .parse("user", TicketKind::Pkpass, bytes)
+        .await
+    {
         Err(ParseFailure::Unparseable(msg)) => assert_eq!(msg, in_process),
         other => panic!("{other:?}"),
     }
@@ -68,7 +72,10 @@ async fn a_damaged_pass_json_in_the_child_comes_back_as_unparseable() {
         .position(|window| window == b"PK\x01\x02")
         .expect("central directory entry");
     bytes[central + 16] ^= 0xff;
-    match default_parser().parse(TicketKind::Pkpass, bytes).await {
+    match default_parser()
+        .parse("user", TicketKind::Pkpass, bytes)
+        .await
+    {
         Err(ParseFailure::Unparseable(_)) => {}
         other => panic!("{other:?}"),
     }
@@ -107,7 +114,7 @@ async fn a_hanging_parse_is_killed_at_the_timeout_and_frees_its_slot() {
 
     // And the freed slot is usable.
     parser
-        .parse(TicketKind::Pkpass, fixtures::train_pkpass())
+        .parse("user", TicketKind::Pkpass, fixtures::train_pkpass())
         .await
         .expect("parse after timeout");
 }
@@ -135,7 +142,7 @@ async fn all_slots_busy_is_refused_immediately_and_dropping_a_request_kills_its_
 
     let started = Instant::now();
     let busy = parser
-        .parse(TicketKind::Pkpass, fixtures::train_pkpass())
+        .parse("user", TicketKind::Pkpass, fixtures::train_pkpass())
         .await;
     assert!(matches!(busy, Err(ParseFailure::Busy)), "{busy:?}");
     assert!(
@@ -164,6 +171,133 @@ async fn all_slots_busy_is_refused_immediately_and_dropping_a_request_kills_its_
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+/// Starts a parse for `user` that never finishes by itself.
+fn hang_for(
+    parser: &Arc<TicketParser>,
+    user: &'static str,
+) -> tokio::task::JoinHandle<Result<ticket_extraction::PartialTicket, ParseFailure>> {
+    let parser = Arc::clone(parser);
+    tokio::spawn(async move { parser.run_for(user, ChildMode::TestHang, Vec::new()).await })
+}
+
+async fn wait_for_free_slots(parser: &TicketParser, slots: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while parser.available_slots() != slots {
+        assert!(
+            Instant::now() < deadline,
+            "never reached {slots} free slots"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A parse for `user` is accepted and succeeds.
+async fn assert_can_parse(parser: &TicketParser, user: &str) {
+    let result = parser
+        .parse(user, TicketKind::Pkpass, fixtures::train_pkpass())
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_user_has_one_parse_at_a_time_until_their_request_is_dropped() {
+    let parser = Arc::new(parser(3, Duration::from_secs(60), ChildLimits::default()));
+    let first = hang_for(&parser, "a");
+    wait_for_free_slots(&parser, 2).await;
+
+    let second = parser
+        .parse("a", TicketKind::Pkpass, fixtures::train_pkpass())
+        .await;
+    assert!(
+        matches!(second, Err(ParseFailure::AlreadyParsing)),
+        "{second:?}"
+    );
+    assert_eq!(parser.available_slots(), 2, "a refusal takes no slot");
+    // The refusal must not have cleared the first parse's mark.
+    let third = parser
+        .parse("a", TicketKind::Pkpass, fixtures::train_pkpass())
+        .await;
+    assert!(
+        matches!(third, Err(ParseFailure::AlreadyParsing)),
+        "{third:?}"
+    );
+    assert_can_parse(&parser, "b").await;
+
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert_can_parse(&parser, "a").await;
+}
+
+#[tokio::test]
+async fn two_users_parse_in_parallel() {
+    let parser = Arc::new(parser(2, Duration::from_secs(60), ChildLimits::default()));
+    let running = [hang_for(&parser, "a"), hang_for(&parser, "b")];
+    // Both slots taken: both parses are running at once.
+    wait_for_free_slots(&parser, 0).await;
+    for parse in running {
+        assert!(!parse.is_finished());
+        parse.abort();
+        assert!(parse.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn a_user_can_parse_again_after_success_and_after_each_failure() {
+    let parser = parser(1, Duration::from_secs(1), ChildLimits::default());
+    assert_can_parse(&parser, "a").await;
+    assert_can_parse(&parser, "a").await;
+
+    let timed_out = parser.run_for("a", ChildMode::TestHang, Vec::new()).await;
+    assert!(
+        matches!(timed_out, Err(ParseFailure::TimedOut)),
+        "{timed_out:?}"
+    );
+    let rejected = parser.run_for("a", ChildMode::TestPanic, Vec::new()).await;
+    assert!(
+        matches!(rejected, Err(ParseFailure::Unparseable(_))),
+        "{rejected:?}"
+    );
+    let died = parser
+        .run_for("a", ChildMode::TestAlloc(1024 * 1024 * 1024), Vec::new())
+        .await;
+    assert!(
+        matches!(died, Err(ParseFailure::ChildDied { .. })),
+        "{died:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_user_refused_for_want_of_a_slot_can_try_again() {
+    let parser = Arc::new(parser(1, Duration::from_secs(60), ChildLimits::default()));
+    let other = hang_for(&parser, "b");
+    wait_for_free_slots(&parser, 0).await;
+    for _ in 0..2 {
+        let busy = parser
+            .parse("a", TicketKind::Pkpass, fixtures::train_pkpass())
+            .await;
+        assert!(matches!(busy, Err(ParseFailure::Busy)), "{busy:?}");
+    }
+    other.abort();
+    assert!(other.await.unwrap_err().is_cancelled());
+    assert_can_parse(&parser, "a").await;
+}
+
+#[tokio::test]
+async fn a_user_can_parse_again_after_a_panic_in_the_request() {
+    let spawned_before = AtomicBool::new(false);
+    let parser = Arc::new(
+        parser(1, Duration::from_secs(10), ChildLimits::default()).with_on_spawn(move |_| {
+            assert!(
+                spawned_before.swap(true, Ordering::SeqCst),
+                "the first request panics"
+            );
+        }),
+    );
+    let request = hang_for(&parser, "a");
+    assert!(request.await.unwrap_err().is_panic());
+    assert_can_parse(&parser, "a").await;
 }
 
 #[tokio::test]
@@ -247,7 +381,7 @@ async fn report_subprocess_latency_overhead() {
     let parser = default_parser();
     for (name, kind, bytes) in [("pkpass", TicketKind::Pkpass, fixtures::train_pkpass())] {
         // Warm the page cache and the parser's own statics.
-        parser.parse(kind, bytes.clone()).await.unwrap();
+        parser.parse("user", kind, bytes.clone()).await.unwrap();
 
         let started = Instant::now();
         for _ in 0..ROUNDS {
@@ -259,7 +393,7 @@ async fn report_subprocess_latency_overhead() {
 
         let started = Instant::now();
         for _ in 0..ROUNDS {
-            parser.parse(kind, bytes.clone()).await.unwrap();
+            parser.parse("user", kind, bytes.clone()).await.unwrap();
         }
         let child = started.elapsed() / ROUNDS;
         println!(

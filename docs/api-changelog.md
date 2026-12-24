@@ -3,6 +3,13 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-24: one Wallet pass read at a time per user (DS-1016)
+
+`POST /Journeys/{id}/legs/{legId}/ticket/pkpass` answers `429` while the
+same user's previous upload is still being read. It has a `Retry-After`
+header, as every 429 does, and a plain-text message, as the route's other
+errors do.
+
 ## 2026-12-24: getting off where a cut-short train now ends still works (DS-1004)
 
 A bug fix, no new fields (distant-signal#464). At the new last stop of a train
