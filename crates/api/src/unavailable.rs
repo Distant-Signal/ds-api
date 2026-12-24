@@ -26,6 +26,9 @@
 //! handler runs inside the middleware's task, and an error mapped outside
 //! one (no task-local in scope) still gets the 503 status and body, just
 //! not the JSON content type.
+//!
+//! [`response_for`] also answers for a date Postgres cannot hold, for the
+//! same reason: every route's error helper already asks it.
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -125,11 +128,44 @@ pub fn is_dependency_unavailable(err: &anyhow::Error) -> bool {
     err.chain().any(cause_is_unavailable)
 }
 
-/// The 503 for `err` if it means a dependency is unavailable, else `None`
-/// (the caller logs and answers its usual 500). Logs at warn: during an
-/// outage this fires on every request, and `DistantSignalApiDatabaseDown`
-/// is what pages.
+/// The body of the 400 for a date Postgres cannot hold.
+pub const DATE_TOO_EARLY: &str = "That date is too far in the past.";
+
+/// The Postgres functions that read a date or time parameter.
+const DATE_PARAMETER_ROUTINES: [&str; 3] = ["date_recv", "timestamptz_recv", "timestamp_recv"];
+
+/// Whether Postgres refused a date or time parameter as outside its range,
+/// which starts in 4713 BC and ends long after chrono's.
+///
+/// SQLSTATE 22008 alone does not say that: a stored text cast to a date in
+/// SQL and date arithmetic raise it too, and those are our own fault. Only a
+/// refused parameter comes from one of [`DATE_PARAMETER_ROUTINES`] with just
+/// these words (checked on Postgres 16 and 18), and the parameters that can
+/// be so early are the caller's.
+fn is_date_too_early(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let Some(sqlx::Error::Database(db)) = cause.downcast_ref::<sqlx::Error>() else {
+            return false;
+        };
+        db.code().as_deref() == Some("22008")
+            && matches!(db.message(), "date out of range" | "timestamp out of range")
+            && db
+                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .and_then(sqlx::postgres::PgDatabaseError::routine)
+                .is_some_and(|routine| DATE_PARAMETER_ROUTINES.contains(&routine))
+    })
+}
+
+/// The 503 for `err` if it means a dependency is unavailable, the 400 if it
+/// means the caller's date is too early for the database, else `None` (the
+/// caller logs and answers its usual 500). Logs at warn: during an outage
+/// this fires on every request, and `DistantSignalApiDatabaseDown` is what
+/// pages.
 pub fn response_for(err: &anyhow::Error) -> Option<(StatusCode, String)> {
+    if is_date_too_early(err) {
+        tracing::warn!(error = ?err, "a date is too early for Postgres; answering 400");
+        return Some((StatusCode::BAD_REQUEST, DATE_TOO_EARLY.to_string()));
+    }
     if !is_dependency_unavailable(err) {
         return None;
     }

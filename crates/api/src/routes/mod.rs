@@ -20,6 +20,12 @@ pub mod connected_apps;
 )]
 mod delegated_db_tests;
 pub mod departures;
+#[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test code: scenario tests read top to bottom"
+)]
+mod early_date_db_tests;
 pub mod feeds;
 pub mod freshness;
 #[cfg(test)]
