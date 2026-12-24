@@ -200,7 +200,7 @@ impl BoardRow {
 
     /// This call's departure as shown (public, else working) and its day
     /// offset.
-    fn shown_departure(&self) -> (chrono::NaiveTime, i64) {
+    pub(crate) fn shown_departure(&self) -> (chrono::NaiveTime, i64) {
         let working_offset = i64::from(self.day_offset);
         match self.public_departure {
             Some(public) => (

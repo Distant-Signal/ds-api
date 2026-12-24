@@ -1,6 +1,7 @@
 //! The public station board (`GET /public/stations/{crs}/board`, DS-638;
 //! docs/station-board.md): the platform and status rules, the settings and
-//! the three batched reads that lay live data over a timetable board.
+//! the batched reads that find the late trains and lay live data over a
+//! timetable board.
 //!
 //! **Platform precedence** ([`resolve_platform`]), first match wins:
 //!
@@ -36,7 +37,7 @@
 //! The LDBWS step (3) is departures-only: `station_samples` holds the
 //! departures board and the arrivals board is read only for tracked trains.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::data::crs_groups;
@@ -391,6 +392,8 @@ pub struct LiveStatus {
     /// Minutes since the service date's midnight at which the train is now
     /// expected, when Darwin gave a time.
     pub expected_total: Option<u32>,
+    /// The last time Darwin gave has passed with no report since.
+    pub overdue: bool,
 }
 
 /// Status from Darwin's word on the call and the booked shown time
@@ -402,6 +405,7 @@ pub fn live_status(darwin: Option<DarwinTimes>, shown_total: u32) -> LiveStatus 
         status: BoardStatus::Booked,
         delay_minutes: None,
         expected_total: None,
+        overdue: false,
     };
     let Some(darwin) = darwin else {
         return booked;
@@ -426,6 +430,7 @@ pub fn live_status(darwin: Option<DarwinTimes>, shown_total: u32) -> LiveStatus 
             },
             delay_minutes: Some(delay),
             expected_total: Some(expected_total),
+            overdue: false,
         };
     }
     if darwin.delayed_unknown {
@@ -435,6 +440,107 @@ pub fn live_status(darwin: Option<DarwinTimes>, shown_total: u32) -> LiveStatus 
         };
     }
     booked
+}
+
+/// How long past its booked time a row with no live time stays on the board,
+/// in minutes: Darwin's silence is not a departure, so a booked-only train
+/// (Eurostar, any call Darwin does not carry) is held a while.
+pub const BOOKED_ONLY_HOLD_MINUTES: u32 = 15;
+/// How long past the time Darwin expected it a train with no actual time
+/// stays on the board, in minutes. The report of a departure or arrival
+/// comes after the event, so the train is probably still here or has only
+/// just gone; Darwin sometimes never reports one, so it cannot stay long.
+pub const OVERDUE_HOLD_MINUTES: u32 = 5;
+/// How long past its booked time a train Darwin calls "delayed, time
+/// unknown" stays on the board, in minutes. That is Darwin saying it has not
+/// gone, so it is held much longer, but not for ever in case it is never
+/// followed up.
+pub const DELAYED_HOLD_MINUTES: u32 = 120;
+/// [`DELAYED_HOLD_MINUTES`] once the train is cancelled. There is no train
+/// left to wait for, only the news of it, and at a small station two hours
+/// of cancelled rows would push the running trains off the board. Such a
+/// call nearly always has a forecast too: the later of the two holds counts.
+pub const CANCELLED_DELAYED_HOLD_MINUTES: u32 = 30;
+
+/// What the board says of a call at minute `now` of its service date's
+/// clock (both it and `shown_total` count from that date's midnight), or
+/// `None` when it is no longer on the board: it has left (arrived), or is
+/// past due and its hold is over. Darwin seeing it further on, or closing
+/// the service, is as good as a report, whatever the forecast here says.
+///
+/// A train past due shows no time: it is `delayed` when Darwin had it late,
+/// else `booked`, never `onTime`, and `overdue` where Darwin had given a
+/// time.
+///
+/// A cancelled train goes at its booked minute, unless it was running late:
+/// then it stays, as cancelled, until its forecast's hold is over. Where
+/// its time was unknown it stays until that or
+/// [`CANCELLED_DELAYED_HOLD_MINUTES`] past its booked time, whichever is
+/// later: a forecast Darwin also has is then not to be trusted.
+/// Darwin keeps the last forecast of a call it cancels, and closes a
+/// cancelled service early, so that does not end its hold.
+#[must_use]
+pub fn on_board(
+    call: Option<&BoardCall>,
+    kind: BoardKind,
+    shown_total: u32,
+    now: u32,
+) -> Option<LiveStatus> {
+    let times = call.map(|call| call.times(kind));
+    let status = live_status(times, shown_total);
+    if times.is_some_and(|t| t.gone) {
+        return None;
+    }
+    let cancelled = status.status == BoardStatus::Cancelled;
+    let moved_on = call.is_some_and(|call| call.moved_on(kind));
+    // What Darwin last said of the time, cancelled since or not.
+    let last = live_status(
+        times.map(|t| DarwinTimes {
+            cancelled: false,
+            ..t
+        }),
+        shown_total,
+    );
+    let unknown = times.is_some_and(|t| t.delayed_unknown);
+    let late = unknown || last.delay_minutes.is_some_and(|minutes| minutes >= 1);
+    // A forecast here can be out of date: the train further on, or closed,
+    // is not still to come.
+    let live = unknown || last.expected_total.is_some();
+    let closed = live && call.is_some_and(|call| call.deactivated);
+    if !cancelled && (moved_on || closed) {
+        return None;
+    }
+    if status.expected_total.unwrap_or(shown_total) >= now {
+        return Some(status);
+    }
+    if cancelled && (moved_on || !late) {
+        return None;
+    }
+    let mut held_until = last
+        .expected_total
+        .map_or(shown_total + BOOKED_ONLY_HOLD_MINUTES, |due| {
+            due + OVERDUE_HOLD_MINUTES
+        });
+    if unknown {
+        let hold = if cancelled {
+            CANCELLED_DELAYED_HOLD_MINUTES
+        } else {
+            DELAYED_HOLD_MINUTES
+        };
+        held_until = held_until.max(shown_total + hold);
+    }
+    (held_until >= now).then_some(LiveStatus {
+        status: if cancelled {
+            BoardStatus::Cancelled
+        } else if late {
+            BoardStatus::Delayed
+        } else {
+            BoardStatus::Booked
+        },
+        delay_minutes: None,
+        expected_total: None,
+        overdue: !cancelled && last.expected_total.is_some(),
+    })
 }
 
 /// A Darwin time (`HH:MM`, or `HH:MM:SS`) as minutes of the day.
@@ -523,6 +629,11 @@ pub struct BoardCall {
     /// does not depart it, so the departures board reads it as cancelled
     /// ([`BoardCall::cancelled_on`]); the arrivals board does not.
     pub terminates_here: bool,
+    /// Darwin has an actual time for the service at a later location, so it
+    /// has left this one whatever was reported here ([`DARWIN_SQL`]).
+    pub seen_later: bool,
+    /// Darwin has closed the service: it finished, or will not run.
+    pub deactivated: bool,
 }
 
 impl BoardCall {
@@ -530,6 +641,13 @@ impl BoardCall {
     #[must_use]
     pub fn cancelled_on(&self, kind: BoardKind) -> bool {
         self.call.is_cancelled || (kind == BoardKind::Departures && self.terminates_here)
+    }
+
+    /// Whether Darwin's word elsewhere shows the event `kind`'s board waits
+    /// for is over, with no actual time for it here.
+    #[must_use]
+    pub fn moved_on(&self, kind: BoardKind) -> bool {
+        self.seen_later || (kind == BoardKind::Arrivals && self.departure_at.is_some())
     }
 
     /// Hidden from the public: the platform flags of `DarwinCall`, or the
@@ -655,7 +773,8 @@ macro_rules! seconds_of_day {
 /// `ds_store::darwin::calls_for_trains` (whose reasoning applies), but
 /// narrowed to the station so a board reads a handful of rows, not every
 /// stop of every train. `darwin_services_uid_ssd`, then `darwin_calls`'
-/// primary key on `rid`. Never a scan of `darwin_calls` by station.
+/// primary key on `rid`. Only the late trains are looked for by station
+/// ([`LATE_DEPARTURES_SQL`]).
 ///
 /// `terminates_here`: Darwin cancels a part-cancelled service call by call
 /// and leaves the last call it still runs to uncancelled, so the train
@@ -669,11 +788,16 @@ macro_rules! seconds_of_day {
 /// hours before this one reads as later (which could misread an early call
 /// as a later one). The only call without a later public call is the
 /// destination, so this cannot reach a departures row of a real service.
+///
+/// `seen_later`: any later location of the same run, a passing point
+/// included, has an actual time. "Later" is the same, and also further from
+/// the run's origin (the location with only a departure), so the start of a
+/// service longer than 12 hours is not taken for a later call.
 pub const DARWIN_SQL: &str = concat!(
     "\
 WITH k AS (SELECT DISTINCT * FROM UNNEST($1::text[], $2::date[]) AS k(uid, ssd)), \
 s AS ( \
-    SELECT DISTINCT ON (d.uid, d.ssd) d.rid, d.uid, d.ssd, d.cancel_reason \
+    SELECT DISTINCT ON (d.uid, d.ssd) d.rid, d.uid, d.ssd, d.cancel_reason, d.deactivated \
     FROM k JOIN darwin_services d ON d.uid = k.uid AND d.ssd = k.ssd \
     WHERE NOT d.is_deleted \
     ORDER BY d.uid, d.ssd, d.message_ts DESC \
@@ -682,16 +806,33 @@ SELECT s.uid, s.ssd, s.cancel_reason, c.tiploc, c.wta, c.wtd, c.wtp, c.planned_p
        c.is_cancelled, c.platform, c.platform_confirmed, c.platform_suppressed, \
        c.platform_cis_suppressed, c.platform_basis, c.arrival_et, c.departure_et, \
        c.updated_at, c.departure_at, c.departure_delayed, c.arrival_at, c.arrival_delayed, \
-       c.is_suppressed, COALESCE(e.terminates_here, FALSE) AS terminates_here \
+       c.is_suppressed, COALESCE(e.terminates_here, FALSE) AS terminates_here, \
+       COALESCE(e.seen_later, FALSE) AS seen_later, s.deactivated \
 FROM s \
 JOIN darwin_calls c ON c.rid = s.rid AND c.tiploc = ANY($3::text[]) \
-CROSS JOIN LATERAL (SELECT max(x.schedule_ts) AS newest FROM darwin_calls x WHERE x.rid = s.rid) n \
 CROSS JOIN LATERAL ( \
-    SELECT COALESCE(bool_or(l.is_cancelled), FALSE) \
-           AND NOT COALESCE(bool_or(NOT l.is_cancelled), FALSE) AS terminates_here \
+    SELECT max(x.schedule_ts) AS newest, \
+           (array_agg(x.wtd ORDER BY GREATEST(x.schedule_ts, x.ts_ts) DESC NULLS LAST) \
+               FILTER (WHERE x.wta = '' AND x.wtp = '' AND x.wtd <> ''))[1] AS origin \
+    FROM darwin_calls x WHERE x.rid = s.rid \
+) n \
+CROSS JOIN LATERAL ( \
+    SELECT COALESCE(bool_or(l.is_cancelled) FILTER (WHERE p.is_public), FALSE) \
+           AND NOT COALESCE(bool_or(NOT l.is_cancelled) FILTER (WHERE p.is_public), FALSE) \
+               AS terminates_here, \
+           bool_or(COALESCE(l.arrival_at, l.departure_at, l.pass_at) IS NOT NULL \
+                   AND (n.origin IS NULL OR (",
+    seconds_of_day!("COALESCE(NULLIF(l.wta, ''), NULLIF(l.wtp, ''), NULLIF(l.wtd, ''))"),
+    " - ",
+    seconds_of_day!("n.origin"),
+    " + 86400) % 86400 > (",
+    seconds_of_day!("COALESCE(NULLIF(c.wtd, ''), NULLIF(c.wtp, ''), NULLIF(c.wta, ''))"),
+    " - ",
+    seconds_of_day!("n.origin"),
+    " + 86400) % 86400)) AS seen_later \
     FROM darwin_calls l \
+    CROSS JOIN LATERAL (SELECT l.pta IS NOT NULL OR l.ptd IS NOT NULL AS is_public) p \
     WHERE l.rid = s.rid \
-      AND (l.pta IS NOT NULL OR l.ptd IS NOT NULL) \
       AND (n.newest IS NULL OR GREATEST(l.schedule_ts, l.ts_ts) >= n.newest) \
       AND ((",
     seconds_of_day!("COALESCE(NULLIF(l.wta, ''), NULLIF(l.wtp, ''), NULLIF(l.wtd, ''))"),
@@ -701,6 +842,92 @@ CROSS JOIN LATERAL ( \
 ) e \
 WHERE n.newest IS NULL OR GREATEST(c.schedule_ts, c.ts_ts) >= n.newest"
 );
+
+/// The trains with a public call at the station's TIPLOCs (`$1`) that has no
+/// actual departure and a forecast, or "delayed, time unknown", by the
+/// call's public time, cancelled ones too: `$2` to `$4` are the service
+/// dates and, on each one's clock, the `HH:MM` from and (exclusive) to.
+///
+/// `darwin_calls_tiploc_ssd_ptd`, a partial index: `ptd IS NOT NULL` is for
+/// the planner. The live columns are in no index (that would make every
+/// status update rewrite it), so they are filtered on the rows.
+pub const LATE_DEPARTURES_SQL: &str = "\
+SELECT DISTINCT d.uid, d.ssd, c.departure_et AS due, c.departure_delayed AS delayed \
+FROM UNNEST($2::date[], $3::text[], $4::text[]) AS b(ssd, from_time, to_time) \
+JOIN darwin_calls c ON c.ssd = b.ssd AND c.ptd >= b.from_time AND c.ptd < b.to_time \
+JOIN darwin_services d ON d.rid = c.rid \
+WHERE c.tiploc = ANY($1::text[]) AND c.ptd IS NOT NULL \
+  AND c.departure_at IS NULL AND (c.departure_et IS NOT NULL OR c.departure_delayed) \
+  AND NOT d.is_deleted";
+
+/// [`LATE_DEPARTURES_SQL`] for arrivals. A call the train leaves again is
+/// found by its departure, the one indexed; one it does not leave (it ends
+/// here, or only sets down) by its arrival, over
+/// `darwin_calls_tiploc_ssd_pta_terminating` (`pta IS NOT NULL AND ptd IS NULL`).
+pub const LATE_ARRIVALS_SQL: &str = "\
+WITH b AS (SELECT * FROM UNNEST($2::date[], $3::text[], $4::text[]) AS b(ssd, from_time, to_time)), \
+c AS ( \
+    SELECT c.rid, c.arrival_et, c.arrival_delayed \
+    FROM b JOIN darwin_calls c ON c.ssd = b.ssd AND c.ptd >= b.from_time AND c.ptd < b.to_time \
+    WHERE c.tiploc = ANY($1::text[]) AND c.ptd IS NOT NULL AND c.pta IS NOT NULL \
+      AND c.arrival_at IS NULL \
+    UNION ALL \
+    SELECT c.rid, c.arrival_et, c.arrival_delayed \
+    FROM b JOIN darwin_calls c ON c.ssd = b.ssd AND c.pta >= b.from_time AND c.pta < b.to_time \
+    WHERE c.tiploc = ANY($1::text[]) AND c.pta IS NOT NULL AND c.ptd IS NULL \
+      AND c.arrival_at IS NULL \
+) \
+SELECT DISTINCT d.uid, d.ssd, c.arrival_et AS due, c.arrival_delayed AS delayed \
+FROM c JOIN darwin_services d ON d.rid = c.rid \
+WHERE (c.arrival_et IS NOT NULL OR c.arrival_delayed) AND NOT d.is_deleted";
+
+/// Part of a service date's clock, in minutes: from, and up to but not
+/// including, at most 1440.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Band {
+    pub service_date: NaiveDate,
+    pub from: u32,
+    pub to: u32,
+}
+
+/// The trains booked at the station in `bands` that Darwin may still expect
+/// at minute `now` of the day ([`LATE_DEPARTURES_SQL`],
+/// [`LATE_ARRIVALS_SQL`]): late by an unknown time, or expected no more than
+/// [`OVERDUE_HOLD_MINUTES`] ago. A first cut: [`on_board`] has the last word.
+pub async fn late_trains(
+    pool: &PgPool,
+    kind: BoardKind,
+    tiplocs: &[String],
+    bands: &[Band],
+    now: u32,
+) -> Result<HashSet<(String, NaiveDate)>> {
+    if tiplocs.is_empty() || bands.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let text = |minute: u32| format!("{:02}:{:02}", minute / 60, minute % 60);
+    let dates: Vec<NaiveDate> = bands.iter().map(|b| b.service_date).collect();
+    let from: Vec<String> = bands.iter().map(|b| text(b.from)).collect();
+    let to: Vec<String> = bands.iter().map(|b| text(b.to)).collect();
+    let rows: Vec<(String, NaiveDate, Option<String>, bool)> = sqlx::query_as(match kind {
+        BoardKind::Departures => LATE_DEPARTURES_SQL,
+        BoardKind::Arrivals => LATE_ARRIVALS_SQL,
+    })
+    .bind(tiplocs)
+    .bind(&dates)
+    .bind(&from)
+    .bind(&to)
+    .fetch_all(pool)
+    .await?;
+    // Minutes since the forecast, the short way round midnight.
+    let recent = |due: u32| (now + 1440 + 720 - due) % 1440 <= 720 + OVERDUE_HOLD_MINUTES;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, due, delayed)| {
+            *delayed || due.as_deref().and_then(darwin_minute).is_some_and(recent)
+        })
+        .map(|(uid, date, _, _)| (uid, date))
+        .collect())
+}
 
 /// The booked calls at the station's TIPLOCs for each `(uid, service_date)`
 /// (`schedule_calling_points_full`'s primary key).
@@ -978,7 +1205,7 @@ ORDER BY nxt.uid, nxt.ssd, a.message_ts DESC";
 /// which unit forms the service, so it wins over the inference.
 #[must_use]
 pub fn merge_turnarounds(timetable: &[Turnaround], live: Vec<Turnaround>) -> Vec<Turnaround> {
-    let replaced: std::collections::HashSet<(&str, NaiveDate)> = live
+    let replaced: HashSet<(&str, NaiveDate)> = live
         .iter()
         .map(|t| (t.uid.as_str(), t.service_date))
         .collect();
@@ -1447,6 +1674,8 @@ mod tests {
             arrival_delayed: false,
             is_suppressed: false,
             terminates_here: false,
+            seen_later: false,
+            deactivated: false,
         }
     }
 

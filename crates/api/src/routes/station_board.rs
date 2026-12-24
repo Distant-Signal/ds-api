@@ -7,13 +7,15 @@
 //! Off by default: with `STATION_BOARD_ENABLED` unset or `false` the route
 //! answers `404`.
 //!
-//! Three batched reads, whatever the board's size: the timetable rows
+//! Batched reads, whatever the board's size: the timetable rows
 //! (`schedule_destination_departures`: for departures the search
 //! `GET /public/trains/search` and `schedule-departures` use, for arrivals
 //! the calls at the station over the calling-point index plus the trains
 //! that end there over the primary key's `(service_date, destination_crs)`
 //! prefix), Darwin's locations at the station for those trains
-//! (`darwin_services_uid_ssd`, then `darwin_calls`' primary key) and the CIF
+//! (`darwin_services_uid_ssd`, then `darwin_calls`' primary key), before that
+//! its calls at the station by booked time for the trains running late
+//! (`data::station_board::late_trains`), and the CIF
 //! booked platforms (`schedule_calling_points_full`'s primary key), plus the
 //! station's TIPLOCs and the names. The station's LDBWS board
 //! (`station_samples`, a departures board) is read only for the departures
@@ -38,8 +40,8 @@ use sqlx::PgPool;
 
 use crate::app::{App, Router};
 use crate::data::station_board::{
-    self, BoardCall, BoardKind, BoardPlatformBasis, BoardPlatformStatus, BoardStatus, BookedCall,
-    LDBWS_MAX_AGE_MINUTES, LdbwsKey, Settings,
+    self, Band, BoardCall, BoardKind, BoardPlatformBasis, BoardPlatformStatus, BoardStatus,
+    BookedCall, LDBWS_MAX_AGE_MINUTES, LdbwsKey, LiveStatus, Settings,
 };
 use crate::data::station_board_confidence::{self, PlatformConfidence};
 use crate::data::station_board_live;
@@ -56,16 +58,19 @@ use ds_store::station_groups::StationGroups;
 const DEFAULT_LIMIT: u32 = 8;
 /// The most rows a board may ask for; a larger `limit` is clamped.
 const MAX_LIMIT: u32 = 30;
-/// How far back from now the timetable is read, in minutes: a train booked a
-/// little ago but running late is still on the board.
+/// How far back from now the timetable is read whatever Darwin says, in
+/// minutes: as long as a booked-only train is held
+/// (`station_board::BOOKED_ONLY_HOLD_MINUTES`).
 const LOOKBACK_MINUTES: i32 = 15;
 /// Rows read beyond `limit`: the look-back's, and the ones that have left.
 const EXTRA_ROWS: i64 = 40;
-/// How long past its booked time a row with no live time stays on the board,
-/// in minutes: Darwin's silence is not a departure, so a booked-only train
-/// (Eurostar, any call Darwin does not carry) is held as long as a late one
-/// is read for.
-const BOOKED_ONLY_HOLD_MINUTES: u32 = 15;
+/// How far back from now a train Darwin still expects is looked for, in
+/// minutes. Darwin's times are clock times, so a train 12 hours late reads as
+/// early: there is nothing further back to find.
+const LATE_LOOKBACK_MINUTES: i32 = 720;
+/// How long a stop may be for a late arrival to be found by its departure,
+/// in minutes.
+const LONGEST_STOP_MINUTES: i64 = 120;
 /// How far a call's public (GBTT) arrival may sit from its working one for
 /// the arrivals read's index range to still reach it, in minutes: the same
 /// hour `queries::PUBLIC_WORKING_SLACK_MINUTES` measured for departures.
@@ -152,6 +157,10 @@ pub(crate) struct StationBoardDepartureJson {
     platform_confidence: Option<PlatformConfidence>,
     status: BoardStatus,
     delay_minutes: Option<u32>,
+    /// Darwin's last forecast time has passed with no report since, so
+    /// `expected` and `delayMinutes` are `null`. Tells a `booked` row that
+    /// was running to time from one with no live data (`false`).
+    overdue: bool,
     is_cancelled: bool,
     cancel_reason: Option<String>,
 }
@@ -204,6 +213,10 @@ pub(crate) struct StationBoardArrivalJson {
     platform_confidence: Option<PlatformConfidence>,
     status: BoardStatus,
     delay_minutes: Option<u32>,
+    /// Darwin's last forecast time has passed with no report since, so
+    /// `expected` and `delayMinutes` are `null`. Tells a `booked` row that
+    /// was running to time from one with no live data (`false`).
+    overdue: bool,
     is_cancelled: bool,
     cancel_reason: Option<String>,
 }
@@ -452,6 +465,23 @@ fn is_today(row: &BoardRow, today: NaiveDate) -> bool {
     row.service_date + chrono::Duration::days(i64::from(row.day_offset)) == today
 }
 
+/// The minutes late, as time passed and not as the clock reads: across a
+/// clock change the two differ by an hour. A time in the hour that comes
+/// twice is taken as the first.
+fn delay_minutes(row: &BoardRow, status: &LiveStatus) -> Option<u32> {
+    let by_the_clock = status.delay_minutes?;
+    let instant = |total: u32| {
+        let date = row.service_date + chrono::Duration::days(i64::from(total / 1440));
+        let time = NaiveTime::from_hms_opt(total / 60 % 24, total % 60, 0)?;
+        Some(common::rail_day::london_to_utc(date, time))
+    };
+    let passed = match (instant(status.expected_total?), instant(row.shown_total)) {
+        (Some(expected), Some(booked)) if by_the_clock > 0 => (expected - booked).num_minutes(),
+        _ => return Some(by_the_clock),
+    };
+    Some(u32::try_from(passed).unwrap_or(by_the_clock))
+}
+
 /// What each timetable row's live data says, by position in the rows.
 struct Live<'a> {
     darwin: Option<&'a BoardCall>,
@@ -513,7 +543,8 @@ async fn ldbws_platforms(
 
 /// The first minute of the board still shown, and the first read: the
 /// board's own `depart_from` (train-day minutes of the service date) and
-/// that less the look-back for a late train.
+/// that less the look-back, negative where that is before the service date's
+/// midnight.
 fn board_window(query: &BoardQuery<'_>) -> (i32, i32) {
     let threshold = board_depart_from(query.service_date, query.today, query.now.time());
     let lookback = if query.service_date <= query.today {
@@ -521,7 +552,150 @@ fn board_window(query: &BoardQuery<'_>) -> (i32, i32) {
     } else {
         0
     };
-    (threshold, (threshold - lookback).max(0))
+    (threshold, threshold - lookback)
+}
+
+/// The service dates whose trains can be on the board, each with the minutes
+/// its clock is ahead of the board's: the board's own and, for today, the
+/// one before.
+fn board_dates(query: &BoardQuery<'_>) -> Vec<(NaiveDate, i64)> {
+    let previous = query
+        .service_date
+        .pred_opt()
+        .filter(|_| query.service_date == query.today);
+    std::iter::once((query.service_date, 0))
+        .chain(previous.map(|date| (date, 1440)))
+        .collect()
+}
+
+/// The parts of the board's service dates' clocks that hold the minutes
+/// `from..to` of the board's: a date's trains run into the day after it.
+fn bands(query: &BoardQuery<'_>, from: i64, to: i64) -> Vec<Band> {
+    let mut out = Vec::new();
+    for (service_date, ahead) in board_dates(query) {
+        for shift in [ahead, ahead - 1440] {
+            let clamp = |minute: i64| u32::try_from((minute + shift).clamp(0, 1440)).unwrap_or(0);
+            let (from, to) = (clamp(from), clamp(to));
+            if from < to {
+                out.push(Band {
+                    service_date,
+                    from,
+                    to,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The timetable rows of the trains `$2` on the date `$1` at the stations
+/// `$3`, of the operators `$4` (all when `NULL`): their departures.
+static LATE_DEPARTURE_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} AND can_board IS NOT FALSE",
+        late_rows_sql("", "origin_crs")
+    )
+});
+/// The same trains' calls there, for the arrivals board.
+static LATE_CALL_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} AND can_alight IS NOT FALSE",
+        late_rows_sql("", "origin_crs")
+    )
+});
+/// The same trains' ends there, one row each.
+static LATE_TERMINI_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} ORDER BY train_uid, day_offset, scheduled",
+        late_rows_sql("DISTINCT ON (train_uid)", "destination_crs")
+    )
+});
+
+fn late_rows_sql(distinct: &str, station: &str) -> String {
+    format!(
+        "SELECT {distinct} {BOARD_COLUMNS} FROM schedule_destination_departures \
+         WHERE service_date = $1 AND train_uid = ANY($2) AND {station} = ANY($3) \
+           AND ($4::text[] IS NULL OR operator_atoc = ANY($4))"
+    )
+}
+
+/// The rows of the trains booked before the board's window (up to
+/// [`LATE_LOOKBACK_MINUTES`] ago) that Darwin still expects: Darwin's calls
+/// at the station say which (`station_board::late_trains`), then the
+/// timetable gives those trains' rows. A later date has none.
+async fn late_rows(
+    pool: &PgPool,
+    query: &BoardQuery<'_>,
+    members: &[String],
+    tiplocs: &[String],
+) -> anyhow::Result<Vec<BoardRow>> {
+    if query.service_date > query.today {
+        return Ok(Vec::new());
+    }
+    let (threshold, read_from) = board_window(query);
+    let from = i64::from(threshold - LATE_LOOKBACK_MINUTES);
+    let to = i64::from(read_from);
+    let bands = match query.kind {
+        BoardKind::Departures => bands(query, from, to),
+        BoardKind::Arrivals => bands(query, from, to + LONGEST_STOP_MINUTES),
+    };
+    let now = minute_of(query.now.time());
+    let trains = station_board::late_trains(pool, query.kind, tiplocs, &bands, now).await?;
+    let mut rows = Vec::new();
+    for (date, _) in board_dates(query) {
+        let uids: Vec<&str> = trains
+            .iter()
+            .filter(|(_, service_date)| *service_date == date)
+            .map(|(uid, _)| uid.as_str())
+            .collect();
+        if uids.is_empty() {
+            continue;
+        }
+        let read = |sql: &'static str| {
+            sqlx::query_as::<_, ScheduleRow>(sql)
+                .bind(date)
+                .bind(&uids)
+                .bind(members)
+                .bind(query.operators)
+                .fetch_all(pool)
+        };
+        match query.kind {
+            BoardKind::Departures => {
+                let read = read(&LATE_DEPARTURE_ROWS_SQL).await?;
+                rows.extend(read.iter().filter_map(|raw| departure_row(raw, date)));
+            }
+            BoardKind::Arrivals => {
+                let calls = read(&LATE_CALL_ROWS_SQL).await?;
+                rows.extend(calls.iter().filter_map(|raw| arrival_row(raw, date, false)));
+                let ends = read(&LATE_TERMINI_ROWS_SQL).await?;
+                rows.extend(ends.iter().filter_map(|raw| arrival_row(raw, date, true)));
+            }
+        }
+    }
+    // Only the late visits of a train that calls more than once.
+    rows.retain(|row| (from..to).contains(&board_total(row, query.service_date)));
+    Ok(rows)
+}
+
+/// A timetable row as a departures board row, as [`parse_row`] reads the
+/// search's.
+fn departure_row(raw: &ScheduleRow, service_date: NaiveDate) -> Option<BoardRow> {
+    let (time, offset) = raw.shown_departure();
+    let day_offset = u32::try_from(offset).ok()?;
+    Some(BoardRow {
+        station_crs: raw.origin_crs.clone(),
+        uid: raw.train_uid.clone(),
+        service_date,
+        working: raw.scheduled,
+        shown: time.format("%H:%M").to_string(),
+        day_offset,
+        shown_total: day_offset * 1440 + minute_of(time),
+        destination_crs: raw.destination_crs.clone(),
+        origin_crs: None,
+        terminates: false,
+        operator: raw.operator_atoc.clone(),
+        headcode: raw.headcode.clone(),
+    })
 }
 
 /// The departures board's timetable rows, or `None` when the station has no
@@ -540,14 +714,31 @@ async fn departure_rows(
     let wanted = i64::from(query.limit) + EXTRA_ROWS;
     let mut rows: Vec<BoardRow> = Vec::new();
     let mut published = false;
-    for member in members {
+    // Just after midnight the look-back starts on the day before, whose
+    // trains booked before midnight are a read of their own.
+    let mut searches = vec![(query.service_date, read_from.max(0), None)];
+    if query.service_date == query.today
+        && read_from < 0
+        && let Some(previous) = query.service_date.pred_opt()
+    {
+        searches.push((previous, read_from + 1440, Some(1439)));
+    }
+    let reads: Vec<(&String, NaiveDate, i32, Option<i32>)> = members
+        .iter()
+        .flat_map(|member| {
+            searches
+                .iter()
+                .map(move |&(d, from, to)| (member, d, from, to))
+        })
+        .collect();
+    for (member, service_date, depart_from, depart_to) in reads {
         let page = queries::search_schedule_calling_point_departures(
             pool,
             &queries::CallingPointSearch {
                 station_crs: member,
-                service_date: query.service_date,
-                depart_from: read_from,
-                depart_to: None,
+                service_date,
+                depart_from,
+                depart_to,
                 true_origin_crs: None,
                 terminates_at: None,
                 stops_at: None,
@@ -557,7 +748,7 @@ async fn departure_rows(
                 stop_filter: None,
                 // Yesterday's trains still running after its midnight, for a
                 // board read just after London midnight.
-                across_midnight: query.service_date == query.today,
+                across_midnight: service_date == query.today,
                 after: None,
                 limit: wanted,
             },
@@ -565,7 +756,10 @@ async fn departure_rows(
         .await?;
         // `None`: no timetable published for the date, whichever member.
         let Some(page) = page else {
-            return Ok(None);
+            if service_date == query.service_date {
+                return Ok(None);
+            }
+            continue;
         };
         published = true;
         rows.extend(
@@ -715,21 +909,15 @@ async fn arrival_rows(
     // The earliest working departure a row on the board can have: an hour
     // under the first minute read (a public time may be an hour off the
     // working one).
-    let first_minute =
-        u32::try_from((read_from - PUBLIC_ARRIVAL_SLACK_MINUTES).max(0)).unwrap_or(0);
-    // A board of an earlier service date starts after its day-0 band ends.
-    let first_working = NaiveTime::from_hms_opt(first_minute / 60, first_minute % 60, 0);
-    let day_zero = first_working.is_some() && first_minute < 1440;
-    let first_working = first_working.unwrap_or(NaiveTime::MIN);
-    let mut dates = vec![(query.service_date, day_zero)];
-    if query.service_date == query.today
-        && let Some(previous) = query.service_date.pred_opt()
-    {
-        dates.push((previous, false));
-    }
+    let first_minute = i64::from(read_from - PUBLIC_ARRIVAL_SLACK_MINUTES);
     let mut rows: Vec<BoardRow> = Vec::new();
     let mut any_read = false;
-    for (date, same_day) in dates {
+    for (date, ahead) in board_dates(query) {
+        // `None`: the date's own day is over by then.
+        let first_minute = u32::try_from((first_minute + ahead).max(0)).unwrap_or(0);
+        let first_working = NaiveTime::from_hms_opt(first_minute / 60, first_minute % 60, 0);
+        let same_day = first_working.is_some();
+        let first_working = first_working.unwrap_or(NaiveTime::MIN);
         // Each member on its own, as for departures: its calls (an ordered
         // range of the calling-point index) and its termini.
         let mut calls: Vec<ScheduleRow> = Vec::new();
@@ -842,7 +1030,7 @@ async fn build_board(
         BoardKind::Departures => departure_rows(pool, query, &members).await?,
         BoardKind::Arrivals => arrival_rows(pool, query, &members).await?,
     };
-    let rows = match rows {
+    let mut rows = match rows {
         Some(rows) => rows,
         // No timetable rows on the date: a station that exists (closed for
         // engineering works, say) has an empty board; anything else is
@@ -851,17 +1039,20 @@ async fn build_board(
         None => return Ok(None),
     };
 
+    // The read itself was cut: rows after the last one read may be on the
+    // board too.
+    let read_cap = usize::try_from(i64::from(query.limit) + EXTRA_ROWS).unwrap_or(usize::MAX);
+    let read_cut = rows.len() >= read_cap;
+    let tiplocs = station_board::tiplocs_for_crs(pool, &members).await?;
+    rows.extend(late_rows(pool, query, &members, &tiplocs).await?);
+    sort_and_cut(&mut rows, query, i64::MAX);
+
     let mut trains: Vec<(String, NaiveDate)> = rows
         .iter()
         .map(|row| (row.uid.clone(), row.service_date))
         .collect();
     trains.sort_unstable();
     trains.dedup();
-    let tiplocs = if trains.is_empty() {
-        Vec::new()
-    } else {
-        station_board::tiplocs_for_crs(pool, &members).await?
-    };
     let darwin = station_board::darwin_calls_at(pool, &trains, &tiplocs).await?;
     let booked = station_board::booked_calls_at(pool, &trains, &tiplocs).await?;
     let live: Vec<Live<'_>> = rows
@@ -899,48 +1090,34 @@ async fn build_board(
     // The rows still on the board, cut to `limit`: only these ask for a
     // prediction.
     let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
-    let read_cap = usize::try_from(i64::from(query.limit) + EXTRA_ROWS).unwrap_or(usize::MAX);
     let mut has_more = false;
-    let mut on_board: Vec<usize> = Vec::new();
+    let mut on_board: Vec<(usize, LiveStatus)> = Vec::new();
     for (index, (row, live)) in rows.iter().zip(&live).enumerate() {
-        let times = live.darwin.map(|call| call.times(kind));
-        let status = station_board::live_status(times, row.shown_total);
-        // Gone: the train has left (arrived), or it is not due any more. A
-        // row with no live time (booked only, or "delayed, time unknown")
-        // is due until its look-back is over, not just to its booked minute:
-        // nothing says it left.
-        let hold = if status.expected_total.is_none() && status.status != BoardStatus::Cancelled {
-            BOOKED_ONLY_HOLD_MINUTES
-        } else {
-            0
-        };
-        let due = status.expected_total.unwrap_or(row.shown_total) + hold;
-        let gone = times.is_some_and(|t| t.gone);
         // On the row's own service date's clock: a train of the day before
         // counts its minutes from that day's midnight.
         let from = board_depart_from(row.service_date, query.today, query.now.time());
-        let past = u32::try_from(from).is_ok_and(|from| due < from);
-        if gone || past {
+        let from = u32::try_from(from).unwrap_or(0);
+        let Some(status) = station_board::on_board(live.darwin, kind, row.shown_total, from) else {
             continue;
-        }
+        };
         if on_board.len() >= limit {
             // One more row than `limit` is on the board.
             has_more = true;
             break;
         }
-        on_board.push(index);
+        on_board.push((index, status));
     }
-    // The read itself was cut: rows after the last one read may be on the
-    // board too.
-    has_more |= rows.len() >= read_cap;
+    has_more |= read_cut;
     // Predictions from the inbound working, for the departures with no
     // platform of their own (a hidden one included). An arrival's platform
     // is where it arrives, so the arrivals board has none.
     let needs_prediction: Vec<(String, NaiveDate)> = match kind {
         BoardKind::Departures => on_board
             .iter()
-            .filter(|&&i| !from_board.contains_key(&i) && has_no_public_platform(live[i].darwin))
-            .map(|&i| (rows[i].uid.clone(), rows[i].service_date))
+            .filter(|&&(i, _)| {
+                !from_board.contains_key(&i) && has_no_public_platform(live[i].darwin)
+            })
+            .map(|&(i, _)| (rows[i].uid.clone(), rows[i].service_date))
             .collect(),
         BoardKind::Arrivals => Vec::new(),
     };
@@ -955,10 +1132,8 @@ async fn build_board(
     .await?;
 
     let mut kept: Vec<(usize, StationBoardDepartureJson)> = Vec::new();
-    for index in on_board {
+    for (index, status) in on_board {
         let (row, live) = (&rows[index], &live[index]);
-        let times = live.darwin.map(|call| call.times(kind));
-        let status = station_board::live_status(times, row.shown_total);
         let resolved = station_board::resolve_platform(
             live.darwin.map(|call| call.platform_view_on(kind)),
             from_board.get(&index).map(String::as_str),
@@ -1002,7 +1177,8 @@ async fn build_board(
                 platform_basis: resolved.basis,
                 platform_confidence,
                 status: status.status,
-                delay_minutes: status.delay_minutes,
+                delay_minutes: delay_minutes(row, &status),
+                overdue: status.overdue,
                 is_cancelled,
                 cancel_reason: live
                     .darwin
@@ -1157,6 +1333,7 @@ impl StationBoardArrivalJson {
             platform_confidence: row.platform_confidence,
             status: row.status,
             delay_minutes: row.delay_minutes,
+            overdue: row.overdue,
             is_cancelled: row.is_cancelled,
             cancel_reason: row.cancel_reason,
         }
@@ -1420,6 +1597,8 @@ mod tests {
             arrival_delayed: false,
             is_suppressed: false,
             terminates_here: false,
+            seen_later: false,
+            deactivated: false,
         }
     }
 
@@ -1721,8 +1900,9 @@ mod db_tests {
             "INSERT INTO darwin_calls \
                 (rid, tiploc, wtd, ssd, is_cancelled, platform, platform_confirmed, \
                  platform_suppressed, platform_cis_suppressed, is_suppressed, departure_et, \
-                 departure_at, departure_delayed, arrival_et, arrival_at, arrival_delayed, wta) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+                 departure_at, departure_delayed, arrival_et, arrival_at, arrival_delayed, wta, pta, ptd) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+                     NULLIF(LEFT($17, 5), ''), NULLIF(LEFT($3, 5), ''))",
         )
         .bind(&rid)
         .bind(TIPLOC)
@@ -2686,7 +2866,7 @@ mod db_tests {
                 platform: Some("2"),
                 arrival_forecast: Some("10:03"),
                 // Its DEPARTURE data is something else entirely.
-                actual: Some("09:55"),
+                forecast: Some("10:20"),
                 ..Darwin::default()
             },
         )
@@ -3027,6 +3207,667 @@ mod db_tests {
             get(&router, "/stations/ZBT/board").await.0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    fn london(raw: &str) -> chrono::DateTime<Utc> {
+        raw.parse().unwrap()
+    }
+
+    fn expected(at: &str) -> Darwin<'_> {
+        Darwin {
+            forecast: Some(at),
+            ..Darwin::default()
+        }
+    }
+
+    /// A train stays on the departures board until Darwin says it left,
+    /// however long ago it was booked, and one that is over does not.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_late_train_stays_until_it_leaves(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(london("2099-11-04T10:16:00Z"));
+        station(&pool).await;
+        let delayed = || Darwin {
+            delayed: true,
+            ..Darwin::default()
+        };
+        for (uid, booked, call) in [
+            // On the board: 40 minutes late, nearly five hours late, and
+            // late by an unknown time (one with a forecast since passed).
+            ("ZL0001", "10:00", expected("10:40")),
+            ("ZL0002", "06:00", expected("10:50")),
+            ("ZL0003", "09:00", delayed()),
+            (
+                "ZL0004",
+                "09:10",
+                Darwin {
+                    delayed: true,
+                    ..expected("09:30")
+                },
+            ),
+            // Not: left late, never reported, late by an unknown time for
+            // over two hours, cancelled and past its last forecast.
+            (
+                "ZL0005",
+                "09:00",
+                Darwin {
+                    actual: Some("10:05"),
+                    ..expected("10:05")
+                },
+            ),
+            ("ZL0006", "07:00", expected("07:05")),
+            ("ZL0007", "08:00", delayed()),
+            (
+                "ZL0008",
+                "09:20",
+                Darwin {
+                    cancelled: true,
+                    ..expected("10:05")
+                },
+            ),
+            // Not: it now ends here, Darwin has closed it.
+            ("ZL0009", "09:25", expected("10:05")),
+            ("ZL0010", "09:30", delayed()),
+        ] {
+            timetable(&pool, DATE, uid, &format!("{booked}:00"), 0, None, None).await;
+            darwin(&pool, DATE, uid, booked, call).await;
+        }
+        other_call(&pool, "ZL0009", "ZZZ1", "09:40:00", true, true).await;
+        sqlx::query("UPDATE darwin_services SET deactivated = true WHERE uid = 'ZL0010'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The timetable's word alone is held 15 minutes, as before.
+        timetable(&pool, DATE, "ZL0011", "10:00:00", 0, None, None).await;
+        timetable(&pool, DATE, "ZL0012", "10:01:00", 0, None, None).await;
+        timetable(&pool, DATE, "ZL0013", "10:30:00", 0, None, None).await;
+        sqlx::query(
+            "UPDATE schedule_destination_departures SET operator_atoc = 'ZX' \
+             WHERE train_uid = 'ZL0002'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO tocs (atoc_code, name, legal_name) VALUES ('ZQ', 'Zed', 'Zed')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let router = router(pool, enabled(&[]));
+        let (all, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+        assert_eq!(
+            uids(&all),
+            ["ZL0002", "ZL0003", "ZL0004", "ZL0001", "ZL0012", "ZL0013"]
+        );
+        assert_eq!(all["hasMore"], false);
+        let late = row(&all, "ZL0001");
+        assert_eq!(late["status"], "delayed");
+        assert_eq!(late["scheduled"], "10:00");
+        assert_eq!(late["expected"], "10:40");
+        assert_eq!(late["delayMinutes"], 40);
+        assert_eq!(row(&all, "ZL0002")["delayMinutes"], 290);
+        for uid in ["ZL0003", "ZL0004"] {
+            let unknown = row(&all, uid);
+            assert_eq!(unknown["status"], "delayed", "{uid}");
+            assert_eq!(unknown["expected"], Value::Null, "{uid}");
+            assert_eq!(unknown["delayMinutes"], Value::Null, "{uid}");
+        }
+        // The late trains count for `limit` and `hasMore`, in booked order.
+        let (two, _) = board(&router, "/stations/ZBA/board?limit=2").await;
+        assert_eq!(uids(&two), ["ZL0002", "ZL0003"]);
+        assert_eq!(two["hasMore"], true);
+        let (six, _) = board(&router, "/stations/ZBA/board?limit=6").await;
+        assert_eq!(six["hasMore"], false);
+        let (filtered, _) = board(&router, "/stations/ZBA/board?limit=30&operator=ZQ").await;
+        assert_eq!(
+            uids(&filtered),
+            ["ZL0003", "ZL0004", "ZL0001", "ZL0012", "ZL0013"]
+        );
+    }
+
+    /// Just after midnight the trains booked before it are still there: the
+    /// late ones, and the booked-only ones for their 15 minutes.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn the_board_after_midnight_keeps_late_trains_booked_before_it(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(london("2099-11-05T00:05:00Z"));
+        station(&pool).await;
+        for (uid, booked, forecast) in [
+            ("ZL0020", "23:55", "00:20"),
+            ("ZL0021", "22:00", "00:30"),
+            ("ZL0022", "23:52", "23:52"),
+        ] {
+            timetable(&pool, DATE, uid, &format!("{booked}:00"), 0, None, None).await;
+            darwin(&pool, DATE, uid, booked, expected(forecast)).await;
+        }
+        timetable(&pool, DATE, "ZL0023", "23:50:00", 0, None, None).await;
+        timetable(&pool, DATE, "ZL0024", "23:49:00", 0, None, None).await;
+        timetable(&pool, "2099-11-05", "ZL0025", "00:10:00", 0, None, None).await;
+        let router = router(pool, enabled(&[]));
+        let (today, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+        assert_eq!(uids(&today), ["ZL0021", "ZL0023", "ZL0020", "ZL0025"]);
+        let late = row(&today, "ZL0020");
+        assert_eq!(late["serviceDate"], DATE);
+        assert_eq!(late["dayOffset"], 0);
+        assert_eq!(late["expected"], "00:20");
+        assert_eq!(late["expectedDayOffset"], 1);
+        assert_eq!(late["delayMinutes"], 25);
+        assert_eq!(row(&today, "ZL0023")["status"], "booked");
+        // The board of the date they belong to has them too.
+        let (before, _) = board(&router, "/stations/ZBA/board?date=2099-11-04").await;
+        assert_eq!(uids(&before), ["ZL0021", "ZL0023", "ZL0020"]);
+    }
+
+    /// Hours after midnight, the previous date's trains booked either side
+    /// of it are still found.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_previous_dates_train_hours_late_stays(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(london("2099-11-05T02:00:00Z"));
+        station(&pool).await;
+        timetable(&pool, DATE, "ZL0030", "23:30:00", 0, None, None).await;
+        darwin(&pool, DATE, "ZL0030", "23:30", expected("02:10")).await;
+        timetable(&pool, DATE, "ZL0031", "00:30:00", 1, None, None).await;
+        darwin(&pool, DATE, "ZL0031", "00:30", expected("02:20")).await;
+        timetable(&pool, DATE, "ZL0032", "00:40:00", 1, None, None).await;
+        timetable(&pool, "2099-11-05", "ZL0033", "03:00:00", 0, None, None).await;
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board").await;
+        assert_eq!(uids(&board), ["ZL0030", "ZL0031", "ZL0033"]);
+        assert_eq!(row(&board, "ZL0031")["dayOffset"], 1);
+        assert_eq!(row(&board, "ZL0031")["delayMinutes"], 110);
+    }
+
+    /// The night the clocks go forward: 00:59 is followed by 02:00, and a
+    /// late train from before the change is still on the board. In summer
+    /// the board's clock is London's, not UTC's.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_late_train_stays_across_the_clock_change(pool: PgPool) {
+        // 02:05 BST, 65 minutes after midnight.
+        let _now = crate::routes::pin_london_now_for_tests(london("2027-03-28T01:05:00Z"));
+        station(&pool).await;
+        timetable(&pool, "2027-03-27", "ZL0040", "23:50:00", 0, None, None).await;
+        darwin(&pool, "2027-03-27", "ZL0040", "23:50", expected("02:20")).await;
+        timetable(&pool, "2027-03-27", "ZL0041", "23:40:00", 0, None, None).await;
+        darwin(&pool, "2027-03-27", "ZL0041", "23:40", expected("01:30")).await;
+        timetable(&pool, "2027-03-28", "ZL0042", "02:30:00", 0, None, None).await;
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board").await;
+        assert_eq!(uids(&board), ["ZL0040", "ZL0042"]);
+        // 23:50 GMT to 02:20 BST is an hour and a half.
+        assert_eq!(row(&board, "ZL0040")["expected"], "02:20");
+        assert_eq!(row(&board, "ZL0040")["delayMinutes"], 90);
+    }
+
+    /// A train Darwin has seen later in its run, or has closed, has left,
+    /// whatever the last forecast here says. Only a report from after this
+    /// call in the same run counts: not the visit before of a train that
+    /// calls twice, nor the start of a service over 12 hours long.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_train_seen_further_on_has_left_whatever_its_forecast(pool: PgPool) {
+        const BEFORE: &str = "2099-11-03";
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        for (uid, booked, forecast) in [
+            ("ZL0100", "10:00", "10:20"),
+            ("ZL0101", "10:05", "10:21"),
+            ("ZL0102", "09:30", "10:10"),
+        ] {
+            timetable(&pool, DATE, uid, &format!("{booked}:00"), 0, None, None).await;
+            darwin(&pool, DATE, uid, booked, expected(forecast)).await;
+        }
+        let seen = async |uid: &str, date: &str| {
+            sqlx::query(
+                "UPDATE darwin_calls SET departure_at = left(COALESCE(NULLIF(wta, ''), wtd), 5) \
+                 WHERE tiploc = 'ZZZ1' AND rid = $1",
+            )
+            .bind(format!("{date}-{uid}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        // Seen at the next stop.
+        other_call(&pool, "ZL0100", "ZZZ1", "10:09:00", true, false).await;
+        seen("ZL0100", DATE).await;
+        sqlx::query("UPDATE darwin_services SET deactivated = true WHERE uid = 'ZL0101'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Calls here at 09:30 and 10:30, and was seen between the two.
+        sqlx::query(
+            "INSERT INTO schedule_destination_departures \
+                (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                 public_departure, operator_atoc) \
+             VALUES ($1, 'ZBB', '10:30', 'ZL0102', $2, '10:30', 'ZQ')",
+        )
+        .bind(date(DATE))
+        .bind(CRS)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO darwin_calls (rid, tiploc, wta, wtd, ptd, ssd, departure_et) \
+             VALUES ($1, $2, '10:29', '10:30', '10:30', $3, '10:40')",
+        )
+        .bind(format!("{DATE}-ZL0102"))
+        .bind(TIPLOC)
+        .bind(date(DATE))
+        .execute(&pool)
+        .await
+        .unwrap();
+        other_call(&pool, "ZL0102", "ZZZ1", "10:00:00", true, false).await;
+        seen("ZL0102", DATE).await;
+        // Left at 21:00 the evening before, over 13 hours before it is here.
+        timetable(&pool, BEFORE, "ZL0103", "10:35:00", 1, None, None).await;
+        let long = Darwin {
+            wta: "10:33",
+            ..expected("10:45")
+        };
+        darwin(&pool, BEFORE, "ZL0103", "10:35", long).await;
+        sqlx::query(
+            "INSERT INTO darwin_calls (rid, tiploc, wtd, ptd, ssd) \
+             VALUES ($1, 'ZZZ1', '21:00', '21:00', $2)",
+        )
+        .bind(format!("{BEFORE}-ZL0103"))
+        .bind(date(BEFORE))
+        .execute(&pool)
+        .await
+        .unwrap();
+        seen("ZL0103", BEFORE).await;
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board").await;
+        let on: Vec<(&str, &str)> = board["departures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                let text = |key: &str| d[key].as_str().unwrap();
+                (text("uid"), text("expected"))
+            })
+            .collect();
+        assert_eq!(on, [("ZL0102", "10:40"), ("ZL0103", "10:45")]);
+    }
+
+    /// Cancelled while running late: shown as cancelled until its forecast's
+    /// hold is over, or for at least 30 minutes where its time was unknown,
+    /// on both boards. Darwin closes such a service early, which does not end that.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_late_train_that_is_cancelled_stays_as_cancelled(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        let cancelled = |call: Darwin<'static>| Darwin {
+            cancelled: true,
+            platform: Some("4"),
+            ..call
+        };
+        for (uid, booked, call) in [
+            // Last expected at 10:20, at 09:55, and by an unknown time
+            // (booked 30 minutes ago, and 31).
+            ("ZL0090", "09:20", cancelled(expected("10:20"))),
+            ("ZL0091", "09:21", cancelled(expected("09:55"))),
+            (
+                "ZL0092",
+                "09:30",
+                cancelled(Darwin {
+                    delayed: true,
+                    ..Darwin::default()
+                }),
+            ),
+            (
+                "ZL0089",
+                "09:29",
+                cancelled(Darwin {
+                    delayed: true,
+                    ..Darwin::default()
+                }),
+            ),
+            // It gets here and goes no further.
+            ("ZL0093", "09:23", expected("10:10")),
+            // Gone: over 5 minutes past the last forecast, never late.
+            ("ZL0094", "09:24", cancelled(expected("09:54"))),
+            ("ZL0095", "09:58", cancelled(expected("09:58"))),
+            ("ZL0096", "09:59", cancelled(Darwin::default())),
+            ("ZL0097", "10:05", cancelled(Darwin::default())),
+        ] {
+            timetable(&pool, DATE, uid, &format!("{booked}:00"), 0, None, None).await;
+            darwin(&pool, DATE, uid, booked, call).await;
+        }
+        other_call(&pool, "ZL0093", "ZZZ1", "10:40:00", true, true).await;
+        sqlx::query("UPDATE darwin_services SET deactivated = true WHERE uid = 'ZL0090'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (uid, wta, forecast) in [("ZL0098", "09:30", "10:30"), ("ZL0099", "09:31", "09:54")] {
+            arriving(&pool, DATE, &Arriving::ends(uid, &format!("{wta}:00"))).await;
+            let call = Darwin {
+                wta,
+                arrival_forecast: Some(forecast),
+                ..cancelled(Darwin::default())
+            };
+            darwin(&pool, DATE, uid, "", call).await;
+        }
+        let router = router(pool, enabled(&[]));
+        let (departures, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+        assert_eq!(
+            uids(&departures),
+            ["ZL0090", "ZL0091", "ZL0093", "ZL0092", "ZL0097"]
+        );
+        for uid in uids(&departures) {
+            let row = row(&departures, uid);
+            assert_eq!(row["status"], "cancelled", "{uid}");
+            assert_eq!(row["isCancelled"], true, "{uid}");
+            assert_eq!(row["expected"], Value::Null, "{uid}");
+            assert_eq!(row["delayMinutes"], Value::Null, "{uid}");
+            assert_eq!(row["platform"], Value::Null, "{uid}");
+        }
+        let (board, _) = board(&router, "/stations/ZBA/board?board=arrivals&limit=30").await;
+        assert_eq!(arrivals(&board), ["ZL0098"]);
+        assert_eq!(arrival(&board, "ZL0098")["status"], "cancelled");
+    }
+
+    /// A cancelled train marked "delayed, time unknown" nearly always has a
+    /// forecast too. It goes at the later of 5 minutes past the forecast and
+    /// 30 minutes past its booked time, also across midnight.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_cancelled_unknown_delay_goes_at_the_later_hold(pool: PgPool) {
+        station(&pool).await;
+        for (uid, booked, forecast) in [
+            ("ZL0100", "10:00", "10:02"),
+            ("ZL0101", "10:01", "10:40"),
+            ("ZL0102", "23:50", "23:52"),
+        ] {
+            timetable(&pool, DATE, uid, &format!("{booked}:00"), 0, None, None).await;
+            let call = Darwin {
+                cancelled: true,
+                delayed: true,
+                ..expected(forecast)
+            };
+            darwin(&pool, DATE, uid, booked, call).await;
+        }
+        let router = router(pool, enabled(&[]));
+        for (now, uid, there) in [
+            // Past the forecast's hold, and the last minute of the 30.
+            ("2099-11-04T10:08:00Z", "ZL0100", true),
+            ("2099-11-04T10:30:00Z", "ZL0100", true),
+            ("2099-11-04T10:31:00Z", "ZL0100", false),
+            // The forecast's hold is the later one.
+            ("2099-11-04T10:45:00Z", "ZL0101", true),
+            ("2099-11-04T10:46:00Z", "ZL0101", false),
+            // Booked before midnight.
+            ("2099-11-05T00:20:00Z", "ZL0102", true),
+            ("2099-11-05T00:21:00Z", "ZL0102", false),
+        ] {
+            let _now = crate::routes::pin_london_now_for_tests(london(now));
+            let (board, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+            assert_eq!(uids(&board).contains(&uid), there, "{uid} at {now}");
+            if there {
+                let row = row(&board, uid);
+                assert_eq!(row["status"], "cancelled", "{uid} at {now}");
+                assert_eq!(row["expected"], Value::Null, "{uid} at {now}");
+                assert_eq!(row["overdue"], false, "{uid} at {now}");
+            }
+        }
+    }
+
+    /// The clocks go back at 02:00 on 2027-10-31, so 01:00 to 01:59 comes
+    /// twice, and Darwin's `HH:MM` does not say which. A train due in it
+    /// with no report is dropped after its hold, reads as still to come in
+    /// the second hour, and goes for good at the same minute; one that has
+    /// left stays gone.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn an_unreported_train_can_return_for_the_repeated_hour(pool: PgPool) {
+        const NIGHT: &str = "2027-10-31";
+        station(&pool).await;
+        timetable(&pool, NIGHT, "ZL0045", "00:30:00", 0, None, None).await;
+        darwin(&pool, NIGHT, "ZL0045", "00:30", expected("01:40")).await;
+        timetable(&pool, NIGHT, "ZL0046", "00:31:00", 0, None, None).await;
+        let left = Darwin {
+            actual: Some("01:41"),
+            ..expected("01:40")
+        };
+        darwin(&pool, NIGHT, "ZL0046", "00:31", left).await;
+        timetable(&pool, NIGHT, "ZL0047", "04:00:00", 0, None, None).await;
+        let router = router(pool, enabled(&[]));
+        for (now, status) in [
+            // 01:35, 01:45 and 01:46, before the change.
+            ("2027-10-31T00:35:00Z", Some("delayed")),
+            ("2027-10-31T00:45:00Z", Some("delayed")),
+            ("2027-10-31T00:46:00Z", None),
+            // 01:00, 01:45 and 01:46 again, then 02:00.
+            ("2027-10-31T01:00:00Z", Some("delayed")),
+            ("2027-10-31T01:45:00Z", Some("delayed")),
+            ("2027-10-31T01:46:00Z", None),
+            ("2027-10-31T02:00:00Z", None),
+        ] {
+            let _now = crate::routes::pin_london_now_for_tests(london(now));
+            let (board, _) = board(&router, "/stations/ZBA/board").await;
+            let mut on = vec!["ZL0047"];
+            if let Some(status) = status {
+                on.insert(0, "ZL0045");
+                assert_eq!(uids(&board), on, "{now}");
+                assert_eq!(row(&board, "ZL0045")["status"], status, "{now}");
+            }
+            assert_eq!(uids(&board), on, "{now}");
+        }
+    }
+
+    /// Past its expected minute with no actual time, a train is held for
+    /// five minutes, never `onTime` and with no expected time, unless
+    /// Darwin has seen it further on or closed it.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn an_overdue_train_with_no_report_is_held_briefly(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        for (uid, booked, forecast) in [
+            ("ZL0050", "09:54", "09:54"),
+            ("ZL0051", "09:55", "09:55"),
+            ("ZL0052", "09:20", "09:58"),
+            ("ZL0053", "09:57", "09:57"),
+            ("ZL0054", "09:58", "09:58"),
+            ("ZL0055", "10:00", "10:00"),
+        ] {
+            timetable(&pool, DATE, uid, &format!("{booked}:00"), 0, None, None).await;
+            darwin(&pool, DATE, uid, booked, expected(forecast)).await;
+        }
+        timetable(&pool, DATE, "ZL0056", "09:56:00", 0, None, None).await;
+        // Passed a later point, though nothing was reported here.
+        other_call(&pool, "ZL0053", "ZZZ1", "09:59:00", false, false).await;
+        sqlx::query("UPDATE darwin_calls SET pass_at = '09:59' WHERE tiploc = 'ZZZ1' AND rid = $1")
+            .bind(format!("{DATE}-ZL0053"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE darwin_services SET deactivated = true WHERE uid = 'ZL0054'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board").await;
+        assert_eq!(uids(&board), ["ZL0052", "ZL0051", "ZL0056", "ZL0055"]);
+        for (uid, status) in [("ZL0051", "booked"), ("ZL0052", "delayed")] {
+            let held = row(&board, uid);
+            assert_eq!(held["status"], status, "{uid}");
+            assert_eq!(held["expected"], Value::Null, "{uid}");
+            assert_eq!(held["expectedDayOffset"], Value::Null, "{uid}");
+            assert_eq!(held["delayMinutes"], Value::Null, "{uid}");
+            assert_eq!(held["overdue"], true, "{uid}");
+        }
+        // `booked` for want of any live data is not overdue.
+        assert_eq!(row(&board, "ZL0056")["status"], "booked");
+        assert_eq!(row(&board, "ZL0056")["overdue"], false);
+        assert_eq!(row(&board, "ZL0055")["overdue"], false);
+        assert_eq!(row(&board, "ZL0055")["status"], "onTime");
+        assert_eq!(row(&board, "ZL0055")["expected"], "10:00");
+    }
+
+    /// A train that calls twice: the visit it has made is gone, the late one
+    /// it has still to make is there, and the other way round.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn each_visit_of_a_late_train_is_judged_on_its_own(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        for (uid, first_actual) in [("ZL0060", Some("08:05")), ("ZL0061", None)] {
+            timetable(&pool, DATE, uid, "08:00:00", 0, None, None).await;
+            sqlx::query(
+                "INSERT INTO schedule_destination_departures \
+                    (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                     public_departure, operator_atoc) \
+                 VALUES ($1, 'ZBB', '09:30', $2, $3, '09:30', 'ZQ')",
+            )
+            .bind(date(DATE))
+            .bind(uid)
+            .bind(CRS)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let first = Darwin {
+                actual: first_actual,
+                ..expected("10:20")
+            };
+            darwin(&pool, DATE, uid, "08:00", first).await;
+            sqlx::query(
+                "INSERT INTO darwin_calls (rid, tiploc, wtd, ptd, ssd, departure_et) \
+                 VALUES ($1, $2, '09:30', '09:30', $3, '10:40')",
+            )
+            .bind(format!("{DATE}-{uid}"))
+            .bind(TIPLOC)
+            .bind(date(DATE))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board").await;
+        let visits: Vec<(&str, &str)> = board["departures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| (d["uid"].as_str().unwrap(), d["scheduled"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            visits,
+            [
+                ("ZL0061", "08:00"),
+                ("ZL0060", "09:30"),
+                ("ZL0061", "09:30")
+            ]
+        );
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_group_board_keeps_its_members_late_trains(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        let _groups = GroupsGuard::hold(zed_groups());
+        seed_zed_group(&pool).await;
+        group_departure(&pool, "ZG0009", "ZGB", "ZGBTIP", "09:00:00", None).await;
+        group_darwin(&pool, "ZG0009", "ZGBTIP", "09:00", "7").await;
+        sqlx::query("UPDATE darwin_calls SET departure_et = '10:30' WHERE rid = $1")
+            .bind(format!("{DATE}-ZG0009"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let router = router(pool, enabled(&[]));
+        for (crs, first) in [("ZGA", "ZG0009"), ("ZGB", "ZG0009")] {
+            let (board, _) = board(&router, &format!("/stations/{crs}/board?limit=30")).await;
+            assert_eq!(uids(&board)[0], first, "{crs}");
+            assert_eq!(uids(&board).iter().filter(|u| **u == first).count(), 1);
+            assert_eq!(row(&board, first)["stationCrs"], "ZGB");
+        }
+    }
+
+    /// The arrivals board keeps late trains the same way: a through call, a
+    /// long stop, a train that ends here, and one from before midnight.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_late_arrival_stays_until_it_arrives(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(london("2099-11-05T00:10:00Z"));
+        station(&pool).await;
+        let due = |wta: &'static str, at: &'static str| Darwin {
+            wta,
+            arrival_forecast: Some(at),
+            ..Darwin::default()
+        };
+        for (train, wtd, call) in [
+            (
+                Arriving::calls("ZL0070", "22:00:00", "22:02:00"),
+                "22:02",
+                due("22:00", "00:40"),
+            ),
+            (
+                Arriving::calls("ZL0071", "22:10:00", "23:20:00"),
+                "23:20",
+                due("22:10", "00:50"),
+            ),
+            (
+                Arriving::ends("ZL0072", "23:50:00"),
+                "",
+                due("23:50", "00:20"),
+            ),
+            // Arrived; never reported; cancelled and past its forecast.
+            (
+                Arriving::ends("ZL0073", "23:00:00"),
+                "",
+                Darwin {
+                    arrival_actual: Some("00:01"),
+                    ..due("23:00", "00:01")
+                },
+            ),
+            (
+                Arriving::ends("ZL0074", "23:10:00"),
+                "",
+                due("23:10", "23:15"),
+            ),
+            (
+                Arriving::ends("ZL0075", "23:20:00"),
+                "",
+                Darwin {
+                    cancelled: true,
+                    ..due("23:20", "00:04")
+                },
+            ),
+            // Due 3 minutes ago: held, but not once it has left again.
+            (
+                Arriving::ends("ZL0076", "23:58:00"),
+                "",
+                due("23:58", "00:07"),
+            ),
+            (
+                Arriving::calls("ZL0077", "23:57:00", "23:59:00"),
+                "23:59",
+                Darwin {
+                    actual: Some("00:09"),
+                    ..due("23:57", "00:07")
+                },
+            ),
+        ] {
+            arriving(&pool, DATE, &train).await;
+            darwin(&pool, DATE, train.uid, wtd, call).await;
+        }
+        // Booked only: 15 minutes, across midnight too.
+        arriving(&pool, DATE, &Arriving::ends("ZL0078", "23:56:00")).await;
+        arriving(&pool, DATE, &Arriving::ends("ZL0079", "23:54:00")).await;
+        arriving(&pool, "2099-11-05", &Arriving::ends("ZL0080", "00:41:00")).await;
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board?board=arrivals&limit=30").await;
+        assert_eq!(
+            arrivals(&board),
+            ["ZL0070", "ZL0071", "ZL0072", "ZL0078", "ZL0076", "ZL0080"]
+        );
+        let late = arrival(&board, "ZL0072");
+        assert_eq!(late["delayMinutes"], 30);
+        assert_eq!(late["expectedDayOffset"], 1);
+        assert_eq!(late["terminates"], true);
+        let held = arrival(&board, "ZL0076");
+        assert_eq!(held["status"], "delayed");
+        assert_eq!(held["expected"], Value::Null);
     }
 
     #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
@@ -3876,6 +4717,51 @@ mod db_tests {
         .await;
         assert!(tiploc_plan.contains("tiploc_crs_crs_idx"), "{tiploc_plan}");
 
+        // The late trains: Darwin's calls by station, over the partial
+        // indexes the migrations made.
+        // Many stations, so an index by station is worth choosing.
+        sqlx::query(
+            "INSERT INTO darwin_calls (rid, tiploc, wta, wtd, ssd, pta, ptd) \
+             SELECT 'R' || i, 'T' || (i % 400), t, t, '2099-11-04', t, \
+                    CASE WHEN i % 5 > 0 THEN t END \
+             FROM generate_series(1, 20000) AS i, \
+                  LATERAL (SELECT to_char(make_time(i % 24, i % 60, 0), 'HH24:MI') AS t) AS x",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE darwin_calls")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (sql, indexes) in [
+            (
+                station_board::LATE_DEPARTURES_SQL,
+                &["darwin_calls_tiploc_ssd_ptd"][..],
+            ),
+            (
+                station_board::LATE_ARRIVALS_SQL,
+                &[
+                    "darwin_calls_tiploc_ssd_ptd",
+                    "darwin_calls_tiploc_ssd_pta_terminating",
+                ][..],
+            ),
+        ] {
+            let sql = sql
+                .replace("$1", "ARRAY['ZBATIP']")
+                .replace("$2", "ARRAY['2099-11-04']")
+                .replace("$3", "ARRAY['02:00']")
+                .replace("$4", "ARRAY['09:45']");
+            let late_plan = plan(&pool, &sql).await;
+            for index in indexes {
+                assert!(late_plan.contains(index), "{index}: {late_plan}");
+            }
+            assert!(
+                !late_plan.contains("Seq Scan on darwin_calls"),
+                "{late_plan}"
+            );
+        }
+
         // Planner statistics from a table shaped like the real one: many
         // stations and destinations, so an index is worth choosing.
         sqlx::query(
@@ -3911,7 +4797,20 @@ mod db_tests {
             termini_plan.contains("schedule_destination_departures_pkey"),
             "{termini_plan}"
         );
-        for plan in [&calls_plan, &termini_plan] {
+        let late_plan = plan(
+            &pool,
+            &LATE_DEPARTURE_ROWS_SQL
+                .replace("$1", "'2099-11-04'::date")
+                .replace("$2", "ARRAY['U1', 'U2']")
+                .replace("$3", "ARRAY['O1']")
+                .replace("$4", "NULL::text[]"),
+        )
+        .await;
+        assert!(
+            late_plan.contains("schedule_destination_departures_train_uid_service_date"),
+            "{late_plan}"
+        );
+        for plan in [&calls_plan, &termini_plan, &late_plan] {
             assert!(
                 !plan.contains("Seq Scan on schedule_destination_departures"),
                 "{plan}"
@@ -4070,8 +4969,8 @@ mod db_tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO darwin_calls \
-                (rid, tiploc, wtd, ssd, platform, platform_confirmed, departure_et) \
-             VALUES ($1, $2, $3, $4, $5, true, $3)",
+                (rid, tiploc, wtd, ptd, ssd, platform, platform_confirmed, departure_et) \
+             VALUES ($1, $2, $3, $3, $4, $5, true, $3)",
         )
         .bind(&rid)
         .bind(tiploc)

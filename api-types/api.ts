@@ -5123,7 +5123,13 @@ platformBasis: StationBoardPlatformBasis | null,
  * How far to trust a `likely` platform, as on a departure; `null` for
  * every other status.
  */
-platformConfidence: StationBoardPlatformConfidence | null, status: StationBoardStatus, delayMinutes: number | null, isCancelled: boolean, cancelReason: string | null, };
+platformConfidence: StationBoardPlatformConfidence | null, status: StationBoardStatus, delayMinutes: number | null, 
+/**
+ * Darwin's last forecast time has passed with no report since, so
+ * `expected` and `delayMinutes` are `null`. Tells a `booked` row that
+ * was running to time from one with no live data (`false`).
+ */
+overdue: boolean, isCancelled: boolean, cancelReason: string | null, };
 
 /**
  * One row of the board.
@@ -5185,7 +5191,13 @@ platformBasis: StationBoardPlatformBasis | null,
  * where it is often wrong; `standard`: any other prediction); `null`
  * for every other status.
  */
-platformConfidence: StationBoardPlatformConfidence | null, status: StationBoardStatus, delayMinutes: number | null, isCancelled: boolean, cancelReason: string | null, };
+platformConfidence: StationBoardPlatformConfidence | null, status: StationBoardStatus, delayMinutes: number | null, 
+/**
+ * Darwin's last forecast time has passed with no report since, so
+ * `expected` and `delayMinutes` are `null`. Tells a `booked` row that
+ * was running to time from one with no live data (`false`).
+ */
+overdue: boolean, isCancelled: boolean, cancelReason: string | null, };
 
 /**
  * Which board: the services leaving the station or the ones arriving.
