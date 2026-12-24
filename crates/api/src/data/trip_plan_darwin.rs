@@ -20,11 +20,22 @@
 //! 4. Otherwise (no TRUST state, or a stale one) Darwin's forecast
 //!    (`arrival_et`/`departure_et`), as an estimate.
 //!
+//! A call Darwin has cancelled gives no times but says so
+//! ([`StopDarwin::cancelled`]); a call it has no location for gives nothing
+//! (`None`), which is never read as a cancellation. For `/Trips/plan`
+//! ([`crate::data::trip_plan_live::fetch_train_lives_for_plan`]) a cancelled
+//! call is one the train no longer makes, unless TRUST has reported the
+//! train arriving at or leaving it (DS-1004).
+//!
 //! The Darwin read is one batched query per call of `fetch_train_lives`
 //! (the trains of the plan being annotated or re-planned, at most
 //! `TRIP_PLAN_LIVE_MAX_TRAINS` in all), through `darwin_services_uid_ssd`
 //! and `darwin_calls`' primary key. It is skipped for an empty train list.
-//! Journey feasibility, journey breaks and notifications do not use it.
+//! Journey feasibility, and the journey breaks and notifications that follow
+//! from it, use the times only with `JOURNEY_TIGHT_CONNECTIONS` on, and never
+//! the cancellations. A search made for a journey (its alternatives, a
+//! break's suggestions, a regular journey's plan) is a plan like
+//! `/Trips/plan`'s and uses both.
 //!
 //! Darwin's times are `HH:MM` Europe/London strings. Each is dated against
 //! the call's own scheduled instant ([`resolve_london_estimate_near`]), so
@@ -90,9 +101,12 @@ impl DarwinFill {
     }
 }
 
-/// Darwin's times for one stop of a train, as instants.
+/// What Darwin says about one stop of a train: its times, as instants, or
+/// that the call is cancelled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StopDarwin {
+    /// Darwin has cancelled the call; no times are given with it.
+    pub cancelled: bool,
     pub arrival_actual: Option<DateTime<Utc>>,
     pub arrival_forecast: Option<DateTime<Utc>>,
     pub departure_actual: Option<DateTime<Utc>>,
@@ -188,22 +202,27 @@ fn instant_near(raw: Option<&str>, scheduled: Option<DateTime<Utc>>) -> Option<D
     resolve_london_estimate_near(scheduled?, parse_minute(raw)?)
 }
 
-/// Darwin's times for each of `stops` (index for index), `None` for a stop
-/// Darwin has no location for, or has cancelled. Times are dated against
-/// the stop's public time (the one a delay is measured against).
+/// What Darwin says about each of `stops` (index for index): `None` for a
+/// stop Darwin has no location for (nothing known), and only
+/// [`StopDarwin::cancelled`] for a call it has cancelled. Times are dated
+/// against the stop's public time (the one a delay is measured against).
 pub fn resolve(stops: &[JourneyStop], train: &TrainCalls) -> Vec<Option<StopDarwin>> {
     (0..stops.len())
         .map(|index| {
             let matched = find_call(stops, index, &train.calls)?;
             let call = &train.calls[matched];
             if call.is_cancelled {
-                return None;
+                return Some(StopDarwin {
+                    cancelled: true,
+                    ..StopDarwin::default()
+                });
             }
             let actuals = &train.actuals[matched];
             let timetable = &stops[index].timetable;
             let arrival = timetable.scheduled_arrival();
             let departure = timetable.scheduled_departure();
             Some(StopDarwin {
+                cancelled: false,
                 arrival_actual: instant_near(actuals.arrival.as_deref(), arrival),
                 arrival_forecast: instant_near(call.arrival_et.as_deref(), arrival),
                 departure_actual: instant_near(actuals.departure.as_deref(), departure),
@@ -214,14 +233,11 @@ pub fn resolve(stops: &[JourneyStop], train: &TrainCalls) -> Vec<Option<StopDarw
 }
 
 #[cfg(test)]
-mod tests {
-    use chrono::Duration;
-    use schedule_query::CallingPointKind;
+pub(crate) mod test_support {
+    use super::{Actuals, DarwinCall, TrainCalls};
 
-    use super::*;
-    use crate::data::journey::test_support::stop;
-
-    fn call(tiploc: &str, wta: &str, wtd: &str) -> DarwinCall {
+    /// A Push Port location with no live data: `(tiploc, wta, wtd)`.
+    pub(crate) fn call(tiploc: &str, wta: &str, wtd: &str) -> DarwinCall {
         DarwinCall {
             tiploc: tiploc.to_string(),
             wta: wta.to_string(),
@@ -239,6 +255,30 @@ mod tests {
             updated_at: "2026-09-28T07:00:00Z".parse().expect("instant"),
         }
     }
+
+    /// A train's locations, each `(tiploc, wta, wtd, cancelled)`.
+    pub(crate) fn train_calls(calls: &[(&str, &str, &str, bool)]) -> TrainCalls {
+        TrainCalls {
+            calls: calls
+                .iter()
+                .map(|&(tiploc, wta, wtd, is_cancelled)| DarwinCall {
+                    is_cancelled,
+                    ..call(tiploc, wta, wtd)
+                })
+                .collect(),
+            actuals: vec![Actuals::default(); calls.len()],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+    use schedule_query::CallingPointKind;
+
+    use super::test_support::{call, train_calls};
+    use super::*;
+    use crate::data::journey::test_support::stop;
 
     fn train(calls: Vec<DarwinCall>, actuals: Vec<(Option<&str>, Option<&str>)>) -> TrainCalls {
         TrainCalls {
@@ -330,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_or_unmatched_location_gives_nothing() {
+    fn a_cancelled_location_says_so_without_times_and_an_unmatched_one_gives_nothing() {
         let stops = vec![
             timed("YORK", Some("2026-09-28T09:00:00Z"), None),
             timed("LEEDS", Some("2026-09-28T09:30:00Z"), None),
@@ -339,7 +379,73 @@ mod tests {
         cancelled.arrival_et = Some("10:20".to_string());
         cancelled.is_cancelled = true;
         let found = resolve(&stops, &train(vec![cancelled], vec![(None, None)]));
-        assert_eq!(found, [None, None]);
+        assert_eq!(found, [CANCELLED, None]);
+    }
+
+    const CANCELLED: Option<StopDarwin> = Some(StopDarwin {
+        cancelled: true,
+        arrival_actual: None,
+        arrival_forecast: None,
+        departure_actual: None,
+        departure_forecast: None,
+    });
+
+    #[test]
+    fn a_reinstated_call_is_not_cancelled() {
+        let stops = vec![timed("YORK", Some("2026-09-28T09:00:00Z"), None)];
+        let at = |cancelled| resolve(&stops, &train_calls(&[("YORK", "10:00", "", cancelled)]));
+        assert_eq!(at(true), [CANCELLED]);
+        assert_eq!(at(false), [Some(StopDarwin::default())]);
+    }
+
+    /// A train that calls twice at one station, with one visit cancelled:
+    /// only that visit is, and a cancelled visit at neither booked time is
+    /// not guessed to be either of them.
+    #[test]
+    fn a_cancelled_visit_does_not_cancel_the_other_visit() {
+        let stops = vec![
+            timed("YORK", Some("2026-09-28T09:00:00Z"), None),
+            timed("LEEDS", Some("2026-09-28T09:30:00Z"), None),
+            timed("YORK", Some("2026-09-28T10:00:00Z"), None),
+        ];
+        let running = Some(StopDarwin::default());
+        for (first, second) in [(true, false), (false, true)] {
+            let found = resolve(
+                &stops,
+                &train_calls(&[
+                    ("YORK", "10:00", "", first),
+                    ("LEEDS", "10:30", "", false),
+                    ("YORK", "11:00", "", second),
+                ]),
+            );
+            let expected = |cancelled| if cancelled { CANCELLED } else { running };
+            assert_eq!(found, [expected(first), running, expected(second)]);
+        }
+        let found = resolve(&stops, &train_calls(&[("YORK", "11:45", "", true)]));
+        assert_eq!(found, [None, None, None]);
+    }
+
+    /// Where a train now ends short, Darwin may cancel the booked location
+    /// and add an arrival-only one: the train still arrives, whichever row is
+    /// read first.
+    #[test]
+    fn a_visit_with_a_cancelled_and_a_running_location_is_not_cancelled() {
+        let stops = vec![timed(
+            "YORK",
+            Some("2026-09-28T09:00:00Z"),
+            Some("2026-09-28T09:02:00Z"),
+        )];
+        let booked = ("YORK", "10:00", "10:02", true);
+        let arrival_only = ("YORK", "10:00", "", false);
+        for calls in [[booked, arrival_only], [arrival_only, booked]] {
+            assert_eq!(
+                resolve(&stops, &train_calls(&calls)),
+                [Some(StopDarwin::default())],
+                "{calls:?}"
+            );
+        }
+        let both = [booked, ("YORK", "10:00", "", true)];
+        assert_eq!(resolve(&stops, &train_calls(&both)), [CANCELLED]);
     }
 
     #[test]

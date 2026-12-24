@@ -11,7 +11,7 @@ repository's `docs/superpowers/specs`.
 - **In-search snapshot** (`TRIP_PLAN_LIVE_IN_SEARCH`): every train of the
   date TRUST knows to be cancelled or late, from `train_current_state` alone,
   so the first search already runs on live times. TRUST only.
-- **Per-train reads** (`fetch_train_lives_with_darwin`): the trains of the
+- **Per-train reads** (`fetch_train_lives_for_plan`): the trains of the
   plan being annotated or re-planned, at most `TRIP_PLAN_LIVE_MAX_TRAINS`
   (60), inside the lookback and horizon window. TRUST movements and state,
   `train_reasons`, the station boards (Darwin's LDBWS departures) and the
@@ -37,6 +37,18 @@ read one by one:
 4. Otherwise, with no TRUST state or a stale one, the Push Port forecast
    (`arrival_et`, `departure_et`), as an estimate.
 
+A call the Push Port has cancelled (`darwin_calls.is_cancelled`) gives no
+times and is not served (DS-1004), unless TRUST has reported the train
+arriving at or leaving it. A leg that boards or alights there is `cancelled`,
+its itinerary `liveFeasible: false`, and the plan is searched again without
+it. Where Darwin cancels every later call and leaves the train's new last
+call uncancelled, no leg can leave from that call, and the Push Port does not
+stop a leg alighting there. A departure board that shows the train cancelled
+at that call still does (distant-signal#464). Darwin may instead cancel the
+booked location and add an arrival-only (or, for a new start, departure-only)
+one for the same visit: the one not cancelled counts.
+A call the Push Port has no location for is not known, never cancelled.
+
 A train with no `trains` row at all (TRUST has never seen it) is read too,
 and kept only if the Push Port gave it something.
 
@@ -46,14 +58,22 @@ resolve correctly (`eta_blend::resolve_london_estimate_near`). A call is
 found in the Push Port's locations as the platform overlay does
 (`pushport_platform::find_call`).
 
-The read is one query per call of `fetch_train_lives_with_darwin`, through
+The read is one query per call of `fetch_train_lives_for_plan`, through
 `darwin_services_uid_ssd` and `darwin_calls`' primary key, and is skipped for
 an empty train list. A failed read is logged and the plan is annotated from
 TRUST and boards only.
 
-Not changed: journey feasibility, journey breaks and notifications read
-trains with `fetch_train_lives`, which has no Darwin; the in-search snapshot
-reads no `darwin_calls`.
+The searches made for a journey (`plan_for_journey`: its alternatives, a
+break's suggestions, a regular journey's plan) are the same planner, so they
+avoid a call the Push Port has cancelled too. With `results=options` the
+re-plan budget can run out on such a train: it is then served marked
+cancelled, and never labelled `fastest` or `leavesLatest`.
+
+Not changed: journey feasibility, and the journey breaks and notifications
+that follow from it, read trains with `fetch_train_lives`, which has no
+Darwin, or with `JOURNEY_TIGHT_CONNECTIONS` on
+`fetch_train_lives_with_darwin`, which has the Push Port's times but not its
+cancellations; the in-search snapshot reads no `darwin_calls`.
 
 `TRIP_PLAN_LIVE_DARWIN_ENABLED` (default `true`) turns the Push Port fill
 off. `distant_signal_api_trip_plan_darwin_fallback_total{kind="actuals"|"forecasts"}`
