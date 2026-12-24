@@ -20,22 +20,20 @@ yanked = "deny"
 # check-deny-ignores.py step fails an undated or expired one).
 ignore = [
     # rsa: Marvin timing attack on private-key operations (RUSTSEC-2023-0071);
-    # patched only in rsa >= 0.10.0. Pulled in by
-    # sqlx-mysql (sqlx's MySQL driver, a lockfile-only dependency of
-    # sqlx-macros-core; unused) and openidconnect, which only verifies RS256
-    # ID-token signatures with the IdP's public keys, so no RSA private-key
-    # operation is reachable.
-    # Re-read at the date: bump rsa when its dependents allow, else renew.
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 via sqlx-mysql (unused) and openidconnect (public-key verification only); patched only in rsa 0.10" }, # expires 2027-05-17
-    # chrono: an informational "unmaintained" advisory (RUSTSEC-2026-0543),
-    # not a vulnerability. All versions are affected and no patched release
-    # exists. chrono is a direct dependency across the Distant-Signal Rust
-    # repositories, plus the sqlx, schemars, ts-rs, oauth2 and openidconnect
-    # integrations; the advisory suggests jiff or time, but a move is a
-    # cross-repo effort (time zones already moved to jiff, in ds-core's
-    # common::zone). Revisit before the expiry: migrate if a plan exists,
-    # else re-read the advisory and renew.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (informational, no patched version); a move to jiff or time is a cross-repo effort" }, # expires 2027-02-17
+    # patched only in rsa >= 0.10.0. Pulled in by openidconnect 4.1.0 only,
+    # which verifies RS256 ID-token signatures with the IdP's public keys, so
+    # no RSA private-key operation is reachable. (Cargo.lock also lists it
+    # under sqlx-mysql, which no build here compiles.)
+    # Re-read at the date: bump rsa when openidconnect allows, else renew.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 only via openidconnect 4.1.0 (public-key verification only); patched only in rsa 0.10" }, # expires 2027-05-17
+    # chrono: informational "unmaintained" advisory (RUSTSEC-2026-0543), not a
+    # vulnerability. All versions are affected and no patched release exists.
+    # The Distant-Signal Rust repositories use it for dates throughout,
+    # with the sqlx, schemars, ts-rs, oauth2 and openidconnect integrations.
+    # Renewed 2026-12-24 (DS-992): the move to jiff was approved and has
+    # started, but crosses every repository. Re-read at the date: remove once
+    # the move is done, else renew.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (informational, no patched version); the cross-repo move to jiff has started" }, # expires 2027-03-24
 ]
 
 [licenses]
