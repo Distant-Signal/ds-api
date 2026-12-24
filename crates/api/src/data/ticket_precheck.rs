@@ -490,6 +490,25 @@ mod tests {
     }
 
     #[test]
+    fn a_central_directory_past_the_end_record_is_rejected() {
+        let mut zip = train_pkpass();
+        let eocd = find_eocd(&zip).unwrap();
+        zip[eocd + 16..eocd + 20].copy_from_slice(&(eocd as u32).to_le_bytes());
+        assert_unacceptable(precheck_pkpass(&zip), "out of bounds");
+    }
+
+    #[test]
+    fn an_entry_count_that_does_not_match_the_directory_is_rejected() {
+        for (count, needle) in [(2u16, "more central"), (4, "fewer central")] {
+            let mut zip = train_pkpass();
+            let eocd = find_eocd(&zip).unwrap();
+            zip[eocd + 8..eocd + 10].copy_from_slice(&count.to_le_bytes());
+            zip[eocd + 10..eocd + 12].copy_from_slice(&count.to_le_bytes());
+            assert_unacceptable(precheck_pkpass(&zip), needle);
+        }
+    }
+
+    #[test]
     fn an_encrypted_entry_is_rejected() {
         let mut zip = train_pkpass();
         let at = central_entry(&zip, "manifest.json");

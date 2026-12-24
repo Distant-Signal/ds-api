@@ -58,6 +58,22 @@ async fn a_parser_error_in_the_child_comes_back_as_unparseable() {
     }
 }
 
+/// Damage only a full read finds: the checksum recorded for `pass.json` is
+/// wrong, which the pre-checks don't look at.
+#[tokio::test]
+async fn a_damaged_pass_json_in_the_child_comes_back_as_unparseable() {
+    let mut bytes = fixtures::zip_with(&[("pass.json", &fixtures::train_pass_json())]);
+    let central = bytes
+        .windows(4)
+        .position(|window| window == b"PK\x01\x02")
+        .expect("central directory entry");
+    bytes[central + 16] ^= 0xff;
+    match default_parser().parse(TicketKind::Pkpass, bytes).await {
+        Err(ParseFailure::Unparseable(_)) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_panic_in_the_child_is_caught_and_reported() {
     match default_parser().run(ChildMode::TestPanic, Vec::new()).await {
