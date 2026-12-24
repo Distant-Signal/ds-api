@@ -6,6 +6,8 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 
 use crate::app::{App, Router};
@@ -141,8 +143,8 @@ struct SubscribeKeys {
 /// Real push endpoints are well under 1 KB (FCM, Mozilla autopush and
 /// Apple's web push all issue a few hundred characters).
 const MAX_PUSH_ENDPOINT_CHARS: usize = 2048;
-/// `p256dh` is a 65-byte P-256 point and `auth` a 16-byte secret, both
-/// base64url: 87 and 22 characters. The bounds leave room for padding.
+/// Longer than any real `p256dh` or `auth` (87 and 22 characters), so an
+/// oversized one is refused before it is decoded.
 const MAX_P256DH_CHARS: usize = 128;
 const MAX_AUTH_CHARS: usize = 64;
 
@@ -163,11 +165,13 @@ async fn check_push_endpoint(endpoint: &str) -> Result<(), (StatusCode, String)>
         })
 }
 
-fn is_base64url(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+/// Whether `p256dh` is an uncompressed P-256 point (65 bytes, the first
+/// 0x04) and `auth` a 16-byte secret, both unpadded base64url: what the Push
+/// API gives (RFC 8291 §2.1, §3.2) and what the notifier encrypts with.
+fn are_push_keys(p256dh: &str, auth: &str) -> bool {
+    let decode = |value: &str| URL_SAFE_NO_PAD.decode(value).unwrap_or_default();
+    let point = decode(p256dh);
+    point.len() == 65 && point[0] == 0x04 && decode(auth).len() == 16
 }
 
 /// Size and shape checks on the subscription body (API-7). Without them
@@ -176,7 +180,7 @@ fn validate_subscribe_request(body: &SubscribeRequest) -> Result<(), String> {
     super::validate_short_text("The push endpoint", &body.endpoint, MAX_PUSH_ENDPOINT_CHARS)?;
     super::validate_short_text("The push key", &body.keys.p256dh, MAX_P256DH_CHARS)?;
     super::validate_short_text("The push secret", &body.keys.auth, MAX_AUTH_CHARS)?;
-    if !is_base64url(&body.keys.p256dh) || !is_base64url(&body.keys.auth) {
+    if !are_push_keys(&body.keys.p256dh, &body.keys.auth) {
         return Err("The push subscription keys aren't in the expected format.".to_string());
     }
     Ok(())
@@ -324,11 +328,23 @@ mod tests {
     }
 
     #[test]
-    fn keys_that_are_not_base64url_are_rejected() {
+    fn keys_in_another_format_are_rejected() {
+        let encode = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+        let point = URL_SAFE_NO_PAD.decode(REAL_P256DH).expect("base64url");
+        let mut other_prefix = point.clone();
+        other_prefix[0] = 0x05;
+        let mut long = point.clone();
+        long.push(0);
         for (p256dh, auth) in [
             (REAL_P256DH, "not base64!"),
             ("<script>", REAL_AUTH),
             ("", REAL_AUTH),
+            (REAL_P256DH, ""),
+            (encode(&point[..64]).as_str(), REAL_AUTH),
+            (encode(&long).as_str(), REAL_AUTH),
+            (encode(&other_prefix).as_str(), REAL_AUTH),
+            (REAL_P256DH, encode(&[7; 15]).as_str()),
+            (REAL_P256DH, encode(&[7; 17]).as_str()),
         ] {
             assert!(
                 validate_subscribe_request(&request("https://push.example/x", p256dh, auth))
