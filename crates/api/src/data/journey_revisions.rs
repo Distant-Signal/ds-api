@@ -26,16 +26,21 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
+
+use crate::data::booked_call::BookedCall;
+use crate::data::journey::{self, HeldCalls};
+use crate::data::leg_visit::{self, BoardingHint, ReadCalls};
 
 /// The legs of journey `$1` as a snapshot for revision `$2`: one
 /// `journey_revision_legs` row per leg, in `leg_order`. The same SELECT
 /// as the backfill migration (`20261023090500_journey_revisions_backfill.sql`),
 /// so a snapshot never depends on which wrote it. Booked times are the
 /// train's public (else working) times at the leg's stations, else the
-/// pin's departure; a leg with no train yet gets none.
+/// pin's departure; a leg with no train yet gets none. [`book_picked_calls`]
+/// then corrects those of a leg with its calls picked.
 const SNAPSHOT_LEGS: &str = "\
 INSERT INTO journey_revision_legs \
     (revision_id, position, source_leg_id, kind, train_uid, service_date, trains_id, \
@@ -193,11 +198,7 @@ async fn insert_revision(
     .bind(meta.is_none())
     .fetch_one(&mut *conn)
     .await?;
-    sqlx::query(SNAPSHOT_LEGS)
-        .bind(journey_id)
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
+    snapshot_legs(conn, journey_id, id).await?;
     Ok(id)
 }
 
@@ -210,15 +211,138 @@ pub async fn ensure_booked(conn: &mut sqlx::PgConnection, journey_id: i64) -> an
     insert_revision(conn, journey_id, 1, None).await
 }
 
-/// Rewrites revision `revision_id`'s legs from the journey's current legs,
-/// keeping the booked times of every leg whose train, date and stations
-/// are unchanged (or, for an untracked leg, whose planned times are).
-async fn refresh(
+/// Writes revision `revision_id`'s legs from the journey's current ones.
+async fn snapshot_legs(
     conn: &mut sqlx::PgConnection,
     journey_id: i64,
     revision_id: i64,
 ) -> anyhow::Result<()> {
+    sqlx::query(SNAPSHOT_LEGS)
+        .bind(journey_id)
+        .bind(revision_id)
+        .execute(&mut *conn)
+        .await?;
+    book_picked_calls(conn, revision_id).await
+}
+
+/// A leg with its calls picked (`data::booked_call`), as `data::leg_visit`
+/// reads it. `origin` and `destination` are the revision's.
+#[derive(sqlx::FromRow)]
+struct PickedLeg {
+    source_leg_id: i64,
+    trains_id: i64,
+    origin: String,
+    destination: String,
+    service_date: NaiveDate,
+    depart_after: Option<NaiveTime>,
+    depart_before: Option<NaiveTime>,
+    booked_departure: Option<DateTime<Utc>>,
+    booked_arrival: Option<DateTime<Utc>>,
+    pin_departure: Option<DateTime<Utc>>,
+    /// What the revision has booked.
+    plan_departure: Option<DateTime<Utc>>,
+    plan_arrival: Option<DateTime<Utc>>,
+}
+
+impl PickedLeg {
+    fn picked(&self) -> BookedCall {
+        BookedCall {
+            departure: self.booked_departure,
+            arrival: self.booked_arrival,
+        }
+    }
+
+    /// The calls the leg boards and ends at when `picked` are the times stored
+    /// on it, as every page reads them. `None` for a train that calls once at
+    /// each station, or whose calls are not held.
+    fn calls(&self, held: &HeldCalls, picked: BookedCall) -> Option<ReadCalls> {
+        leg_visit::read_calls(
+            held,
+            &self.origin,
+            &self.destination,
+            BoardingHint {
+                service_date: Some(self.service_date),
+                depart_after: self.depart_after,
+                depart_before: self.depart_before,
+                pin_departure: self.pin_departure,
+                booked: picked,
+                ..BoardingHint::default()
+            },
+        )
+    }
+}
+
+/// The train legs of revision `revision_id` that are still the journey's.
+async fn picked_legs(
+    conn: &mut sqlx::PgConnection,
+    revision_id: i64,
+) -> anyhow::Result<Vec<PickedLeg>> {
+    Ok(sqlx::query_as(
+        "SELECT rl.source_leg_id, ts.trains_id, rl.origin_crs AS origin, \
+                rl.destination_crs AS destination, jl.service_date, jl.depart_after, \
+                jl.depart_before, jl.booked_departure, jl.booked_arrival, \
+                CASE WHEN UPPER(TRIM(ts.pin_origin_crs)) = rl.origin_crs \
+                     THEN ts.pin_scheduled_departure END AS pin_departure, \
+                rl.booked_departure AS plan_departure, rl.booked_arrival AS plan_arrival \
+         FROM journey_revision_legs rl \
+         JOIN journey_legs jl ON jl.id = rl.source_leg_id \
+         JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
+         WHERE rl.revision_id = $1 AND ts.trains_id IS NOT NULL \
+           AND rl.origin_crs IS NOT NULL AND rl.destination_crs IS NOT NULL",
+    )
+    .bind(revision_id)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Books each leg of revision `revision_id` that has its calls picked at the
+/// times those calls have now. Only where the times stored still name calls of
+/// the train: else the snapshot's own rule stands. A train that calls once at
+/// each station is booked here too: the snapshot reads each time in the hour
+/// that repeats when the clocks go back by itself, so it can put the arrival
+/// before the departure.
+async fn book_picked_calls(conn: &mut sqlx::PgConnection, revision_id: i64) -> anyhow::Result<()> {
+    for leg in picked_legs(conn, revision_id).await? {
+        if leg.picked().is_empty() {
+            continue;
+        }
+        let held = journey::held_calls(conn, leg.trains_id).await?;
+        let times = match leg.calls(&held, leg.picked()) {
+            Some(calls) => calls.picked.then_some(calls.times),
+            None => leg_visit::only_calls(&held.stops, &leg.origin, &leg.destination, leg.picked()),
+        };
+        let Some(times) = times else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE journey_revision_legs \
+             SET booked_departure = COALESCE($3, booked_departure), \
+                 booked_arrival = COALESCE($4, booked_arrival) \
+             WHERE revision_id = $1 AND source_leg_id = $2",
+        )
+        .bind(revision_id)
+        .bind(leg.source_leg_id)
+        .bind(times.departure)
+        .bind(times.arrival)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Rewrites revision `revision_id`'s legs from the journey's current legs,
+/// keeping the booked times of every leg whose train, date and stations
+/// are unchanged (or, for an untracked leg, whose planned times are). Not
+/// those of a leg whose calls were picked just now: `repick`, or a new leg in
+/// the place of one on the same train.
+async fn refresh(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    revision_id: i64,
+    repick: Option<Repick>,
+) -> anyhow::Result<()> {
     type Kept = (
+        Option<i64>,
         Option<String>,
         NaiveDate,
         Option<String>,
@@ -227,7 +351,8 @@ async fn refresh(
         Option<DateTime<Utc>>,
     );
     let kept: Vec<Kept> = sqlx::query_as(
-        "SELECT train_uid, service_date, origin_crs, destination_crs, booked_departure, booked_arrival \
+        "SELECT source_leg_id, train_uid, service_date, origin_crs, destination_crs, \
+                booked_departure, booked_arrival \
          FROM journey_revision_legs WHERE revision_id = $1 AND train_uid IS NOT NULL",
     )
     .bind(revision_id)
@@ -237,21 +362,22 @@ async fn refresh(
         .bind(revision_id)
         .execute(&mut *conn)
         .await?;
-    sqlx::query(SNAPSHOT_LEGS)
-        .bind(journey_id)
-        .bind(revision_id)
-        .execute(&mut *conn)
-        .await?;
-    for (uid, date, origin, destination, departure, arrival) in kept {
+    snapshot_legs(conn, journey_id, revision_id).await?;
+    for (leg_id, uid, date, origin, destination, departure, arrival) in kept {
         if departure.is_none() && arrival.is_none() {
             continue;
         }
         sqlx::query(
-            "UPDATE journey_revision_legs \
-             SET booked_departure = COALESCE($6, booked_departure), \
-                 booked_arrival = COALESCE($7, booked_arrival) \
-             WHERE revision_id = $1 AND train_uid = $2 AND service_date = $3 \
-               AND origin_crs IS NOT DISTINCT FROM $4 AND destination_crs IS NOT DISTINCT FROM $5",
+            "UPDATE journey_revision_legs rl \
+             SET booked_departure = COALESCE($6, rl.booked_departure), \
+                 booked_arrival = COALESCE($7, rl.booked_arrival) \
+             WHERE rl.revision_id = $1 AND rl.train_uid = $2 AND rl.service_date = $3 \
+               AND rl.origin_crs IS NOT DISTINCT FROM $4 \
+               AND rl.destination_crs IS NOT DISTINCT FROM $5 \
+               AND rl.source_leg_id IS DISTINCT FROM $8 \
+               AND (rl.source_leg_id = $9 OR NOT EXISTS ( \
+                       SELECT 1 FROM journey_legs jl WHERE jl.id = rl.source_leg_id \
+                          AND COALESCE(jl.booked_departure, jl.booked_arrival) IS NOT NULL))",
         )
         .bind(revision_id)
         .bind(uid)
@@ -260,6 +386,8 @@ async fn refresh(
         .bind(destination)
         .bind(departure)
         .bind(arrival)
+        .bind(repick.map(|repick| repick.leg_id))
+        .bind(leg_id)
         .execute(&mut *conn)
         .await?;
     }
@@ -309,6 +437,45 @@ async fn plan_signature(
     .bind(revision_id)
     .fetch_all(&mut *conn)
     .await?)
+}
+
+/// A leg whose train was picked again in this save with other times for its
+/// calls than were stored (`data::booked_call`). The times alone can't tell
+/// this from a retiming, so the pick itself says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repick {
+    pub leg_id: i64,
+    /// The times stored before the pick.
+    pub before: BookedCall,
+}
+
+/// Whether `repick` moved its leg to another of the same train's calls than
+/// revision `revision_id` has it on. The signatures leave the times out, since
+/// a leg with no call picked has none. Both picks are read against the calls
+/// the train has now, so picking the same call again after a retiming is no
+/// change. A leg with nothing picked before was on the calls its plan booked.
+async fn another_call_picked(
+    conn: &mut sqlx::PgConnection,
+    revision_id: i64,
+    repick: Repick,
+) -> anyhow::Result<bool> {
+    let legs = picked_legs(conn, revision_id).await?;
+    let Some(leg) = legs.iter().find(|leg| leg.source_leg_id == repick.leg_id) else {
+        return Ok(false);
+    };
+    let held = journey::held_calls(conn, leg.trains_id).await?;
+    let Some(now) = leg.calls(&held, leg.picked()) else {
+        return Ok(false);
+    };
+    let before = if repick.before.is_empty() {
+        BookedCall {
+            departure: leg.plan_departure,
+            arrival: leg.plan_arrival,
+        }
+    } else {
+        repick.before
+    };
+    Ok(leg.calls(&held, before).map(|calls| calls.choice) != Some(now.choice))
 }
 
 async fn current_signature(
@@ -412,6 +579,17 @@ pub async fn record_plan_change(
     journey_id: i64,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    record_train_pick(conn, journey_id, None, now).await
+}
+
+/// [`record_plan_change`] after a leg's train was picked. `repick` when that
+/// changed the times stored for its calls.
+pub async fn record_train_pick(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    repick: Option<Repick>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
     let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
         .bind(journey_id)
         .fetch_optional(&mut *conn)
@@ -424,9 +602,14 @@ pub async fn record_plan_change(
         return Ok(());
     };
     if latest_no == 1 && still_planning(conn, journey_id, now).await? {
-        return refresh(conn, journey_id, latest_id).await;
+        return refresh(conn, journey_id, latest_id, repick).await;
     }
-    if plan_signature(conn, latest_id).await? == current_signature(conn, journey_id).await? {
+    if plan_signature(conn, latest_id).await? == current_signature(conn, journey_id).await?
+        && match repick {
+            Some(repick) => !another_call_picked(conn, latest_id, repick).await?,
+            None => true,
+        }
+    {
         return Ok(());
     }
     append_revision(conn, journey_id, &RevisionMeta::user_choice(), None, now).await?;
@@ -447,7 +630,7 @@ pub async fn prepare_replacement(
             Ok((id, 1))
         }
         Some((id, 1)) => {
-            refresh(conn, journey_id, id).await?;
+            refresh(conn, journey_id, id, None).await?;
             Ok((id, 1))
         }
         Some(found) => Ok(found),

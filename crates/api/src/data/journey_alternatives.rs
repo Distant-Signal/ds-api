@@ -173,12 +173,18 @@ impl Suggestion {
                     service_date,
                     origin_crs,
                     destination_crs,
+                    scheduled_departure,
+                    scheduled_arrival,
                     ..
                 } => Some(ItineraryLeg::Train {
                     trains_id: *trains_ids.get(&(train_uid.clone(), *service_date))?,
                     service_date: *service_date,
                     origin_crs: origin_crs.clone(),
                     destination_crs: destination_crs.clone(),
+                    booked: crate::data::booked_call::BookedCall::in_order(
+                        Some(*scheduled_departure),
+                        Some(*scheduled_arrival),
+                    ),
                 }),
                 SuggestionLeg::Untracked {
                     transit_mode,

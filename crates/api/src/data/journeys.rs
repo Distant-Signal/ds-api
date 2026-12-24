@@ -22,6 +22,9 @@ use common::TimeWindow;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::data::booked_call::BookedCall;
+use crate::data::journey_revisions::Repick;
+
 // The leg's effective station code: `ds_store::trains::leg_crs_sql`
 // (DS-144), shared with the notifier.
 pub(crate) use ds_store::trains::{LegEnd, leg_crs_sql};
@@ -252,6 +255,10 @@ pub struct JourneyLegWithNamesRow {
     pub transit_line_id: Option<String>,
     pub headsign: Option<String>,
     pub timetable_hint: Option<sqlx::types::Json<crate::data::timetabled_legs::TimetableHint>>,
+    /// The timetabled times of the calls picked (`data::booked_call`), as
+    /// stored: not live, and maybe another train's.
+    pub booked_departure: Option<DateTime<Utc>>,
+    pub booked_arrival: Option<DateTime<Utc>>,
 }
 
 impl JourneyLegWithNamesRow {
@@ -353,6 +360,24 @@ where
     .fetch_one(executor)
     .await?;
     Ok(id)
+}
+
+/// Stores the calls picked on a leg just inserted (`data::booked_call`).
+async fn set_booked_call(
+    conn: &mut sqlx::PgConnection,
+    leg_id: i64,
+    booked: BookedCall,
+) -> anyhow::Result<()> {
+    if booked.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE journey_legs SET booked_departure = $2, booked_arrival = $3 WHERE id = $1")
+        .bind(leg_id)
+        .bind(booked.departure)
+        .bind(booked.arrival)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Shared by Phase 2's "add a leg to an EXISTING journey" functions below.
@@ -642,6 +667,30 @@ pub async fn create_journey_with_known_train_leg(
     origin_crs_override: Option<&str>,
     destination_crs_override: Option<&str>,
 ) -> anyhow::Result<(i64, i64, i64)> {
+    create_journey_with_known_train_call(
+        pool,
+        user_id,
+        custom_name,
+        trains_id,
+        service_date,
+        (origin_crs_override, destination_crs_override),
+        BookedCall::default(),
+    )
+    .await
+}
+
+/// [`create_journey_with_known_train_leg`], storing the calls picked
+/// (`booked`, checked by `booked_call::check`). `ends` are its two
+/// overrides.
+pub async fn create_journey_with_known_train_call(
+    pool: &PgPool,
+    user_id: &str,
+    custom_name: Option<&str>,
+    trains_id: i64,
+    service_date: NaiveDate,
+    ends: (Option<&str>, Option<&str>),
+    booked: BookedCall,
+) -> anyhow::Result<(i64, i64, i64)> {
     // One transaction -- 19-pass security/bug review, journeys area, Medium
     // finding 3: beyond the general zero-leg-journey risk
     // [`create_journey_with_pin_leg`]'s own doc comment describes, THIS
@@ -663,8 +712,8 @@ pub async fn create_journey_with_known_train_leg(
         custom_name,
         trains_id,
         service_date,
-        origin_crs_override,
-        destination_crs_override,
+        ends,
+        booked,
     )
     .await?;
     tx.commit().await?;
@@ -681,8 +730,8 @@ async fn insert_known_train_journey(
     custom_name: Option<&str>,
     trains_id: i64,
     service_date: NaiveDate,
-    origin_crs_override: Option<&str>,
-    destination_crs_override: Option<&str>,
+    (origin_crs_override, destination_crs_override): (Option<&str>, Option<&str>),
+    booked: BookedCall,
 ) -> anyhow::Result<(i64, i64, i64)> {
     let journey_id = insert_journey(&mut *tx, user_id, custom_name).await?;
     let tracking_id =
@@ -709,6 +758,7 @@ async fn insert_known_train_journey(
         false,
     )
     .await?;
+    set_booked_call(&mut *tx, leg_id, booked).await?;
     crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok((journey_id, leg_id, tracking_id))
 }
@@ -795,9 +845,16 @@ pub async fn track_known_train_on_its_own(
     if !crate::data::quota::tracks_train(&mut tx, user_id, trains_id).await? {
         crate::data::quota::ensure_pin_room_for_date(&mut tx, user_id, service_date).await?;
     }
-    let (journey_id, _, tracking_id) =
-        insert_known_train_journey(&mut tx, user_id, None, trains_id, service_date, None, None)
-            .await?;
+    let (journey_id, _, tracking_id) = insert_known_train_journey(
+        &mut tx,
+        user_id,
+        None,
+        trains_id,
+        service_date,
+        (None, None),
+        BookedCall::default(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(TrainTrackedOnItsOwn {
         journey_id,
@@ -1054,12 +1111,14 @@ pub async fn add_known_train_leg_to_journey(
         origin_crs_override,
         destination_crs_override,
         None,
+        BookedCall::default(),
     )
     .await
 }
 
 /// [`add_known_train_leg_to_journey`], placed before `before_leg_id` when
-/// given (see [`owned_leg_order_at`]), else at the end.
+/// given (see [`owned_leg_order_at`]), else at the end, storing the calls
+/// picked (`booked`, checked by `booked_call::check`).
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input from the single caller; a struct would only wrap them"
@@ -1073,6 +1132,7 @@ pub async fn add_known_train_leg_to_journey_at(
     origin_crs_override: Option<&str>,
     destination_crs_override: Option<&str>,
     before_leg_id: Option<i64>,
+    booked: BookedCall,
 ) -> anyhow::Result<AddLegOutcome<(i64, i64)>> {
     let mut tx = pool.begin().await?;
     // The pin cap, counted under the user's quota lock, which comes before
@@ -1129,6 +1189,7 @@ pub async fn add_known_train_leg_to_journey_at(
         false,
     )
     .await?;
+    set_booked_call(&mut tx, leg_id, booked).await?;
     crate::data::journey_revisions::record_plan_change(&mut tx, journey_id, Utc::now()).await?;
     tx.commit().await?;
     Ok(AddLegOutcome::Added((leg_id, tracking_id)))
@@ -2292,15 +2353,26 @@ pub async fn set_leg_train_subscription(
         leg_id,
         user_id,
         train_subscription_id,
+        BookedCall::default(),
     )
     .await?;
-    if updated {
-        crate::data::journey_revisions::record_plan_change(&mut tx, journey_id, Utc::now()).await?;
+    if let Some(TrainBound { repick }) = updated {
+        crate::data::journey_revisions::record_train_pick(&mut tx, journey_id, repick, Utc::now())
+            .await?;
         tx.commit().await?;
     } else {
         tx.rollback().await?;
     }
-    Ok(updated)
+    Ok(updated.is_some())
+}
+
+/// A leg's subscription, and the departure and arrival stored for its calls.
+type StoredPick = (Option<i64>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+
+/// A leg that [`set_leg_train_subscription_locked`] gave a train.
+struct TrainBound {
+    /// Set when that changed the times stored for the calls picked.
+    repick: Option<Repick>,
 }
 
 /// The row-locked ownership-check-then-`UPDATE`-then-old-subscription-
@@ -2310,15 +2382,16 @@ pub async fn set_leg_train_subscription(
 /// needs to run this SAME logic inside ITS OWN transaction, one that also
 /// contains the `train_subscriptions` INSERT that must precede it, so
 /// neither commits without the other. Caller commits/rolls back; this
-/// function only ever leaves the transaction open, whichever `bool` it
-/// returns.
+/// function only ever leaves the transaction open, whatever it returns:
+/// `None` for no such leg.
 async fn set_leg_train_subscription_locked(
     tx: &mut sqlx::PgConnection,
     journey_id: i64,
     leg_id: i64,
     user_id: &str,
     train_subscription_id: i64,
-) -> anyhow::Result<bool> {
+    booked: BookedCall,
+) -> anyhow::Result<Option<TrainBound>> {
     // 2026-09 Signal Box Audit Low finding: this used to check ONLY that
     // `leg_id`/`journey_id` belong to `user_id`, never that
     // `train_subscription_id` does too. That made this an IDOR: nothing
@@ -2342,8 +2415,9 @@ async fn set_leg_train_subscription_locked(
     // The journey row is locked first, as `delete_leg` locks it, so the
     // revision this change writes never waits on it while holding the leg.
     lock_owned_journey(&mut *tx, journey_id, user_id).await?;
-    let owned: Option<(Option<i64>,)> = sqlx::query_as(
-        "SELECT jl.train_subscription_id FROM journey_legs jl \
+    let owned: Option<StoredPick> = sqlx::query_as(
+        "SELECT jl.train_subscription_id, jl.booked_departure, jl.booked_arrival \
+         FROM journey_legs jl \
          JOIN journeys j ON j.id = jl.journey_id \
          WHERE jl.id = $1 AND jl.journey_id = $2 AND j.user_id = $3 \
            AND EXISTS ( \
@@ -2358,29 +2432,33 @@ async fn set_leg_train_subscription_locked(
     .bind(train_subscription_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((old_train_subscription_id,)) = owned else {
-        return Ok(false);
+    let Some((old_train_subscription_id, departure, arrival)) = owned else {
+        return Ok(None);
     };
+    let before = BookedCall { departure, arrival };
 
     let result = sqlx::query(
         // The copy and the recorded outcome of the old train go
         // (`data::leg_snapshot`, `data::leg_outcomes`); the sweep writes the
         // new train's, once (`final_recorded_at IS NULL`). The outcome pair
         // and `final_recorded_at` clear together
-        // (`journey_legs_final_arrival_check`).
+        // (`journey_legs_final_arrival_check`). The calls picked are always
+        // written, so another train's never stay (`data::booked_call`).
         "UPDATE journey_legs SET train_subscription_id = $1, match_mode = 'manual', \
              final_train_uid = NULL, final_snapshot = NULL, final_snapshot_at = NULL, \
              final_arrival_delay_minutes = NULL, final_train_cancelled = NULL, \
-             final_recorded_at = NULL \
+             final_recorded_at = NULL, booked_departure = $4, booked_arrival = $5 \
          WHERE journey_legs.id = $2 AND journey_legs.journey_id = $3",
     )
     .bind(train_subscription_id)
     .bind(leg_id)
     .bind(journey_id)
+    .bind(booked.departure)
+    .bind(booked.arrival)
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() == 0 {
-        return Ok(false);
+        return Ok(None);
     }
 
     if let Some(old_id) = old_train_subscription_id
@@ -2396,7 +2474,9 @@ async fn set_leg_train_subscription_locked(
         .await?;
     }
 
-    Ok(true)
+    Ok(Some(TrainBound {
+        repick: (before != booked).then_some(Repick { leg_id, before }),
+    }))
 }
 
 /// Cleanup of a subscription a leg just stopped using, `old_id` (DS-93):
@@ -2538,8 +2618,16 @@ pub async fn create_subscription_and_bind_leg(
     user_id: &str,
     trains_id: i64,
 ) -> anyhow::Result<Option<i64>> {
-    create_subscription_and_bind_leg_with_search(pool, journey_id, leg_id, user_id, trains_id, None)
-        .await
+    create_subscription_and_bind_leg_with_search(
+        pool,
+        journey_id,
+        leg_id,
+        user_id,
+        trains_id,
+        None,
+        BookedCall::default(),
+    )
+    .await
 }
 
 /// A train leg's window search, as "Edit search" on a journey leg saves it
@@ -2562,7 +2650,8 @@ pub struct LegSearch {
 /// and the train picked from it land together or not at all, so the leg
 /// never names one route and tracks a train for another). The leg becomes
 /// window-searched, so "Change train" re-runs the new search. An untracked
-/// leg is never touched (`Ok(None)`).
+/// leg is never touched (`Ok(None)`). `booked` is the calls picked, checked
+/// by `booked_call::check`; empty clears the leg's.
 pub async fn create_subscription_and_bind_leg_with_search(
     pool: &PgPool,
     journey_id: i64,
@@ -2570,6 +2659,7 @@ pub async fn create_subscription_and_bind_leg_with_search(
     user_id: &str,
     trains_id: i64,
     search: Option<&LegSearch>,
+    booked: BookedCall,
 ) -> anyhow::Result<Option<i64>> {
     let mut tx = pool.begin().await?;
     crate::data::quota::lock_user(&mut tx, user_id, false, true).await?;
@@ -2577,13 +2667,19 @@ pub async fn create_subscription_and_bind_leg_with_search(
     let tracking_id =
         crate::data::train_tracking::create_subscription_for_train(&mut *tx, trains_id, user_id)
             .await?;
-    let updated =
-        set_leg_train_subscription_locked(&mut tx, journey_id, leg_id, user_id, tracking_id)
-            .await?;
-    if !updated {
+    let updated = set_leg_train_subscription_locked(
+        &mut tx,
+        journey_id,
+        leg_id,
+        user_id,
+        tracking_id,
+        booked,
+    )
+    .await?;
+    let Some(TrainBound { repick }) = updated else {
         tx.rollback().await?;
         return Ok(None);
-    }
+    };
     if let Some(search) = search {
         // The row is already locked and owner-checked above.
         let result = sqlx::query(
@@ -2616,7 +2712,8 @@ pub async fn create_subscription_and_bind_leg_with_search(
             return Ok(None);
         }
     }
-    crate::data::journey_revisions::record_plan_change(&mut tx, journey_id, Utc::now()).await?;
+    crate::data::journey_revisions::record_train_pick(&mut tx, journey_id, repick, Utc::now())
+        .await?;
     tx.commit().await?;
     Ok(Some(tracking_id))
 }
@@ -3975,7 +4072,8 @@ static LIST_LEGS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
                 {destination_place} AS destination_place, jl.line_name, \
                 jl.planned_departure, jl.planned_arrival, jl.origin_stop_id, \
                 jl.destination_stop_id, jl.search_filters, jl.transit_network, \
-                jl.transit_line_id, jl.headsign, jl.timetable_hint \
+                jl.transit_line_id, jl.headsign, jl.timetable_hint, \
+                jl.booked_departure, jl.booked_arrival \
          FROM journey_legs jl \
          LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
          LEFT JOIN trains tr ON tr.id = ts.trains_id \
@@ -3997,6 +4095,9 @@ pub enum ItineraryLeg {
         /// [`create_journey_with_known_train_leg`]'s overrides.
         origin_crs: Option<String>,
         destination_crs: Option<String>,
+        /// The calls picked (checked by `booked_call::check`, or the planner's own
+        /// timetabled times); empty when not known.
+        booked: BookedCall,
     },
     Untracked(UntrackedLeg),
     /// A train leg with no train: its stations and date only, unmatched,
@@ -4057,7 +4158,7 @@ pub(crate) async fn insert_itinerary_leg(
     leg_order: i32,
     leg: &ItineraryLeg,
 ) -> anyhow::Result<(i64, Option<i64>)> {
-    let (trains_id, service_date, origin_override, destination_override) = match leg {
+    let (trains_id, service_date, origin_override, destination_override, booked) = match leg {
         ItineraryLeg::Untracked(untracked) => {
             let leg_id = insert_untracked_leg(&mut *tx, journey_id, leg_order, untracked).await?;
             return Ok((leg_id, None));
@@ -4090,7 +4191,14 @@ pub(crate) async fn insert_itinerary_leg(
             service_date,
             origin_crs,
             destination_crs,
-        } => (*trains_id, *service_date, origin_crs, destination_crs),
+            booked,
+        } => (
+            *trains_id,
+            *service_date,
+            origin_crs,
+            destination_crs,
+            *booked,
+        ),
     };
     let tracking_id =
         crate::data::train_tracking::create_subscription_for_train(&mut *tx, trains_id, user_id)
@@ -4114,6 +4222,7 @@ pub(crate) async fn insert_itinerary_leg(
         false,
     )
     .await?;
+    set_booked_call(&mut *tx, leg_id, booked).await?;
     Ok((leg_id, Some(tracking_id)))
 }
 
@@ -6216,6 +6325,7 @@ mod db_tests {
             service_date,
             origin_crs: None,
             destination_crs: None,
+            booked: BookedCall::default(),
         };
         let untracked = ItineraryLeg::Untracked(UntrackedLeg {
             transit_mode: "bus".to_string(),

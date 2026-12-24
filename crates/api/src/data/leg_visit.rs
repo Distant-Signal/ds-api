@@ -1,8 +1,10 @@
 //! Which call a train leg boards at and which one it ends at, on a train
 //! that calls twice at either station (Distant-Signal/distant-signal#421).
 //!
-//! A leg stores its two stations, not the calls the passenger picked, so
-//! the calls are chosen by one rule ([`choose`]), from the train's own
+//! A leg may store the calls the passenger picked (`data::booked_call`).
+//! When each stored time is clearly one of the train's calls now, those are
+//! the leg's calls. Otherwise (nothing stored, another train's times, a big
+//! retiming) they are chosen by one rule ([`choose`]), from the train's own
 //! timetable:
 //!
 //! - boarding: the only call at the origin inside the leg's stored
@@ -27,6 +29,9 @@
 //!   that minute in the calls stored when the train was first tracked
 //!   ([`BoardingHint::pinned_in`]), when there are as many now as then;
 //! - the published call clearly nearest to it.
+//!
+//! The calls a leg stores as picked (`booked_call`) are found the same way,
+//! departure and arrival together.
 //!
 //! Everything about the leg's end then comes from that one call
 //! ([`LegVisit`]): the evidence of arrival, the delay (against that call's
@@ -74,10 +79,12 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use common::public_delay::{
     CallMovement, MovementKind, Reported, ScheduledSide, delay_at_stop, reported_delay,
 };
+use serde::Serialize;
 use sqlx::PgPool;
 
 use crate::data::boarding_departure::BoardingDeparture;
-use crate::data::journey::{self, JourneyStop, TrainCalls};
+use crate::data::booked_call::{self, BookedCall};
+use crate::data::journey::{self, HeldCalls, JourneyStop, TrainCalls};
 use crate::data::leg_arrival::{Evidence, EvidenceQuery};
 use crate::data::queries::MovementEventRow;
 use crate::data::stop_delay::{StopDelay, StopDelayTarget};
@@ -93,9 +100,13 @@ pub struct BoardingHint {
     /// The subscription's scheduled departure, when the leg boards at its
     /// pin origin.
     pub pin_departure: Option<DateTime<Utc>>,
+    /// The calls picked, when the leg stores them. They beat everything above.
+    pub booked: BookedCall,
     /// The call at the origin that `pin_departure` was found to be
     /// ([`Self::pinned_in`]).
     pub pin_call: Option<Nth>,
+    /// The calls that `booked` was found to be ([`Self::pinned_in`]).
+    pub picked: Option<(Option<Nth>, Option<Nth>)>,
     /// The leg's calls, when they are already chosen: they are used as they
     /// are on stops with the same number of calls at both stations.
     pub chosen: Option<ChosenCalls>,
@@ -136,9 +147,9 @@ pub struct ChosenCalls {
 }
 
 impl BoardingHint {
-    /// This hint with `pin_departure` looked for in `stored`, the calls held
-    /// when the train was first tracked, by its exact minute.
-    fn pinned_in(self, stored: &[JourneyStop], origin: &str) -> Self {
+    /// This hint with `pin_departure` and `booked` looked for in `stored`, the
+    /// calls held when the train was first tracked, by their exact minutes.
+    fn pinned_in(self, stored: &[JourneyStop], origin: &str, destination: &str) -> Self {
         let calls = calls_at(stored, origin);
         let pin_call = self.pin_departure.and_then(|pin| {
             let call = calls.iter().copied().find(|&index| {
@@ -146,7 +157,19 @@ impl BoardingHint {
             })?;
             Nth::new(&calls, call)
         });
-        Self { pin_call, ..self }
+        let ends = calls_at(stored, destination);
+        let picked =
+            booked_call::exact_calls(stored, &calls, &ends, self.booked).map(|(board, alight)| {
+                (
+                    board.and_then(|board| Nth::new(&calls, board)),
+                    alight.and_then(|alight| Nth::new(&ends, alight)),
+                )
+            });
+        Self {
+            pin_call,
+            picked,
+            ..self
+        }
     }
 
     fn has_window(&self) -> bool {
@@ -204,13 +227,66 @@ fn departure_gap(stop: &JourneyStop, time: DateTime<Utc>) -> Option<Duration> {
 }
 
 /// The nearest of `gaps`, when it is less than half as far away as the next.
-fn clearly_nearest(mut gaps: Vec<(Duration, usize)>) -> Option<usize> {
+pub(crate) fn clearly_nearest(mut gaps: Vec<(Duration, usize)>) -> Option<usize> {
     gaps.sort_unstable();
     match gaps.as_slice() {
         [(_, only)] => Some(*only),
         [(nearest, index), (next, _), ..] if *nearest * 2 < *next => Some(*index),
         _ => None,
     }
+}
+
+/// The calls of a leg, and what they were found from ([`read_calls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadCalls {
+    pub choice: Choice,
+    /// The times stored as picked name them (`data::booked_call`), rather than
+    /// the rule for a leg with none.
+    pub picked: bool,
+    /// The timetabled departure and arrival they have now.
+    pub times: BookedCall,
+}
+
+/// [`choose`] for a train's own calls as they are held, the way [`read`] and
+/// the journey page choose them.
+pub(crate) fn read_calls(
+    held: &HeldCalls,
+    origin: &str,
+    destination: &str,
+    hint: BoardingHint,
+) -> Option<ReadCalls> {
+    let hint = hint.pinned_in(&held.stored, origin, destination);
+    let (choice, picked) = choose_from(&held.stops, origin, destination, &hint)?;
+    let times = booked_call::call_times(&held.stops);
+    Some(ReadCalls {
+        choice,
+        picked,
+        times: BookedCall {
+            departure: times[choice.board].departure,
+            arrival: times[choice.alight].arrival,
+        },
+    })
+}
+
+/// The timetabled departure and arrival of a leg on a train that calls once at
+/// each of its stations, which [`read_calls`] has nothing to choose for.
+/// `None` unless `booked` names those calls to the minute.
+pub(crate) fn only_calls(
+    stops: &[JourneyStop],
+    origin: &str,
+    destination: &str,
+    booked: BookedCall,
+) -> Option<BookedCall> {
+    let (origins, destinations) = (calls_at(stops, origin), calls_at(stops, destination));
+    let (&[board], &[alight]) = (origins.as_slice(), destinations.as_slice()) else {
+        return None;
+    };
+    booked_call::exact_calls(stops, &origins, &destinations, booked)?;
+    let times = booked_call::call_times(stops);
+    (board < alight).then(|| BookedCall {
+        departure: times[board].departure,
+        arrival: times[alight].arrival,
+    })
 }
 
 /// The module doc's rule. `None` when the train calls once at each station
@@ -221,6 +297,16 @@ pub(crate) fn choose(
     destination: &str,
     hint: &BoardingHint,
 ) -> Option<Choice> {
+    choose_from(stops, origin, destination, hint).map(|(choice, _)| choice)
+}
+
+/// [`choose`], and whether the calls stored as picked were found.
+fn choose_from(
+    stops: &[JourneyStop],
+    origin: &str,
+    destination: &str,
+    hint: &BoardingHint,
+) -> Option<(Choice, bool)> {
     let origins = calls_at(stops, origin);
     let destinations = calls_at(stops, destination);
     if origins.len() < 2 && destinations.len() < 2 {
@@ -231,9 +317,17 @@ pub(crate) fn choose(
         && let Some(alight) = chosen.alight.find(&destinations)
         && board < alight
     {
-        return Some(Choice { board, alight });
+        return Some((Choice { board, alight }, false));
     }
     let pin_call = hint.pin_call.and_then(|call| call.find(&origins));
+    // Every one of them has to be found here.
+    let picked_before = hint.picked.and_then(|(board, alight)| {
+        let find = |call: Option<Nth>, calls: &[usize]| match call {
+            Some(call) => call.find(calls).map(Some),
+            None => Some(None),
+        };
+        Some((find(board, &origins)?, find(alight, &destinations)?))
+    });
     let alight_after = |board: usize| {
         let mut later = destinations.iter().copied().filter(|&index| index > board);
         let first = later.clone().next();
@@ -251,6 +345,11 @@ pub(crate) fn choose(
     if boards.iter().any(|&index| stops[index].timetable.can_board) {
         boards.retain(|&index| stops[index].timetable.can_board);
     }
+    let picked = booked_call::exact_calls(stops, &boards, &destinations, hint.booked)
+        .or_else(|| {
+            picked_before.filter(|(board, _)| board.is_none_or(|board| boards.contains(&board)))
+        })
+        .or_else(|| booked_call::picked_calls(stops, &boards, &destinations, hint.booked));
     let in_window: Vec<usize> = if hint.has_window() {
         boards
             .iter()
@@ -275,18 +374,50 @@ pub(crate) fn choose(
             .or_else(|| pin_call.filter(|call| calls.contains(call)))
             .or_else(|| clearly_nearest(gaps))
     };
-    let board = match in_window.as_slice() {
-        [only] => *only,
-        some => (!some.is_empty())
+    let found = picked.is_some();
+    let (picked_board, picked_alight) = picked.unwrap_or_default();
+    let board = match (picked_board, in_window.as_slice()) {
+        (Some(board), _) => board,
+        (None, [only]) => *only,
+        (None, some) => (!some.is_empty())
             .then(|| pinned(some))
             .flatten()
             .or_else(|| pinned(&boards))
             .or_else(|| some.first().copied())
             .or_else(|| boards.first().copied())?,
     };
-    Some(Choice {
-        board,
-        alight: alight_after(board)?,
+    let alight = picked_alight
+        .filter(|&alight| alight > board)
+        .or_else(|| alight_after(board))?;
+    Some((Choice { board, alight }, found))
+}
+
+/// The calls a leg boards and ends at, on a train that calls twice at either
+/// of its stations: positions in the leg's `trackedTrainState.journeyStops`
+/// (from 0) and those calls' timetabled times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LegCalls {
+    pub board_stop: u32,
+    pub alight_stop: u32,
+    pub departure: Option<DateTime<Utc>>,
+    pub arrival: Option<DateTime<Utc>>,
+}
+
+/// [`LegCalls`] for a leg from `origin` to `destination`; `None` when the
+/// train calls once at each (its stations say which calls), or not at both.
+pub(crate) fn leg_calls(
+    stops: &[JourneyStop],
+    origin: &str,
+    destination: &str,
+    hint: &BoardingHint,
+) -> Option<LegCalls> {
+    let Choice { board, alight } = choose(stops, origin, destination, hint)?;
+    Some(LegCalls {
+        board_stop: u32::try_from(board).ok()?,
+        alight_stop: u32::try_from(alight).ok()?,
+        departure: stops[board].timetable.scheduled_departure(),
+        arrival: stops[alight].timetable.scheduled_arrival(),
     })
 }
 
@@ -423,7 +554,7 @@ fn visit(
     now: DateTime<Utc>,
 ) -> Option<LegVisit> {
     let stops = &calls.stops;
-    let hint = hint.pinned_in(&calls.stored, origin);
+    let hint = hint.pinned_in(&calls.stored, origin, destination);
     let Choice { board, alight } = choose(stops, origin, destination, &hint)?;
     let destinations = calls_at(stops, destination);
     let chosen = Nth::new(&calls_at(stops, origin), board)
@@ -518,6 +649,8 @@ struct WindowRow {
     service_date: NaiveDate,
     depart_after: Option<NaiveTime>,
     depart_before: Option<NaiveTime>,
+    booked_departure: Option<DateTime<Utc>>,
+    booked_arrival: Option<DateTime<Utc>>,
 }
 
 /// Each query's [`LegVisit`], in order; `None` where the rule in
@@ -562,7 +695,7 @@ pub(crate) async fn read(
         .filter_map(|query| query.leg_id)
         .collect();
     let windows: HashMap<i64, WindowRow> = sqlx::query_as::<_, WindowRow>(
-        "SELECT id, service_date, depart_after, depart_before \
+        "SELECT id, service_date, depart_after, depart_before, booked_departure, booked_arrival \
          FROM journey_legs WHERE id = ANY($1)",
     )
     .bind(&leg_ids)
@@ -584,7 +717,12 @@ pub(crate) async fn read(
             depart_before: window.and_then(|row| row.depart_before),
             pin_departure: query.planned_departure,
             pin_call: None,
+            picked: None,
             chosen: None,
+            booked: window.map_or_else(BookedCall::default, |row| BookedCall {
+                departure: row.booked_departure,
+                arrival: row.booked_arrival,
+            }),
         };
         *slot = visit(
             calls,
@@ -689,7 +827,12 @@ mod tests {
         depart_before: None,
         pin_departure: None,
         pin_call: None,
+        picked: None,
         chosen: None,
+        booked: BookedCall {
+            departure: None,
+            arrival: None,
+        },
     };
 
     #[test]
@@ -775,7 +918,7 @@ mod tests {
         // Booked 10:31 and 11:11. A minute's retiming keeps the second call,
         // with or without the stored calls.
         assert_eq!(board(&retimed(1), &pin(671)), Some(3));
-        let found = pin(671).pinned_in(&twice(), "MKC");
+        let found = pin(671).pinned_in(&twice(), "MKC", "STA");
         assert_eq!(board(&retimed(1), &found), Some(3));
         // 20 minutes later the pin is as near to one call as to the other:
         // only the stored calls say which was meant.
@@ -792,7 +935,7 @@ mod tests {
         others[4] = call("STA", Some(740), None);
         assert_eq!(board(&others, &found), Some(2));
         // Not a stored time (picked since the retiming): the nearest.
-        let since = pin(672).pinned_in(&twice(), "MKC");
+        let since = pin(672).pinned_in(&twice(), "MKC", "STA");
         assert_eq!(since.pin_call, None);
         assert_eq!(board(&retimed(1), &since), Some(3));
         // Not clearly nearer one of them: it says nothing.
@@ -858,6 +1001,72 @@ mod tests {
             choose(&more, "MKC", "STA", &hint).map(|choice| choice.board),
             Some(1)
         );
+    }
+
+    #[test]
+    fn the_calls_picked_beat_the_window_the_pin_and_the_first_call() {
+        // Everything else says the first call.
+        let hint = |departure: Option<i64>, arrival: Option<i64>| BoardingHint {
+            pin_departure: Some(t(631)),
+            booked: BookedCall {
+                departure: departure.map(t),
+                arrival: arrival.map(t),
+            },
+            ..window(None, Some("10:45"))
+        };
+        let board = |hint: &BoardingHint| choose(&twice(), "MKC", "STA", hint).map(|c| c.board);
+        assert_eq!(board(&hint(Some(671), Some(700))), Some(3));
+        assert_eq!(board(&hint(Some(671), None)), Some(3));
+        // Nothing stored, or another train's times: the rule.
+        assert_eq!(board(&hint(None, None)), Some(1));
+        assert_eq!(board(&hint(Some(1100), Some(1130))), Some(1));
+
+        // Getting off at the second call.
+        let alight = |hint: &BoardingHint| choose(&twice(), "EUS", "MKC", hint).map(|c| c.alight);
+        assert_eq!(alight(&hint(Some(600), Some(670))), Some(3));
+        assert_eq!(alight(&hint(None, Some(670))), Some(3));
+        assert_eq!(alight(&hint(Some(600), None)), Some(1));
+
+        let calls = leg_calls(&twice(), "EUS", "MKC", &hint(Some(600), Some(670))).unwrap();
+        assert_eq!((calls.board_stop, calls.alight_stop), (0, 3));
+        assert_eq!(
+            (calls.departure, calls.arrival),
+            (Some(t(600)), Some(t(670)))
+        );
+        // The train is retimed by 20 minutes, so the time picked is as near to
+        // one call as to the other: the stored calls say it was the second.
+        let picked = BoardingHint {
+            booked: hint(Some(671), Some(700)).booked,
+            ..NO_HINT
+        };
+        let calls = TrainCalls {
+            stored: twice(),
+            ..train(
+                retimed(20),
+                vec![
+                    report("MKC", "DEPARTURE", 651, 1),
+                    report("MKC", "DEPARTURE", 691, 2),
+                ],
+            )
+        };
+        let got = read_leg(&calls, "MKC", "STA", &picked);
+        assert_eq!(got.boarding.map(|boarding| boarding.actual), Some(t(693)));
+        // By 40 minutes the first call leaves at the minute picked, but it does
+        // not arrive at the one picked, so it is not taken for that call.
+        let found = picked.pinned_in(&twice(), "MKC", "STA");
+        let retimed = |hint: &BoardingHint| {
+            choose(&retimed(40), "MKC", "STA", hint).map(|choice| choice.board)
+        };
+        assert_eq!(retimed(&found), Some(3));
+        // With no arrival stored it is: the accepted limit.
+        let found = BoardingHint {
+            booked: hint(Some(671), None).booked,
+            ..NO_HINT
+        }
+        .pinned_in(&twice(), "MKC", "STA");
+        assert_eq!(retimed(&found), Some(1));
+        // Nothing to choose, nothing said.
+        assert_eq!(leg_calls(&twice(), "EUS", "STA", &NO_HINT), None);
     }
 
     #[test]

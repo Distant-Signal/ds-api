@@ -69,6 +69,8 @@ mod leave_by_db_tests;
 #[cfg(test)]
 mod leg_arrival_db_tests;
 #[cfg(test)]
+mod leg_booked_call_db_tests;
+#[cfg(test)]
 mod leg_snapshot_db_tests;
 #[cfg(test)]
 mod leg_validation_db_tests;

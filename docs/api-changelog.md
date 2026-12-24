@@ -15,6 +15,45 @@ build `build.51734030868-841a5a2f95570ecbf4804a3a5e0378cfeab28be4` or later
 (ds-pollers #52). TfL is not known to send such a date. DS-MCP: no change
 needed if it already reads `toDate: null` as no known end.
 
+## 2026-12-24: a leg remembers which call was picked (DS-987)
+
+For a train that calls twice at a leg's origin or destination. All additive.
+
+- New optional `bookedDeparture` and `bookedArrival` (RFC 3339) on
+  `POST /Journeys/{id}/legs/{legId}/train`, on a `knownTrain` leg of
+  `POST /Journeys` and `POST /Journeys/{id}/legs`, and on a train leg of
+  `POST /Journeys/itinerary`, `POST /Journeys/{id}/legs/{legId}/replace` and
+  the "Move this journey" save. They are the timetabled times of the calls
+  picked, as the train's row or the plan showed them, never live times. Either
+  may be sent alone. In the hour that repeats when the clocks go back, either
+  reading of a time is accepted.
+- `422` when the train makes no such calls in that order, or does not let
+  passengers on or off there (itinerary code `train_does_not_call_then`), and
+  when the leg names no stations (`booked_call_needs_stations`). A train with
+  no published timetable is accepted, and the times are not kept.
+- The calls picked come before the window, the pinned departure and the first
+  call in the rule below, wherever a leg is judged. A call at exactly the time
+  stored comes first. After a retiming they count only while they are clearly
+  one of the train's calls.
+- An older api refuses a body with the two fields on the itinerary, replace and
+  "Move this journey" saves (they allow no unknown field), and ignores them
+  elsewhere. Send them only once the api is known to have them.
+- Picking a train without the two fields clears the ones stored. There is no
+  other way to change them on a saved leg.
+- `GET /Journeys/{id}`: each leg has `calls`, `{ boardStop, alightStop,
+  departure, arrival }`: which entries of `trackedTrainState.journeyStops`
+  (from 0) the leg boards and ends at, and their timetabled times. `null`
+  when the train calls once at each station, or its calls are not held.
+- `GET /public/account/export`: each journey leg gains `booked_departure` and
+  `booked_arrival`. `GET /Journeys/recently-deleted` legs gain
+  `bookedDeparture` and `bookedArrival`, which "Save again" puts back while
+  the train still makes those calls.
+- `GET /Journeys/{id}/revisions`: a leg's booked times are those of the call
+  picked, at the time it had when that revision was written. A retiming does
+  not change a revision already written, so the time to leave follows it only
+  once a new revision is written. Going back to an earlier plan does not bring
+  the choice back.
+
 ## 2026-12-24: a leg ends at one call on a train that calls twice (DS-987)
 
 A change of meaning, no new fields. On a train that calls twice at a leg's

@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Router};
 use crate::auth::AuthenticatedUser;
+use crate::data::booked_call::{self, BookedCall};
 use crate::data::{delegated, journeys, leg_validation, recently_deleted, train_tracking};
 use crate::routes::journey_itinerary::RouteError;
 use crate::routes::journey_ref::DeletionId;
@@ -161,6 +162,8 @@ struct SummaryLeg {
     planned_arrival: Option<DateTime<Utc>>,
     origin_stop_id: Option<String>,
     destination_stop_id: Option<String>,
+    booked_departure: Option<DateTime<Utc>>,
+    booked_arrival: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -237,6 +240,7 @@ enum Planned {
         service_date: NaiveDate,
         origin_crs: Option<String>,
         destination_crs: Option<String>,
+        booked: BookedCall,
     },
     Untracked {
         leg: journeys::UntrackedLeg,
@@ -324,6 +328,10 @@ fn classify(leg: &SummaryLeg, london_today: NaiveDate) -> Planned {
         service_date,
         origin_crs,
         destination_crs,
+        booked: BookedCall {
+            departure: leg.booked_departure,
+            arrival: leg.booked_arrival,
+        },
     }
 }
 
@@ -338,6 +346,7 @@ async fn check(app: &App, planned: Planned) -> anyhow::Result<Planned> {
             service_date,
             origin_crs,
             destination_crs,
+            booked,
         } => {
             let unmatched = |reason| Planned::Unmatched {
                 service_date,
@@ -368,11 +377,22 @@ async fn check(app: &App, planned: Planned) -> anyhow::Result<Planned> {
             if rejection.is_some() {
                 return Ok(unmatched(Reason::TrainChanged));
             }
+            // A train retimed since comes back without the calls picked.
+            let booked = booked_call::check(
+                &app.database,
+                &train_uid,
+                service_date,
+                (origin_crs.as_deref(), destination_crs.as_deref()),
+                booked,
+            )
+            .await?
+            .unwrap_or_default();
             Ok(Planned::Train {
                 train_uid,
                 service_date,
                 origin_crs,
                 destination_crs,
+                booked,
             })
         }
         Planned::Untracked {
@@ -522,6 +542,7 @@ async fn post_restore(
                 service_date,
                 origin_crs,
                 destination_crs,
+                booked,
             } => {
                 let trains_id = match crate::data::trains::find_or_create_train(
                     &app.database,
@@ -539,6 +560,7 @@ async fn post_restore(
                     service_date,
                     origin_crs,
                     destination_crs,
+                    booked,
                 });
                 (Outcome::Tracked, None)
             }
@@ -746,6 +768,7 @@ mod tests {
                 service_date: "2099-06-09".parse().unwrap(),
                 origin_crs: Some("EUS".to_string()),
                 destination_crs: Some("MKC".to_string()),
+                booked: BookedCall::default(),
             }
         );
     }

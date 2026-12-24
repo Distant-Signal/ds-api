@@ -781,13 +781,10 @@ pub(crate) async fn trains_calling_twice(
 
 /// The published calls of these trains, by UID and date, in stopping order.
 async fn published_calling_points(
-    pool: &PgPool,
-    trains: &[TrainCallsRow],
+    executor: impl sqlx::PgExecutor<'_>,
+    trains: impl IntoIterator<Item = (String, NaiveDate)>,
 ) -> anyhow::Result<HashMap<(String, NaiveDate), Vec<RawCallingPoint>>> {
-    let (uids, dates): (Vec<String>, Vec<NaiveDate>) = trains
-        .iter()
-        .filter_map(|row| Some((row.train_uid.clone()?, row.service_date)))
-        .unzip();
+    let (uids, dates): (Vec<String>, Vec<NaiveDate>) = trains.into_iter().unzip();
     let mut published: HashMap<(String, NaiveDate), Vec<RawCallingPoint>> = HashMap::new();
     if uids.is_empty() {
         return Ok(published);
@@ -804,7 +801,7 @@ async fn published_calling_points(
     )
     .bind(&uids)
     .bind(&dates)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     for row in rows {
         if let Some(point) = raw_calling_point_from_full_row(&row.call) {
@@ -815,6 +812,103 @@ async fn published_calling_points(
         }
     }
     Ok(published)
+}
+
+/// Train `train_uid`'s stops on `service_date` by the published timetable,
+/// with nothing overlaid; empty when none is held.
+pub(crate) async fn published_stops(
+    pool: &PgPool,
+    train_uid: &str,
+    service_date: NaiveDate,
+) -> anyhow::Result<Vec<JourneyStop>> {
+    let key = (train_uid.to_string(), service_date);
+    let raw = published_calling_points(pool, [key.clone()])
+        .await?
+        .remove(&key)
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tiplocs: Vec<String> = raw.iter().map(|point| tiploc_key(&point.tiploc)).collect();
+    tiplocs.sort();
+    tiplocs.dedup();
+    let crosswalk = queries::crs_for_tiplocs_batch(pool, &tiplocs).await?;
+    Ok(stops_from_calling_points(&raw, &crosswalk, service_date))
+}
+
+/// A train's stops in order and nothing reported: [`TrainCalls`]' `stops` and
+/// `stored`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HeldCalls {
+    pub stops: Vec<JourneyStop>,
+    pub stored: Vec<JourneyStop>,
+}
+
+/// [`HeldCalls`] of one train, as [`calls_for_trains`] reads them, on a
+/// connection: for a caller inside a transaction, which must not take a second
+/// one from the pool. Empty for a train with no timetable.
+pub(crate) async fn held_calls(
+    conn: &mut sqlx::PgConnection,
+    trains_id: i64,
+) -> anyhow::Result<HeldCalls> {
+    let row: Option<TrainCallsRow> = sqlx::query_as(
+        "SELECT id, train_uid, service_date, calling_points, skipped_stations \
+         FROM trains WHERE id = $1",
+    )
+    .bind(trains_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(HeldCalls::default());
+    };
+    let stored: Vec<RawCallingPoint> = row
+        .calling_points
+        .and_then(|stored| serde_json::from_value(stored).ok())
+        .unwrap_or_default();
+    let published =
+        published_calling_points(&mut *conn, row.train_uid.map(|uid| (uid, row.service_date)))
+            .await?
+            .into_values()
+            .next();
+    let mut tiplocs: Vec<String> = published
+        .iter()
+        .flatten()
+        .chain(&stored)
+        .map(|point| tiploc_key(&point.tiploc))
+        .collect();
+    tiplocs.sort();
+    tiplocs.dedup();
+    // `queries::crs_for_tiplocs_batch`'s order, which takes only a pool.
+    let crosswalk: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT DISTINCT ON (tiploc) tiploc, UPPER(crs) FROM ( \
+             SELECT tiploc, crs, 1 AS priority FROM tiploc_crs WHERE tiploc = ANY($1) \
+             UNION ALL \
+             SELECT tiploc, crs, 2 AS priority FROM stanox_crs WHERE tiploc = ANY($1) \
+             UNION ALL \
+             SELECT tiploc, crs, 3 AS priority FROM corpus_tiploc_crs \
+              WHERE $2 AND tiploc = ANY($1) \
+         ) merged \
+         ORDER BY tiploc, priority",
+    )
+    .bind(&tiplocs)
+    .bind(crate::data::corpus_crosswalk::fallback_enabled())
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let stops =
+        |raw: &[RawCallingPoint]| stops_from_calling_points(raw, &crosswalk, row.service_date);
+    let stored = stops(&stored);
+    Ok(match published {
+        Some(published) => HeldCalls {
+            stops: stops(&published),
+            stored,
+        },
+        None => HeldCalls {
+            stops: stored,
+            stored: Vec::new(),
+        },
+    })
 }
 
 /// [`TrainCalls`] for the trains of `trains_ids` that `wanted` picks from
@@ -840,7 +934,12 @@ pub(crate) async fn calls_for_trains(
     .bind(&ids)
     .fetch_all(pool)
     .await?;
-    let published = published_calling_points(pool, &rows).await?;
+    let published = published_calling_points(
+        pool,
+        rows.iter()
+            .filter_map(|row| Some((row.train_uid.clone()?, row.service_date))),
+    )
+    .await?;
     let timetabled: Vec<(TrainCallsRow, Vec<RawCallingPoint>, Vec<RawCallingPoint>)> = rows
         .into_iter()
         .filter_map(|mut row| {

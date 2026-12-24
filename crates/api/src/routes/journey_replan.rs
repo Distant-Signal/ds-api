@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::app::{App, Router};
 use crate::auth::AuthenticatedUser;
 use crate::data::alternative_ranking::{self, Context, TicketInfo, Weights};
+use crate::data::booked_call::BookedCall;
 use crate::data::journey_alternatives::{
     self, AlternativesLegFacts, Planned, SetInputs, Suggestion, SuggestionSet, TriggerTrain,
 };
@@ -2342,7 +2343,7 @@ async fn post_replace(
                 valid.push(crate::routes::journey_itinerary::validate_leg(leg, today)?);
             }
             require_owner(&app, journey_id, &user.id).await?;
-            crate::routes::journey_itinerary::check_legs_call(&app, &valid).await?;
+            crate::routes::journey_itinerary::check_legs_call(&app, &mut valid).await?;
             let resolved = crate::routes::journey_itinerary::resolve_legs(&app, &valid).await?;
             let open = journey_breaks::open_break(&app.database, journey_id)
                 .await
@@ -2637,6 +2638,9 @@ async fn post_revert(
                         service_date: old.service_date,
                         origin_crs: old.origin_crs.clone(),
                         destination_crs: old.destination_crs.clone(),
+                        // A revision's booked times may be the api's own
+                        // reading, not the calls picked, and it doesn't say.
+                        booked: BookedCall::default(),
                     });
                 } else {
                     let (Some(departure), Some(arrival), Some(mode)) = (
