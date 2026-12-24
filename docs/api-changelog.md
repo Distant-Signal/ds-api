@@ -3,6 +3,27 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-24: getting off where a cut-short train now ends still works (DS-1004)
+
+A bug fix, no new fields (distant-signal#464). At the new last stop of a train
+cut short, the station's departure board shows it cancelled, though it still
+arrives. A leg that alights there read as cancelled: on `GET /Trips/plan`
+(`live.cancelled`, `liveFeasible: false`), and on a saved journey, which could
+open a false `part_cancelled` break and send a notification. A departure board
+now rules out boarding only.
+
+Alighting is ruled out by TRUST, or by Darwin's own record of the call. A saved
+journey uses that record only where a departure board shows the train cancelled
+too, so no `part_cancelled` break is opened that was not opened before. The
+change after such a leg is now judged, where it was `unknown`, so a journey
+whose next train cannot be made from the new last stop can open a
+`connection_missed` break.
+
+If Darwin has no record of the train, has a stale one, or
+`TRIP_PLAN_LIVE_DARWIN_ENABLED=false`, a departure board on its own no longer
+marks an alighting call cancelled: that waits for TRUST. If reading Darwin's
+record fails, the board still counts, as before.
+
 ## 2026-12-24: `GET /Trips/plan` knows the calls Darwin has cancelled (DS-1004)
 
 A change of meaning, no new fields. A train leg that boards or alights at a
@@ -11,10 +32,7 @@ call Darwin's Push Port has cancelled is now `live.cancelled: true` and
 the plan is searched again without it, as for a train TRUST has cancelled.
 Before, such a leg read as running unless TRUST or a station board said
 otherwise. It includes boarding at the last call a part-cancelled train still
-makes, as every call after it is cancelled. Darwin's record alone does not
-stop a traveller getting off there, but a station departure board that shows
-the train cancelled at that call still marks the leg cancelled
-(distant-signal#464).
+makes, as every call after it is cancelled. Getting off there still works.
 
 `live.reason` stays `null` when only the Push Port says so. A call Darwin does
 not know, or one TRUST has reported the train at, is not cancelled by this.

@@ -1817,6 +1817,112 @@ async fn the_sweep_keeps_a_skipped_stop_break_a_page_read_opened() {
     exec(&pool, "DELETE FROM station_samples WHERE crs = 'ZRC'").await;
 }
 
+/// RP0001 (`TDW-RP0001` in Darwin) runs on from ZRD to ZRE, but Darwin has
+/// cancelled ZRE, so the departure board at ZRD shows it cancelled.
+async fn seed_cut_short_at_zrd(pool: &PgPool) {
+    exec(
+        pool,
+        "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) VALUES \
+         ('RPTSTE', 'ZRE', 'Replan E', 'RPE', 1)",
+    )
+    .await;
+    exec(
+        pool,
+        &format!(
+            "UPDATE schedule_calling_points_full SET kind = 'intermediate', \
+                 booked_departure = '11:02', public_departure = '11:02' \
+             WHERE service_date = '{DATE}' AND uid = 'RP0001' AND seq = 2"
+        ),
+    )
+    .await;
+    exec(
+        pool,
+        &format!(
+            "INSERT INTO schedule_calling_points_full \
+                 (service_date, uid, seq, tiploc, kind, booked_arrival, public_arrival, \
+                  day_offset, can_board, can_alight) VALUES \
+             ('{DATE}', 'RP0001', 3, 'RPTSTE', 'terminate', '11:50', '11:50', 0, TRUE, TRUE)"
+        ),
+    )
+    .await;
+    exec(
+        pool,
+        &format!(
+            "INSERT INTO darwin_services (rid, uid, ssd, toc, is_passenger, is_deleted, \
+                                          schedule_ts, message_ts) \
+             VALUES ('TDW-RP0001', 'RP0001', '{DATE}', 'GR', TRUE, FALSE, \
+                     '2099-05-05T05:00:00Z', '2099-05-05T05:00:00Z')"
+        ),
+    )
+    .await;
+    exec(
+        pool,
+        &format!(
+            "INSERT INTO darwin_calls (rid, tiploc, wta, wtd, wtp, ssd, schedule_ts, is_cancelled) \
+             VALUES ('TDW-RP0001', 'RPTSTC', '', '10:00', '', '{DATE}', '2099-05-05T05:00:00Z', FALSE), \
+                    ('TDW-RP0001', 'RPTSTD', '11:00', '11:02', '', '{DATE}', '2099-05-05T05:00:00Z', FALSE), \
+                    ('TDW-RP0001', 'RPTSTE', '11:50', '', '', '{DATE}', '2099-05-05T05:00:00Z', TRUE)"
+        ),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO station_samples (crs, polled_at, departures) \
+         VALUES ('ZRD', '2099-05-05T07:00:00Z', $1)",
+    )
+    .bind(serde_json::json!([{
+        "service_id": "replan-cut-short", "operator": "GR", "destination_crs": "ZRE",
+        "scheduled": "11:02", "estimated": "Cancelled", "is_cancelled": true,
+        "delay_minutes": 0, "skipped_stations": [], "calling_points": []
+    }]))
+    .execute(pool)
+    .await
+    .expect("seed board");
+}
+
+async fn clean_cut_short(pool: &PgPool) {
+    for sql in [
+        "DELETE FROM station_samples WHERE crs = 'ZRD'",
+        "DELETE FROM darwin_calls WHERE rid = 'TDW-RP0001'",
+        "DELETE FROM darwin_services WHERE rid = 'TDW-RP0001'",
+    ] {
+        exec(pool, sql).await;
+    }
+}
+
+/// Getting off where a train now ends short is not a break, though the
+/// departure board there shows it cancelled (distant-signal#464). Once
+/// Darwin cancels that call too, it is.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_leg_to_a_trains_new_last_stop_is_a_break_only_once_darwin_cancels_it() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    clean_cut_short(&pool).await;
+    seed_timetable(&pool).await;
+    seed_cut_short_at_zrd(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, leg_id) = create_journey(&router, &token).await;
+
+    let journey = format!("/Journeys/{journey_id}");
+    let (_, detail) = call(&router, "GET", &journey, Some(&token), None, None).await;
+    assert!(detail["openBreak"].is_null(), "{detail}");
+    assert_eq!(break_count(&pool, journey_id).await, 0);
+
+    exec(
+        &pool,
+        "UPDATE darwin_calls SET is_cancelled = TRUE \
+         WHERE rid = 'TDW-RP0001' AND tiploc = 'RPTSTD'",
+    )
+    .await;
+    let (_, detail) = call(&router, "GET", &journey, Some(&token), None, None).await;
+    assert_eq!(detail["openBreak"]["cause"], "part_cancelled", "{detail}");
+    assert_eq!(detail["openBreak"]["triggerLegId"], leg_id, "{detail}");
+
+    clean_cut_short(&pool).await;
+}
+
 /// A two-leg journey RP0001 then RP0004 that is no longer being planned
 /// (a dismissed break on it); returns its id and leg ids.
 async fn create_started_two_leg_journey(
