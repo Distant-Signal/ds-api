@@ -91,7 +91,7 @@ tower-http = { version = "0.6.10", features = ["catch-panic", "cors", "limit", "
 tracing = "0.1.44"
 trip-planner = { path = "../trip-planner" }
 trust-schema = { workspace = true }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9.7.3", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 # `test-support`: the shared DB-test fixtures (`ds_store::test_support`) and

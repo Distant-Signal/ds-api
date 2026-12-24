@@ -585,4 +585,14 @@ mod parse_pkpass_tests {
     fn bytes_that_are_not_a_zip_at_all_are_rejected() {
         assert!(parse_pkpass(b"this is definitely not a zip file").is_err());
     }
+
+    #[test]
+    fn a_pkpass_cut_short_anywhere_is_rejected() {
+        let bytes = build_pkpass(&serde_json::json!({
+            "boardingPass": {"transitType": "PKTransitTypeTrain"}
+        }));
+        for len in 0..bytes.len() {
+            assert!(parse_pkpass(&bytes[..len]).is_err(), "cut to {len} bytes");
+        }
+    }
 }

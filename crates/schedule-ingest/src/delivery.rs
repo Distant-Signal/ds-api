@@ -1261,6 +1261,25 @@ mod tests {
         assert!(is_rejected(&err), "{err:?}");
     }
 
+    /// A delivery cut short, or not a zip at all, is an error before
+    /// anything is written.
+    #[test]
+    fn extract_zip_writes_nothing_for_a_damaged_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = std::fs::read(fixture_zip(dir.path())).unwrap();
+        let damaged = dir.path().join("damaged.zip");
+        let dest_dir = dir.path().join("out");
+        for bytes in [
+            &whole[..whole.len() - 1],
+            &whole[..whole.len() / 2],
+            &b"no"[..],
+        ] {
+            std::fs::write(&damaged, bytes).unwrap();
+            extract_zip(&damaged, &dest_dir, ExtractLimits::default()).unwrap_err();
+            assert!(!dest_dir.exists(), "{} bytes", bytes.len());
+        }
+    }
+
     /// A rejected extraction leaves no scratch directory on the volume.
     #[test]
     fn ensure_extracted_cleans_up_after_a_rejected_zip() {
