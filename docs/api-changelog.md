@@ -3,6 +3,31 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-24: the station board keeps late trains (DS-1015)
+
+One new field and a change of meaning. On `GET /public/stations/{crs}/board`,
+both boards:
+
+- A train running late stays until it leaves (arrives), however long ago it
+  was booked, up to 12 hours. Before, it went 15 minutes after its booked time.
+  Rows are still in booked order, so late trains come first.
+- Just after midnight the trains booked before it are there too.
+- A train whose forecast time has passed with no report stays up to 5 minutes,
+  where it went at once. It has `expected` and `delayMinutes` `null` and
+  `status` `delayed` if it was late, else `booked`; never `onTime`.
+- New `overdue` (boolean): `true` on those rows, `false` on all others. A
+  `booked` row with `overdue` `false` has no live data.
+- A train Darwin has seen at a later stop, or whose service it has closed, goes
+  at once, even with a forecast here still ahead.
+- `delayMinutes` is right across a clock change, where it was an hour out.
+- "Delayed, time unknown" stays up to 2 hours after the booked time, where it
+  was 15 minutes.
+- A train cancelled while running late stays, as `cancelled`, until 5 minutes
+  past its last forecast. If it was "delayed, time unknown", it stays until then
+  or 30 minutes after its booked time, whichever is later.
+
+Other cancelled trains and trains with no live data stay as long as before.
+
 ## 2026-12-24: a date before 4713 BC is a 400
 
 A bad date that used to get a server error. A date the database cannot hold,

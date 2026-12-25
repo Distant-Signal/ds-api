@@ -60,6 +60,7 @@ and no index leads with the CRS across dates, hence the reference tables.
       "platformConfidence": "strong",
       "status": "delayed",
       "delayMinutes": 3,
+      "overdue": false,
       "isCancelled": false,
       "cancelReason": null
     }
@@ -131,6 +132,7 @@ gains only `board`):
       "platformConfidence": null,
       "status": "delayed",
       "delayMinutes": 3,
+      "overdue": false,
       "isCancelled": false,
       "cancelReason": null
     }
@@ -159,9 +161,9 @@ gains only `board`):
 - Rows are services that arrive here: a call a passenger can get off at
   (pick-up-only calls are not) and every train that ends here. A service that
   only starts here has no arrival and is not on the board.
-- The window mirrors the departures board: from 15 minutes before now (a late
-  train stays on it), and a train Darwin reports as arrived (an actual
-  arrival) is dropped, as a departed train is on the departures board.
+- What stays on the board mirrors the departures board ("How long a train
+  stays" below): a late train is there until Darwin reports it arrived (an
+  actual arrival).
   Just after London midnight the previous service date's trains still arriving
   appear with `serviceDate` yesterday and `dayOffset` 1.
 - `status`, `delayMinutes`, `platform` and `platformStatus` use the values
@@ -201,9 +203,47 @@ via (for example when two loops are near-equal).
 | Value | Means |
 | --- | --- |
 | `cancelled` | Darwin has cancelled the call, or, on the departures board, the service has a later call and every later call is cancelled (it ends here, so nothing leaves). `cancelReason` is the reason's text when Darwin gave a known code. |
-| `delayed` | A Darwin forecast or actual at least a minute after the booked time (`delayMinutes`), or Darwin's "delayed, time unknown" (`delayMinutes` and `expected` are `null`). |
+| `delayed` | A Darwin forecast or actual at least a minute after the booked time (`delayMinutes`), or late by an unknown time (`delayMinutes` and `expected` are `null`): Darwin's "delayed, time unknown", or a late train whose forecast time has passed with no report. |
 | `onTime` | A Darwin forecast or actual within the booked minute or earlier (`delayMinutes` 0). |
-| `booked` | No live data. The board never says `onTime` without Darwin's word. A `booked` row stays on the board until 15 minutes after its booked time, so one in the past is a train with no word that it left: label it so. |
+| `booked` | No live data, or an on-time forecast whose time has passed with no report. The board never says `onTime` without Darwin's word. A `booked` row stays on the board until 15 minutes after its booked time, so one in the past is a train with no word that it left: label it so. `overdue` tells the two apart. |
+
+`overdue` is `true` when the last time Darwin gave has passed with no report
+since: `status` is then `booked` (it was running to time) or `delayed`, with no
+`expected`. It is `false` on every other row, one with no live data included.
+
+`delayMinutes` is time passed, not the difference between the two clock times,
+so it is right across a clock change. A time in the hour that comes twice in
+autumn is taken as the first, so a delay over that hour can still be an hour
+out.
+
+### How long a train stays
+
+Rows are in booked order, so late trains come first and count towards `limit`
+and `hasMore`. A row is on the board until (`data::station_board::on_board`):
+
+| Darwin says | The row stays |
+| --- | --- |
+| An actual time here, or at a later location of the same run | Not at all: it has left (arrived), whatever the forecast here says. |
+| The service is closed, and it had given a time here | Not at all, unless it is cancelled. |
+| A forecast | Until the forecast minute, however late, then 5 minutes more (`OVERDUE_HOLD_MINUTES`) with no `expected` and never `onTime`. |
+| "Delayed, time unknown" | Until 2 hours after its booked time (`DELAYED_HOLD_MINUTES`), and at least as long as a forecast it also has. |
+| Cancelled (or it ends here, on the departures board) | Until its booked minute. If it was running late, shown as cancelled until 5 minutes past its last forecast. If that was "delayed, time unknown", until then or 30 minutes after its booked time (`CANCELLED_DELAYED_HOLD_MINUTES`), whichever is later. |
+| Nothing | Until 15 minutes after its booked time (`BOOKED_ONLY_HOLD_MINUTES`). |
+
+The 5 minutes are there because the report of a departure comes after the
+departure. Darwin sometimes never sends one, so they are few. An arrival is also
+over once Darwin has the train leaving this station. "Later" is by working time
+within 12 hours, and further from the run's origin, so neither an earlier visit
+nor the start of a very long service counts. Closing a cancelled service does
+not end its hold: Darwin does that early. The 5 minutes, the 30 minutes and
+the 2 hours are judgements, not measurements.
+
+Darwin's times are clock times with no date, so a train 12 hours late or more
+cannot be told from an early one and is not found. All of this is on London's
+clock: on the two nights it changes, a hold can be an hour out. When the clocks
+go back, 01:00 to 01:59 comes twice and Darwin's time does not say which, so a
+train due in it with no report can go after its hold and then read as still to
+come for up to an hour more.
 
 ### `platformStatus`
 
@@ -530,14 +570,15 @@ arrivals board's differences follow):
 1. **Timetable rows**: `search_schedule_calling_point_departures`, the read
    behind the train search and `schedule-departures`: a bounded range scan of
    `schedule_destination_departures_calling_point_idx` (`service_date`,
-   `origin_crs`, `scheduled`, `train_uid`) from 15 minutes before now (so a
-   late train stays on the board), `limit + 40` rows, plus the previous service
-   date's trains still running after its midnight when the date is today.
+   `origin_crs`, `scheduled`, `train_uid`) from 15 minutes before now,
+   `limit + 40` rows, plus the previous service date's trains still running
+   after its midnight when the date is today. Then the trains booked before
+   that, for the late ones ("How late trains are found" below).
 2. **Darwin**: `darwin_services` by `(uid, ssd)` pairs (index
    `darwin_services_uid_ssd`), then `darwin_calls` by `rid` and the station's
    TIPLOCs (the primary key `(rid, tiploc, wta, wtd, wtp)`), keeping only the
    locations of the newest schedule, as `ds_store::darwin::calls_for_trains`
-   does. `darwin_calls` has no TIPLOC index and is never scanned by station.
+   does. Only the late trains are looked for by station (below).
    A visit is picked by its working departure minute, else the only call at
    the station.
 3. **CIF booked platforms**: `schedule_calling_points_full` by
@@ -569,14 +610,58 @@ A DB test runs `EXPLAIN` on the Darwin, booked-platform, turnaround, loop-calls 
 sequential scans disabled and asserts the indexes above (`schedule_turnarounds_pkey` for the turnaround read, and no sequential
 scan of `darwin_calls` or `darwin_services`).
 
-Rows that have left (a Darwin actual departure) or are no longer due (the
-forecast, else the booked time, is before the current minute) are dropped
-before the cut to `limit`. A row with no live time (`booked`, or Darwin's
-"delayed, time unknown") is due until 15 minutes past its booked time
-(`BOOKED_ONLY_HOLD_MINUTES`), the look-back the timetable read already has: a
-train Darwin is silent about (Eurostar, a call Darwin does not carry) does
-not vanish at its booked minute, and keeps `status` `booked`. Rows are ordered
-by their shown booked time.
+Rows that have left or are past their hold ("How long a train stays") are
+dropped before the cut to `limit`. Rows are ordered by their shown booked
+time.
+
+### How late trains are found
+
+The timetable read starts 15 minutes back; just after midnight that is on the
+date before, read as well. A train booked before that is on the board only if
+Darwin still expects it, so Darwin is asked first (`late_rows`):
+
+1. Darwin's public calls at the station's TIPLOCs, booked in the 12 hours
+   before the window on the board's date and, for today, the date before, with
+   no actual time and a forecast (or "delayed, time unknown"):
+   `LATE_DEPARTURES_SQL`, over `darwin_calls_tiploc_ssd_ptd`. For arrivals
+   (`LATE_ARRIVALS_SQL`) the calls a train leaves again are found by their
+   departure over the same index, up to two hours later for a long stop, and
+   the ones it does not leave by their arrival, over
+   `darwin_calls_tiploc_ssd_pta_terminating`. Forecasts already past are
+   dropped.
+2. Those trains' timetable rows at the station, by
+   `(train_uid, service_date, scheduled)`, cut to the window by booked time
+   (a train can call twice).
+
+They join the rows above before the Darwin and booked reads.
+
+Both indexes are partial ones of ds-core v0.22.8. The live columns are in
+neither, so a status update does not rewrite them. **`ds-migrate` v0.22.8 must
+have run before this is deployed**: every ds-api service waits at the schema
+gate until it has. Then check that both indexes are valid. A build that failed
+leaves an invalid one, which is not used: the answer is the same but very slow,
+as the read goes through the whole primary key:
+
+```sql
+SELECT indexrelid::regclass, indisvalid FROM pg_index
+WHERE indrelid = 'darwin_calls'::regclass;
+```
+
+Cost on a test database, not production: `EXPLAIN (ANALYZE, BUFFERS)`, warm,
+Postgres 16, made-up rows:
+900,000 `darwin_calls`, 50,000 `darwin_services` and 500,000 timetable rows over
+two dates, at a station with 2,272 trains a day, half of them ending there, at
+18:00:
+
+| Read | With the indexes | Without |
+| --- | --- | --- |
+| Late departures | 1 ms, 1,500 buffers | 51 ms, 10,600 buffers |
+| Late arrivals | 5 ms, 4,200 buffers | 97 ms, 21,900 buffers |
+| Their timetable rows | under 1 ms, 100 buffers | the same |
+
+On production (Postgres 16.15, 1.63 million `darwin_calls`) without the
+indexes: 157 ms for Leeds departures (mostly cached), 818 ms for Clapham
+Junction departures and 4.5 s for Leeds arrivals (mostly from disk).
 
 ## How the arrivals board is read
 
