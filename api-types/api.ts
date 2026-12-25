@@ -5129,7 +5129,7 @@ platformConfidence: StationBoardPlatformConfidence | null, status: StationBoardS
  * `expected` and `delayMinutes` are `null`. Tells a `booked` row that
  * was running to time from one with no live data (`false`).
  */
-overdue: boolean, isCancelled: boolean, cancelReason: string | null, };
+overdue: boolean, isCancelled: boolean, cancelReason: string | null, serviceMode?: ServiceMode, liveTracking?: boolean, };
 
 /**
  * One row of the board.
@@ -5197,7 +5197,7 @@ platformConfidence: StationBoardPlatformConfidence | null, status: StationBoardS
  * `expected` and `delayMinutes` are `null`. Tells a `booked` row that
  * was running to time from one with no live data (`false`).
  */
-overdue: boolean, isCancelled: boolean, cancelReason: string | null, };
+overdue: boolean, isCancelled: boolean, cancelReason: string | null, serviceMode?: ServiceMode, liveTracking?: boolean, };
 
 /**
  * Which board: the services leaving the station or the ones arriving.

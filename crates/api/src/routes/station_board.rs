@@ -39,9 +39,12 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::app::{App, Router};
+use crate::data::schedule_services::{
+    self, OptionalServiceModeFields, ServiceMode, ServiceModeFields,
+};
 use crate::data::station_board::{
     self, Band, BoardCall, BoardKind, BoardPlatformBasis, BoardPlatformStatus, BoardStatus,
-    BookedCall, LDBWS_MAX_AGE_MINUTES, LdbwsKey, LiveStatus, Settings,
+    BookedCall, LDBWS_MAX_AGE_MINUTES, LdbwsKey, LiveStatus, ResolvedPlatform, Settings,
 };
 use crate::data::station_board_confidence::{self, PlatformConfidence};
 use crate::data::station_board_live;
@@ -163,6 +166,9 @@ pub(crate) struct StationBoardDepartureJson {
     overdue: bool,
     is_cancelled: bool,
     cancel_reason: Option<String>,
+    // Both fields are left out where what the service is is unknown.
+    #[serde(flatten)]
+    service: OptionalServiceModeFields,
 }
 
 /// One row of the arrivals board: a [`StationBoardDepartureJson`]'s fields,
@@ -219,6 +225,9 @@ pub(crate) struct StationBoardArrivalJson {
     overdue: bool,
     is_cancelled: bool,
     cancel_reason: Option<String>,
+    // Both fields are left out where what the service is is unknown.
+    #[serde(flatten)]
+    service: OptionalServiceModeFields,
 }
 
 /// The body of the route.
@@ -482,10 +491,22 @@ fn delay_minutes(row: &BoardRow, status: &LiveStatus) -> Option<u32> {
     Some(u32::try_from(passed).unwrap_or(by_the_clock))
 }
 
-/// What each timetable row's live data says, by position in the rows.
+/// What each timetable row's live data says, and what it is, by position in
+/// the rows.
 struct Live<'a> {
     darwin: Option<&'a BoardCall>,
     booked: Option<&'a BookedCall>,
+    /// What the service is, `None` where that is unknown.
+    mode: Option<ServiceMode>,
+}
+
+impl Live<'_> {
+    /// A bus or ferry. One of unknown mode is not: the headcode has
+    /// already told those (`ServiceMode::from_headcode`), and a train must
+    /// not lose its platform because its mode could not be read.
+    fn is_bus_or_ferry(&self) -> bool {
+        self.mode.is_some_and(ServiceMode::is_timetable_only)
+    }
 }
 
 /// Whether Darwin has no public platform for the call: no call, a blank
@@ -514,7 +535,7 @@ async fn ldbws_platforms(
         }
     };
     let candidates: Vec<usize> = (0..rows.len())
-        .filter(|&i| is_today(&rows[i], query.today))
+        .filter(|&i| is_today(&rows[i], query.today) && !live[i].is_bus_or_ferry())
         .collect();
     if !candidates.iter().any(|&i| needs(&live[i])) {
         return Ok(HashMap::new());
@@ -1055,11 +1076,21 @@ async fn build_board(
     trains.dedup();
     let darwin = station_board::darwin_calls_at(pool, &trains, &tiplocs).await?;
     let booked = station_board::booked_calls_at(pool, &trains, &tiplocs).await?;
+    let modes = schedule_services::known_modes_for_pairs(pool, &trains)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = ?err, "could not read service modes");
+            HashMap::new()
+        });
     let live: Vec<Live<'_>> = rows
         .iter()
         .map(|row| {
             let key = (row.uid.clone(), row.service_date);
             Live {
+                mode: modes
+                    .get(&key)
+                    .copied()
+                    .or_else(|| ServiceMode::from_headcode(row.headcode.as_deref())),
                 darwin: darwin.get(&key).and_then(|calls| {
                     station_board::pick_visit(calls, row.working, |c| {
                         station_board::darwin_minute(match kind {
@@ -1115,7 +1146,9 @@ async fn build_board(
         BoardKind::Departures => on_board
             .iter()
             .filter(|&&(i, _)| {
-                !from_board.contains_key(&i) && has_no_public_platform(live[i].darwin)
+                !live[i].is_bus_or_ferry()
+                    && !from_board.contains_key(&i)
+                    && has_no_public_platform(live[i].darwin)
             })
             .map(|&(i, _)| (rows[i].uid.clone(), rows[i].service_date))
             .collect(),
@@ -1134,17 +1167,22 @@ async fn build_board(
     let mut kept: Vec<(usize, StationBoardDepartureJson)> = Vec::new();
     for (index, status) in on_board {
         let (row, live) = (&rows[index], &live[index]);
-        let resolved = station_board::resolve_platform(
-            live.darwin.map(|call| call.platform_view_on(kind)),
-            from_board.get(&index).map(String::as_str),
-            inbound
-                .get(&(row.uid.clone(), row.service_date))
-                .map(String::as_str),
-            live.booked.and_then(|c| c.platform.as_deref()),
-            // By the station the call is at, so a row reads the same on its
-            // group's board and on its own member's.
-            settings.no_booked_platform(&row.station_crs),
-        );
+        // A bus or ferry leaves from no platform, whatever a source says.
+        let resolved = if live.is_bus_or_ferry() {
+            ResolvedPlatform::without(BoardPlatformStatus::None)
+        } else {
+            station_board::resolve_platform(
+                live.darwin.map(|call| call.platform_view_on(kind)),
+                from_board.get(&index).map(String::as_str),
+                inbound
+                    .get(&(row.uid.clone(), row.service_date))
+                    .map(String::as_str),
+                live.booked.and_then(|c| c.platform.as_deref()),
+                // By the station the call is at, so a row reads the same on its
+                // group's board and on its own member's.
+                settings.no_booked_platform(&row.station_crs),
+            )
+        };
         let platform_confidence = station_board_confidence::platform_confidence(
             &resolved,
             live.booked.and_then(|c| c.platform.as_deref()),
@@ -1186,6 +1224,7 @@ async fn build_board(
                     .and_then(|call| call.cancel_reason.as_deref())
                     .and_then(train_reasons::reason_text)
                     .map(str::to_string),
+                service: OptionalServiceModeFields(live.mode.map(ServiceModeFields)),
             },
         ));
     }
@@ -1336,6 +1375,7 @@ impl StationBoardArrivalJson {
             overdue: row.overdue,
             is_cancelled: row.is_cancelled,
             cancel_reason: row.cancel_reason,
+            service: row.service,
         }
     }
 }
@@ -4639,6 +4679,196 @@ mod db_tests {
         assert_eq!(confidence("ZB0061"), "standard");
         assert_eq!(confidence("ZB0062"), "weak");
         assert_eq!(confidence("ZB0063"), "weak");
+    }
+
+    /// Marks the train a bus, ferry or whatever `mode` says.
+    async fn service_mode(pool: &PgPool, service_date: &str, uid: &str, mode: &str) {
+        sqlx::query(
+            "INSERT INTO schedule_services (service_date, uid, mode, stp) VALUES ($1, $2, $3, 'P')",
+        )
+        .bind(date(service_date))
+        .bind(uid)
+        .bind(mode)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Every row says what it is, and a bus or ferry has no platform from
+    /// any source: the timetable, Darwin, the station's board or the
+    /// working before it. Nor does it stand in the way of a train's.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_bus_is_marked_and_never_has_a_trains_platform(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        for (uid, booked, headcode, mode) in [
+            ("ZM0001", "10:05:00", "1M01", None),
+            ("ZM0002", "10:05:00", "1M01", Some("replacement_bus")),
+            ("ZM0003", "10:10:00", "0B00", Some("bus")),
+            ("ZM0004", "10:15:00", "0S00", Some("ferry")),
+            ("ZM0005", "10:20:00", "1M05", Some("train")),
+        ] {
+            timetable(&pool, DATE, uid, booked, 0, Some(headcode), Some("6")).await;
+            if let Some(mode) = mode {
+                service_mode(&pool, DATE, uid, mode).await;
+            }
+        }
+        darwin(
+            &pool,
+            DATE,
+            "ZM0003",
+            "10:10",
+            Darwin {
+                platform: Some("2"),
+                confirmed: true,
+                ..Darwin::default()
+            },
+        )
+        .await;
+        for uid in ["ZM0004", "ZM0005"] {
+            turnaround(&pool, uid, &format!("{uid}P"), "inferred").await;
+            let arrived = Darwin {
+                platform: Some("8"),
+                ..Darwin::default()
+            };
+            inbound(&pool, &format!("{uid}P"), arrived).await;
+        }
+        let departures = serde_json::json!([{
+            "service_id": "token", "operator": "ZQ", "destination_crs": "ZBB",
+            "scheduled": "10:05", "estimated": "On time", "is_cancelled": false,
+            "delay_minutes": 0, "headcode": "1M01", "platform": "6L",
+        }]);
+        sqlx::query("INSERT INTO station_samples (crs, polled_at, departures) VALUES ($1, $2, $3)")
+            .bind(CRS)
+            .bind(ten_oclock() - chrono::Duration::minutes(1))
+            .bind(&departures)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board?limit=30").await;
+        for (uid, mode, live) in [
+            // No row: not known to be a train.
+            ("ZM0001", None, None),
+            ("ZM0002", Some("replacementBus"), Some(false)),
+            ("ZM0003", Some("bus"), Some(false)),
+            ("ZM0004", Some("ferry"), Some(false)),
+            ("ZM0005", Some("train"), Some(true)),
+        ] {
+            let row = row(&board, uid);
+            // Left out, not `null`, when unknown.
+            let text = row.get("serviceMode").map(|v| v.as_str().unwrap());
+            assert_eq!(text, mode, "{uid}");
+            let tracked = row.get("liveTracking").map(|v| v.as_bool().unwrap());
+            assert_eq!(tracked, live, "{uid}");
+            if live == Some(false) {
+                assert_eq!(row["platform"], Value::Null, "{uid}");
+                assert_eq!(row["platformStatus"], "none", "{uid}");
+                assert_eq!(row["platformBasis"], Value::Null, "{uid}");
+                assert_eq!(row["platformConfidence"], Value::Null, "{uid}");
+            }
+        }
+        assert_eq!(row(&board, "ZM0001")["platform"], "6L");
+        assert_eq!(row(&board, "ZM0005")["platform"], "8");
+    }
+
+    /// With no mode to read, the headcode still tells a bus or ferry. Any
+    /// other service is of unknown mode, not a train, and keeps its platform.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_failed_mode_read_falls_back_to_the_headcode(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        for (uid, booked, headcode) in [
+            ("ZM0021", "10:05:00", "0B00"),
+            ("ZM0022", "10:06:00", "0S00"),
+            ("ZM0023", "10:07:00", "1M01"),
+        ] {
+            timetable(&pool, DATE, uid, booked, 0, Some(headcode), Some("6")).await;
+        }
+        timetable(&pool, DATE, "ZM0024", "10:08:00", 0, None, Some("6")).await;
+        sqlx::query("ALTER TABLE schedule_services RENAME TO schedule_services_gone")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board").await;
+        for (uid, mode, platform) in [
+            ("ZM0021", Some("bus"), Value::Null),
+            ("ZM0022", Some("ferry"), Value::Null),
+            ("ZM0023", None, "6".into()),
+            ("ZM0024", None, "6".into()),
+        ] {
+            let read = row(&board, uid).get("serviceMode");
+            assert_eq!(read.map(|v| v.as_str().unwrap()), mode, "{uid}");
+            let tracked = row(&board, uid).get("liveTracking");
+            assert_eq!(
+                tracked.map(|v| v.as_bool().unwrap()),
+                mode.map(|_| false),
+                "{uid}"
+            );
+            assert_eq!(row(&board, uid)["platform"], platform, "{uid}");
+        }
+    }
+
+    /// A mode this build does not know is unknown, not a train.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn an_unrecognised_mode_is_unknown(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(ten_oclock());
+        station(&pool).await;
+        // The column's CHECK allows only today's words.
+        sqlx::query("ALTER TABLE schedule_services DROP CONSTRAINT schedule_services_mode_check")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (uid, booked, mode) in [
+            ("ZM0031", "10:05:00", "hovercraft"),
+            ("ZM0032", "10:06:00", "train"),
+        ] {
+            timetable(&pool, DATE, uid, booked, 0, Some("1M01"), Some("6")).await;
+            service_mode(&pool, DATE, uid, mode).await;
+        }
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board").await;
+        assert!(row(&board, "ZM0031").get("serviceMode").is_none());
+        assert!(row(&board, "ZM0031").get("liveTracking").is_none());
+        assert_eq!(row(&board, "ZM0031")["platform"], "6");
+        assert_eq!(row(&board, "ZM0032")["serviceMode"], "train");
+        assert_eq!(row(&board, "ZM0032")["liveTracking"], true);
+    }
+
+    /// The arrivals board says so too, by each row's own service date: the
+    /// same uid can be a bus one day and a train the next.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn an_arrivals_mode_is_its_own_dates(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(
+            Utc.with_ymd_and_hms(2099, 11, 5, 0, 20, 0).unwrap(),
+        );
+        station(&pool).await;
+        let late = Arriving {
+            day_offset: 1,
+            booked_platform: Some("3"),
+            ..Arriving::ends("ZM0010", "00:30:00")
+        };
+        arriving(&pool, DATE, &late).await;
+        service_mode(&pool, DATE, "ZM0010", "replacement_bus").await;
+        let next = Arriving {
+            booked_platform: Some("3"),
+            ..Arriving::ends("ZM0010", "00:50:00")
+        };
+        arriving(&pool, "2099-11-05", &next).await;
+        service_mode(&pool, "2099-11-05", "ZM0010", "train").await;
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board?board=arrivals").await;
+        let rows = board["arrivals"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{board}");
+        assert_eq!(rows[0]["serviceMode"], "replacementBus");
+        assert_eq!(rows[0]["platform"], Value::Null);
+        assert_eq!(rows[1]["serviceMode"], "train");
+        assert_eq!(rows[1]["platform"], "3");
     }
 
     /// The reads use the indexes the module docs name: `EXPLAIN` with

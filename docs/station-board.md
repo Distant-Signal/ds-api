@@ -62,7 +62,9 @@ and no index leads with the CRS across dates, hence the reference tables.
       "delayMinutes": 3,
       "overdue": false,
       "isCancelled": false,
-      "cancelReason": null
+      "cancelReason": null,
+      "serviceMode": "train",
+      "liveTracking": true
     }
   ],
   "hasMore": false,
@@ -92,6 +94,17 @@ and no index leads with the CRS across dates, hence the reference tables.
 - `uid` and `serviceDate` name the train for `GET /Train/by-uid/{uid}/{serviceDate}`.
   Just after London midnight a row can be the previous service date's
   (its `serviceDate` is then yesterday and its `dayOffset` is 1).
+- `serviceMode` (`train`, `replacementBus`, `bus` or `ferry`) and
+  `liveTracking` (`false` for anything but a train) are the train search's
+  fields, from `schedule_services`, except that both are left out when what the
+  service is is unknown. Every service in a published timetable has a row, so
+  that is a date whose rows are not published yet, a failed read or a mode the
+  api does not know. The stored mode always wins; only without one does the
+  headcode decide: `0B00` is then a `bus` (a replacement one too) and `0S00` a
+  `ferry`.
+  A bus or ferry has no platform from any source and no prediction: its
+  `platformStatus` is always `none`. A row of unknown mode is treated as a train
+  there: it is almost certainly one, and hiding its platform would cost more.
 - `attribution` is the credit the data needs; republish it with the data.
 - `Cache-Control: public, s-maxage=20, stale-while-revalidate=30`.
 
@@ -134,7 +147,9 @@ gains only `board`):
       "delayMinutes": 3,
       "overdue": false,
       "isCancelled": false,
-      "cancelReason": null
+      "cancelReason": null,
+      "serviceMode": "train",
+      "liveTracking": true
     }
   ],
   "hasMore": false,
@@ -334,8 +349,8 @@ time or destination (the board's platform match, the journey stops' board
 data and platform, the tracked train's ETA and skipped-stop checks, and the
 station sample statistics), so a bus at the same time as a train cannot give
 the train its platform, delay or skipped stops
-(`data::board_mode`). The `/board` rows are the timetable's, so carry no
-`mode`; a replacement bus there is `serviceMode`, as ever.
+(`data::board_mode`). The `/board` rows are the timetable's: they carry no
+`mode`, and say what they are with `serviceMode` (above).
 
 ### Labelled gaps on the live departures (DS-638)
 
@@ -409,6 +424,7 @@ the exact-code entry point is the same search with no groups):
 
 For each row, first match wins:
 
+0. A bus or ferry (`serviceMode`): `none`.
 1. A call Darwin has cancelled: `none`.
 2. **Darwin's platform** for the call, unless Darwin hides it from the
    public. Hidden is the platform flags `pushport_platform` already refuses
@@ -584,7 +600,9 @@ arrivals board's differences follow):
 3. **CIF booked platforms**: `schedule_calling_points_full` by
    `(service_date, uid)` and TIPLOC (its primary key), picked the same way.
 4. The station's TIPLOCs (`tiploc_crs_crs_idx`), the names and, if needed, the
-   LDBWS board (`station_samples` by primary key).
+   LDBWS board (`station_samples` by primary key). What each service is:
+   `schedule_services` by `(service_date, uid)`, its primary key, one read; if
+   it fails, only a headcode can tell a bus or ferry.
 5. **Inbound workings**, only for the rows on the board (after the cut to
    `limit`) with no public platform of their own, and only when there are
    any: `schedule_turnarounds` by `(service_date, uid)` (its primary key,
@@ -761,5 +779,5 @@ change with the switch.
 **Grants** (the `api` role, `db-grants.yaml`): `SELECT` on `darwin_services`,
 `darwin_calls`, `schedule_destination_departures`,
 `schedule_calling_points_full`, `schedule_turnarounds`, `trains`,
-`train_movement_events`, `tiploc_crs`, `station_samples`, `stations` and `tocs`.
+`train_movement_events`, `tiploc_crs`, `station_samples`, `stations`, `tocs` and `schedule_services`.
 Nothing new is needed (the api already reads them).
