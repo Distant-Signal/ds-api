@@ -1166,7 +1166,7 @@
         "type": "string"
       },
       "JourneyListItem": {
-        "description": "One row of `GET /Journeys/mine` -- deliberately lighter than the full\n`GET /Journeys/{id}` detail (`routes::journeys::JourneyDetailResponse`),\nmirroring `TrackedTrainListItem`'s own \"list is lighter than detail\"\nsplit. This surfaces a single leg's fields directly, not a nested array\n-- the \"current leg\" (the earliest leg that isn't already `completed`,\nor the journey's LAST leg if every leg is `completed`). A genuine\nmulti-leg rollup (design doc §3's \"worst status across legs\" idiom) is a\nlater phase's job.",
+        "description": "One row of `GET /Journeys/mine` -- deliberately lighter than the full\n`GET /Journeys/{id}` detail (`routes::journeys::JourneyDetailResponse`),\nmirroring `TrackedTrainListItem`'s own \"list is lighter than detail\"\nsplit. This surfaces a single leg's fields directly, not a nested array\n-- the \"current leg\" (`data::current_leg`: the earliest leg that isn't\nover, or the journey's LAST leg if every leg is). A genuine\nmulti-leg rollup (design doc §3's \"worst status across legs\" idiom) is a\nlater phase's job.",
         "properties": {
           "cancellation": {
             "anyOf": [
@@ -1241,7 +1241,7 @@
             ]
           },
           "finalArrivalDelayMinutes": {
-            "description": "The delay at the journey's final arrival: the last train leg's\npublic delay at its own destination. A journey is on time or late\nby this, not by an earlier leg. `None` when not known, when the\njourney has no train leg, or when that train is cancelled.",
+            "description": "The delay at the journey's final arrival: the last train leg's\npublic delay at its own destination. A journey is on time or late\nby this, not by an earlier leg. `None` when not known, when the\njourney has no train leg, or when that train was cancelled before the\ntraveller arrived on it (since 2026-12-25; before, whenever it was).",
             "format": "int32",
             "type": [
               "integer",
@@ -1563,7 +1563,7 @@
             "description": "Where the current train leg's detail comes from (additive,\n2026-11-22), as on `GET /Journeys/{id}`'s legs (`TrainDetail`):\n`live` while the train's data is held; `snapshot` once it is pruned\nbut the leg kept its own copy; `unavailable` when pruned and no copy\nwas kept. `null` for an open or untracked leg. For `snapshot` and\n`unavailable` the leg's recorded outcome, when there is one, fills\n`status` (`completed` or `cancelled`) and `delayMinutes`; there is\nnothing live to say beyond it."
           },
           "trainLegCount": {
-            "description": "The whole journey, not just the current leg (additive, 2026-10-21):\nhow many legs are train legs, have a cancelled train, are train legs\nwith no train picked, are over and have started. A train leg is over\nonce its train is `completed` or has reached the leg's destination\nper `travel_order::train_arrived_sql`; an untracked leg once its\nplanned arrival has passed.",
+            "description": "The whole journey, not just the current leg (additive, 2026-10-21):\nhow many legs are train legs, have a cancelled train, are train legs\nwith no train picked, are over and have started. A train leg is over\nonce its train is `completed` or has reached the leg's destination\nper `travel_order::train_arrived_sql`; an untracked leg once its\nplanned arrival has passed. A leg the traveller has arrived on\n(`arrivedAtDestination` on `GET /Journeys/{id}`) has started and is\nover, and is not cancelled, whatever its train did next (since\n2026-12-25).",
             "format": "int64",
             "type": "integer"
           },

@@ -288,6 +288,21 @@ pub(crate) fn read_calls(
     })
 }
 
+/// Whether the train's call where a leg ends is cancelled
+/// ([`JourneyStop`]'s `cancelled`): the call `chosen` names, else every one it
+/// makes at `destination`. `false` when it makes none there.
+pub(crate) fn alight_cancelled(
+    stops: &[JourneyStop],
+    destination: &str,
+    chosen: Option<ChosenCalls>,
+) -> bool {
+    let calls = calls_at(stops, destination);
+    match chosen.and_then(|chosen| chosen.alight.find(&calls)) {
+        Some(call) => stops[call].cancelled,
+        None => !calls.is_empty() && calls.iter().all(|&call| stops[call].cancelled),
+    }
+}
+
 /// The timetabled departure and arrival of a leg on a train that calls once at
 /// each of its stations, which [`read_calls`] has nothing to choose for.
 /// `None` unless `booked` names those calls to the minute.
