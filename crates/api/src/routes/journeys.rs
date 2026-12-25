@@ -1905,6 +1905,13 @@ pub(crate) struct JourneyLegDetailResponse {
     /// origin/destination to check against (nothing to report -- not
     /// "checked and clean"). See `station_skip.rs` and this plan's §5.2.
     leg_skip: Option<LegSkipResponse>,
+    /// Which of the leg's two stops only an early, unconfirmed report says
+    /// the train will not call at. Show it on the leg; it opens no break and
+    /// sends nothing. Left out when neither, once confirmed (`legSkip` or a
+    /// break then says so), and while the setting is off (the default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    unconfirmed_skip: Option<LegSkipResponse>,
     /// `train` or `untracked` (spec 2026-10-20 §2.4). Read this before
     /// treating `trackedTrainState: null` as "needs a train": an untracked
     /// leg never has one. For an untracked leg, `originName`/
@@ -2690,6 +2697,16 @@ async fn build_journey_detail_response(
         std::collections::HashMap::new()
     };
 
+    let unconfirmed_skips = unconfirmed_skips(
+        app,
+        &leg_rows,
+        &leg_states,
+        &leg_arrivals,
+        timings.as_ref(),
+        now,
+    )
+    .await;
+
     let mut legs = Vec::with_capacity(leg_rows.len());
     for (leg_index, (((leg, tracked_train_state), connection), timetable)) in leg_rows
         .into_iter()
@@ -2763,6 +2780,17 @@ async fn build_journey_detail_response(
                 &boarding_hint(&leg, state, board, Some(&arrival)),
             )
         });
+        // An end `legSkip` already reports is confirmed.
+        let unconfirmed_skip = unconfirmed_skips[leg_index].and_then(|(board, alight)| {
+            let confirmed = leg_skip.as_ref();
+            let origin_skipped = board && !confirmed.is_some_and(|skip| skip.origin_skipped);
+            let destination_skipped =
+                alight && !confirmed.is_some_and(|skip| skip.destination_skipped);
+            (origin_skipped || destination_skipped).then_some(LegSkipResponse {
+                origin_skipped,
+                destination_skipped,
+            })
+        });
 
         let untracked_status = leg
             .planned_departure
@@ -2789,6 +2817,7 @@ async fn build_journey_detail_response(
             arrived_at: arrival.arrived_at,
             calls,
             leg_skip,
+            unconfirmed_skip,
             kind: leg.kind,
             transit_mode: leg.transit_mode,
             line_name: leg.line_name,
@@ -2926,6 +2955,72 @@ async fn build_journey_detail_response(
         station_buffer_minutes: own_leave_by.station_buffer_minutes,
         leave_by: own_leave_by.leave_by,
     })
+}
+
+/// Each leg's stops that only the Push Port says are cancelled
+/// (`data::unconfirmed_skip`), as `(boarding, alighting)`. All `None` while
+/// the setting is off. Best effort: a failed read marks nothing.
+async fn unconfirmed_skips(
+    app: &App,
+    leg_rows: &[journeys::JourneyLegWithNamesRow],
+    leg_states: &[Option<train_tracking::TrackedTrainState>],
+    arrivals: &[crate::data::leg_arrival::LegArrival],
+    timings: Option<&journey_feasibility::JourneyTimings>,
+    now: DateTime<Utc>,
+) -> Vec<Option<(bool, bool)>> {
+    let mut out = vec![None; leg_rows.len()];
+    if !crate::data::unconfirmed_skip::enabled() {
+        return out;
+    }
+    let trains: Vec<(String, NaiveDate)> = leg_states
+        .iter()
+        .flatten()
+        .filter_map(|state| Some((state.train_uid.clone()?, state.service_date)))
+        .collect();
+    let darwin = match ds_store::darwin::calls_for_trains(&app.database, &trains).await {
+        Ok(darwin) => darwin,
+        Err(err) => {
+            let error = format!("{err:#}");
+            tracing::warn!(error, "could not read Darwin calls; marking no stop");
+            return out;
+        }
+    };
+    for (index, (leg, state)) in leg_rows.iter().zip(leg_states).enumerate() {
+        let Some(state) = state else {
+            continue;
+        };
+        // Over, cancelled outright, or already found not to work: the page
+        // says so by other means.
+        let served = !matches!(
+            timings.and_then(|t| t.timings.get(index)),
+            Some(journey_feasibility::LegTiming::Train(timing)) if !timing.served
+        );
+        if arrivals[index].arrived
+            || matches!(state.status.as_deref(), Some("cancelled" | "completed"))
+            || !served
+        {
+            continue;
+        }
+        let (Some(stops), Some(uid)) = (state.journey_stops.as_deref(), state.train_uid.clone())
+        else {
+            continue;
+        };
+        let Some(calls) = darwin.get(&(uid, state.service_date)) else {
+            continue;
+        };
+        // The same two calls the leg is served with (`calls`).
+        let (Some(origin), Some(destination)) = leg_ends(leg, Some(state)) else {
+            continue;
+        };
+        let hint = boarding_hint(leg, state, Some(origin), Some(&arrivals[index]));
+        let Some(ends) = crate::data::leg_visit::call_indices(stops, origin, destination, &hint)
+        else {
+            continue;
+        };
+        let marked = crate::data::unconfirmed_skip::judge(stops, ends, calls, now);
+        out[index] = Some(marked);
+    }
+    out
 }
 
 /// Fills each leg's `trainDetail` and renders the legs whose `trains` row is

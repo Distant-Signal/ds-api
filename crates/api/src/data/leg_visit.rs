@@ -190,6 +190,26 @@ impl BoardingHint {
     }
 }
 
+/// The indices of the two calls a leg boards and ends at: the only ones, on a
+/// train that calls once at each station, else [`choose`]'s. `None` when the
+/// train does not call at both in order.
+pub(crate) fn call_indices(
+    stops: &[JourneyStop],
+    origin: &str,
+    destination: &str,
+    hint: &BoardingHint,
+) -> Option<(usize, usize)> {
+    if let Some(Choice { board, alight }) = choose(stops, origin, destination, hint) {
+        return Some((board, alight));
+    }
+    let origins = calls_at(stops, origin);
+    let destinations = calls_at(stops, destination);
+    let (&[board], &[alight]) = (origins.as_slice(), destinations.as_slice()) else {
+        return None;
+    };
+    (board < alight).then_some((board, alight))
+}
+
 /// The calls a leg boards and ends at: indices into the train's stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Choice {

@@ -4077,3 +4077,164 @@ async fn a_revision_names_its_break_by_both_ids() {
     assert!(revisions[1]["breakId"].is_null(), "{history}");
     assert!(revisions[1]["breakPublicId"].is_null(), "{history}");
 }
+
+/// RP0001 runs on from ZRD to ZRE, so ZRD is a booked intermediate call,
+/// and Darwin has cancelled it. No departure board says anything.
+async fn seed_darwin_only_skip_at_zrd(pool: &PgPool) {
+    seed_cut_short_at_zrd(pool).await;
+    exec(pool, "DELETE FROM station_samples WHERE crs = 'ZRD'").await;
+    exec(
+        pool,
+        "UPDATE darwin_calls SET is_cancelled = (tiploc = 'RPTSTD') WHERE rid = 'TDW-RP0001'",
+    )
+    .await;
+}
+
+async fn read_leg(router: &axum::Router, token: &str, journey_id: i64) -> (Value, Value) {
+    let uri = format!("/Journeys/{journey_id}");
+    let (status, detail) = call(router, "GET", &uri, Some(token), None, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let leg = detail["legs"][0].clone();
+    (leg, detail)
+}
+
+/// No break, revision or stored mark: nothing the notifier could send.
+async fn assert_nothing_opened(pool: &PgPool, journey_id: i64) {
+    assert_eq!(break_count(pool, journey_id).await, 0);
+    // Only the one saving the journey recorded.
+    assert_eq!(revision_count_of(pool, journey_id).await, 1);
+}
+
+/// distant-signal#480: a call only Darwin has cancelled is marked on the leg
+/// and nothing else; reinstated, the mark goes.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_call_only_darwin_cancels_is_marked_and_opens_nothing() {
+    use chrono::TimeZone;
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    clean_cut_short(&pool).await;
+    seed_timetable(&pool).await;
+    seed_darwin_only_skip_at_zrd(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, _) = create_journey(&router, &token).await;
+
+    // Off by default.
+    let (leg, detail) = read_leg(&router, &token, journey_id).await;
+    assert!(leg.get("unconfirmedSkip").is_none(), "{detail}");
+
+    let _on = crate::data::unconfirmed_skip::set_for_tests(true);
+    let (leg, detail) = read_leg(&router, &token, journey_id).await;
+    assert_eq!(
+        leg["unconfirmedSkip"],
+        serde_json::json!({ "originSkipped": false, "destinationSkipped": true }),
+        "{detail}"
+    );
+    assert!(detail["openBreak"].is_null(), "{detail}");
+    let app = crate::test_support::inert_app(pool.clone());
+    let now = chrono::Utc.with_ymd_and_hms(2099, 5, 5, 8, 30, 0).unwrap();
+    let swept = crate::journey_break_sweep::run_sweep(&app, now)
+        .await
+        .expect("sweep");
+    assert_eq!(swept.breaks, 0, "{swept:?}");
+    assert_nothing_opened(&pool, journey_id).await;
+
+    exec(
+        &pool,
+        "UPDATE darwin_calls SET is_cancelled = FALSE WHERE rid = 'TDW-RP0001'",
+    )
+    .await;
+    let (leg, detail) = read_leg(&router, &token, journey_id).await;
+    assert!(leg.get("unconfirmedSkip").is_none(), "reinstated: {detail}");
+    assert_nothing_opened(&pool, journey_id).await;
+
+    clean_cut_short(&pool).await;
+}
+
+/// A cancellation older than the train's newest Darwin schedule is not read.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_cancellation_from_a_superseded_darwin_message_marks_nothing() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    clean_cut_short(&pool).await;
+    seed_timetable(&pool).await;
+    seed_darwin_only_skip_at_zrd(&pool).await;
+    exec(
+        &pool,
+        "UPDATE darwin_calls SET schedule_ts = '2099-05-05T04:00:00Z' \
+         WHERE rid = 'TDW-RP0001' AND tiploc = 'RPTSTD'",
+    )
+    .await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, _) = create_journey(&router, &token).await;
+
+    let _on = crate::data::unconfirmed_skip::set_for_tests(true);
+    let (leg, detail) = read_leg(&router, &token, journey_id).await;
+    assert!(leg.get("unconfirmedSkip").is_none(), "{detail}");
+    assert_nothing_opened(&pool, journey_id).await;
+
+    clean_cut_short(&pool).await;
+}
+
+/// Darwin alone, then TRUST reports the train passing: one break, opened
+/// then, and the mark goes. A second read and the sweep open no other.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn once_trust_agrees_one_break_opens_and_the_mark_goes() {
+    use chrono::TimeZone;
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    clean_cut_short(&pool).await;
+    seed_timetable(&pool).await;
+    seed_darwin_only_skip_at_zrd(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, leg_id) = create_journey(&router, &token).await;
+
+    let _on = crate::data::unconfirmed_skip::set_for_tests(true);
+    let (leg, detail) = read_leg(&router, &token, journey_id).await;
+    assert_eq!(
+        leg["unconfirmedSkip"]["destinationSkipped"], true,
+        "{detail}"
+    );
+    assert_nothing_opened(&pool, journey_id).await;
+
+    exec(
+        &pool,
+        &format!(
+            "INSERT INTO train_movement_events \
+                 (trains_id, dedup_key, msg_type, raw_body, loc_crs, event_type, \
+                  planned_timestamp, actual_timestamp) \
+             SELECT id, 'test-unconfirmed-pass', '0003', '{{}}'::jsonb, 'ZRD', 'PASS', \
+                    '2099-05-05T10:00:00Z', '2099-05-05T10:00:00Z' \
+             FROM trains WHERE service_date = '{DATE}' AND train_uid = 'RP0001'"
+        ),
+    )
+    .await;
+    let (leg, detail) = read_leg(&router, &token, journey_id).await;
+    assert!(leg.get("unconfirmedSkip").is_none(), "{detail}");
+    assert_eq!(detail["openBreak"]["triggerLegId"], leg_id, "{detail}");
+    let break_id = detail["openBreak"]["id"].as_i64().expect("break id");
+
+    let app = crate::test_support::inert_app(pool.clone());
+    let now = chrono::Utc.with_ymd_and_hms(2099, 5, 5, 8, 30, 0).unwrap();
+    crate::journey_break_sweep::run_sweep(&app, now)
+        .await
+        .expect("sweep");
+    let (_, detail) = read_leg(&router, &token, journey_id).await;
+    assert_eq!(detail["openBreak"]["id"], break_id, "{detail}");
+    assert_eq!(break_count(&pool, journey_id).await, 1);
+
+    exec(
+        &pool,
+        "DELETE FROM train_movement_events WHERE dedup_key = 'test-unconfirmed-pass'",
+    )
+    .await;
+    clean_cut_short(&pool).await;
+}

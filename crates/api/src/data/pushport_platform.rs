@@ -54,7 +54,7 @@ fn darwin_minute(raw: &str) -> Option<NaiveTime> {
 }
 
 /// Whether `call` is `stop`'s visit by a shared working time.
-fn same_visit(stop: &JourneyStop, call: &DarwinCall) -> bool {
+pub(crate) fn same_visit(stop: &JourneyStop, call: &DarwinCall) -> bool {
     let timetable = &stop.timetable;
     let pairs = [
         (

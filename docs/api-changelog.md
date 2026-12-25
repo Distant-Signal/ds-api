@@ -3,6 +3,19 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-25: a leg's stop with an unconfirmed cancellation
+
+`GET /Journeys/{id}` and the shared-journey read gain an optional
+`unconfirmedSkip` on each leg (`originSkipped`, `destinationSkipped`, the
+shape of `legSkip`): an early report says the train will not call there and
+nothing else agrees yet. It is for display only. No break, revision or
+notification comes from it; once confirmed, `legSkip` or a break says so and
+the field is left out. On a train that calls twice it is about the leg's own
+call. A whole train that only the early report cancels sets both flags.
+The mark also goes once the train has run or the call is over an hour past.
+Off unless `JOURNEY_UNCONFIRMED_SKIP_ENABLED` is true, and the field is
+left out entirely while it is off.
+
 ## 2026-12-25: the station board keeps room for upcoming trains (DS-1015)
 
 A change of meaning, no new fields. On `GET /public/stations/{crs}/board`, both

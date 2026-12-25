@@ -1840,6 +1840,13 @@ calls: LegCalls | null,
  */
 legSkip: LegSkipResponse | null, 
 /**
+ * Which of the leg's two stops only an early, unconfirmed report says
+ * the train will not call at. Show it on the leg; it opens no break and
+ * sends nothing. Left out when neither, once confirmed (`legSkip` or a
+ * break then says so), and while the setting is off (the default).
+ */
+unconfirmedSkip?: LegSkipResponse, 
+/**
  * `train` or `untracked` (spec 2026-10-20 §2.4). Read this before
  * treating `trackedTrainState: null` as "needs a train": an untracked
  * leg never has one. For an untracked leg, `originName`/

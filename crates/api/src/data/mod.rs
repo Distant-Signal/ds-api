@@ -114,6 +114,7 @@ pub mod trip_planning_itinerary;
 pub mod trust_event_backlog;
 pub mod trust_event_backlog_match;
 pub mod tube_link_walks;
+pub mod unconfirmed_skip;
 pub mod unlisted_links;
 pub mod usage;
 pub mod users;
