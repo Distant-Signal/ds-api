@@ -84,9 +84,10 @@ and no index leads with the CRS across dates, hence the reference tables.
   group's public CRS.
 - `board` echoes which board this is.
 - `hasMore` is `true` when more rows are on the board, in the window asked
-  for, after the `limit` rows served (the build keeps looking for one row past
-  `limit`; it is also `true` when the timetable read, `limit` + 40 rows, was
-  cut). There is no cursor: ask for a larger `limit` (at most 30).
+  for, than the `limit` served: upcoming ones after the last row, or late ones
+  left out ("How late and upcoming trains share the rows" below). It is also
+  `true` when the timetable read, `limit` + 40 rows, was cut. There is no
+  cursor: ask for a larger `limit` (at most 30).
 - `scheduled` is the public (booked) departure shown to passengers, `HH:MM`,
   on day `dayOffset` (1 after the service date's midnight) of `serviceDate`.
   `expected` is Darwin's actual or forecast departure with its own
@@ -231,10 +232,30 @@ so it is right across a clock change. A time in the hour that comes twice in
 autumn is taken as the first, so a delay over that hour can still be an hour
 out.
 
+### How late and upcoming trains share the rows
+
+Rows are in booked order, so late trains (booked before now) come first. They
+take at most half of `limit`, rounded up, and upcoming trains take the rest, so
+a bad day still leaves room for the trains to come (`share_rows`). When there
+are too few of one kind, the other fills the space. With `limit=1` the row is a
+late train only when one has an expected time, or when nothing is upcoming.
+
+When not all the late trains fit, they are kept in this order (`LateRank`):
+
+1. The ones with an expected time, the soonest first. A board after midnight can
+   have trains of two service dates, so the times are compared on the board's
+   own clock.
+2. "Delayed, time unknown", also with a forecast since passed: Darwin is saying
+   that the train has not gone.
+3. Past the forecast with no report (`overdue`).
+4. Cancelled, or no live data.
+
+Within 2, 3 and 4 the latest booked is kept first. The rows kept are then shown
+in booked order.
+
 ### How long a train stays
 
-Rows are in booked order, so late trains come first and count towards `limit`
-and `hasMore`. A row is on the board until (`data::station_board::on_board`):
+A row is on the board until (`data::station_board::on_board`):
 
 | Darwin says | The row stays |
 | --- | --- |
@@ -629,8 +650,8 @@ sequential scans disabled and asserts the indexes above (`schedule_turnarounds_p
 scan of `darwin_calls` or `darwin_services`).
 
 Rows that have left or are past their hold ("How long a train stays") are
-dropped before the cut to `limit`. Rows are ordered by their shown booked
-time.
+dropped before the cut to `limit`, which late and upcoming trains share. Rows
+are ordered by their shown booked time.
 
 ### How late trains are found
 

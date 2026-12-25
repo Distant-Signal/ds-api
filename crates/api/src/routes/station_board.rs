@@ -26,6 +26,7 @@
 //! inbound's Darwin calls and, when Darwin has none, TRUST's arrival), giving
 //! a labelled `likely` platform.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -254,9 +255,10 @@ pub(crate) struct StationBoardResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     arrivals: Option<Vec<StationBoardArrivalJson>>,
-    /// More rows are still to come after the `limit` rows served, in the
-    /// window asked for (the board's rows after the last one shown). A
-    /// larger `limit` (at most 30) shows more of them; there is no cursor.
+    /// More rows are on the board than the `limit` served, in the window
+    /// asked for: upcoming ones after the last one shown, or late ones left
+    /// out to make room for those. A larger `limit` (at most 30) shows more
+    /// of them; there is no cursor.
     has_more: bool,
     /// Whether the board's live times can be trusted: `false` when the
     /// Darwin feed has been silent past the stale limit (outside its normal
@@ -451,7 +453,13 @@ fn parse_row(row: &Value, station_crs: &str) -> Option<BoardRow> {
 /// time, negative for a row of an earlier service date (its own clock runs
 /// a day ahead), for ordering rows of two dates.
 fn board_total(row: &BoardRow, board_date: NaiveDate) -> i64 {
-    i64::from(row.shown_total) + (row.service_date - board_date).num_days() * 1440
+    board_minute(row.shown_total, row.service_date, board_date)
+}
+
+/// Minute `total` of `service_date`'s clock on the clock of the board's
+/// service date.
+fn board_minute(total: u32, service_date: NaiveDate, board_date: NaiveDate) -> i64 {
+    i64::from(total) + (service_date - board_date).num_days() * 1440
 }
 
 fn minute_of(time: NaiveTime) -> u32 {
@@ -1030,6 +1038,74 @@ fn is_loop(row: &BoardRow, kind: BoardKind) -> bool {
     }
 }
 
+/// Which late trains keep their place when there is no room for all, first
+/// to last. The order of the variants is the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LateRank {
+    /// Expected at this minute of the board's clock: the soonest first.
+    Expected(i64),
+    /// Darwin's "delayed, time unknown": it has not gone. Nearly every such
+    /// call also has a forecast, since passed, so this is asked before
+    /// `Overdue`. From here on the latest booked comes first.
+    Unknown(Reverse<i64>),
+    /// Past its forecast with no report: here, or only just gone.
+    Overdue(Reverse<i64>),
+    /// Cancelled, or no live data.
+    NoWord(Reverse<i64>),
+}
+
+impl LateRank {
+    fn of(
+        row: &BoardRow,
+        status: LiveStatus,
+        delayed_unknown: bool,
+        board_date: NaiveDate,
+    ) -> Self {
+        let booked = Reverse(board_total(row, board_date));
+        if let Some(expected) = status.expected_total {
+            Self::Expected(board_minute(expected, row.service_date, board_date))
+        } else if status.status == BoardStatus::Cancelled {
+            Self::NoWord(booked)
+        } else if delayed_unknown {
+            Self::Unknown(booked)
+        } else if status.overdue {
+            Self::Overdue(booked)
+        } else {
+            Self::NoWord(booked)
+        }
+    }
+}
+
+/// The at most `limit` rows shown of those on the board, in its order:
+/// `late` (booked before now) then `upcoming`, each in booked order.
+///
+/// Late trains stay until they leave, so they could fill the board. They
+/// take at most half of it, rounded up, or what `upcoming` can't fill, and
+/// [`LateRank`] says which. A single row is a late train's only when that
+/// has an expected time (or nothing is upcoming).
+fn share_rows(
+    mut late: Vec<(LateRank, usize, LiveStatus)>,
+    mut upcoming: Vec<(usize, LiveStatus)>,
+    limit: usize,
+) -> Vec<(usize, LiveStatus)> {
+    late.sort_by_key(|&(rank, index, _)| (rank, index));
+    let expected = late
+        .first()
+        .is_some_and(|(rank, ..)| matches!(rank, LateRank::Expected(_)));
+    let share = if limit == 1 && !expected {
+        0
+    } else {
+        limit.div_ceil(2)
+    };
+    late.truncate(share.max(limit.saturating_sub(upcoming.len())));
+    late.sort_by_key(|&(_, index, _)| index);
+    upcoming.truncate(limit - late.len());
+    late.into_iter()
+        .map(|(_, index, status)| (index, status))
+        .chain(upcoming)
+        .collect()
+}
+
 /// The board for `query`, or `None` when the station has no timetable data
 /// for the day and is not a known station (a `404`): a known station with
 /// nothing scheduled has an empty board.
@@ -1119,10 +1195,11 @@ async fn build_board(
     };
 
     // The rows still on the board, cut to `limit`: only these ask for a
-    // prediction.
+    // prediction. `rows` is in booked order, so the late ones come first.
     let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
-    let mut has_more = false;
-    let mut on_board: Vec<(usize, LiveStatus)> = Vec::new();
+    let late_before = i64::from(board_window(query).0);
+    let mut late: Vec<(LateRank, usize, LiveStatus)> = Vec::new();
+    let mut upcoming: Vec<(usize, LiveStatus)> = Vec::new();
     for (index, (row, live)) in rows.iter().zip(&live).enumerate() {
         // On the row's own service date's clock: a train of the day before
         // counts its minutes from that day's midnight.
@@ -1131,14 +1208,22 @@ async fn build_board(
         let Some(status) = station_board::on_board(live.darwin, kind, row.shown_total, from) else {
             continue;
         };
-        if on_board.len() >= limit {
-            // One more row than `limit` is on the board.
-            has_more = true;
-            break;
+        if board_total(row, query.service_date) < late_before {
+            let unknown = live
+                .darwin
+                .is_some_and(|call| call.times(kind).delayed_unknown);
+            let rank = LateRank::of(row, status, unknown, query.service_date);
+            late.push((rank, index, status));
+        } else {
+            upcoming.push((index, status));
+            if upcoming.len() > limit {
+                // One more than can be shown: `hasMore` needs no others.
+                break;
+            }
         }
-        on_board.push((index, status));
     }
-    has_more |= read_cut;
+    let has_more = read_cut || late.len() + upcoming.len() > limit;
+    let on_board = share_rows(late, upcoming, limit);
     // Predictions from the inbound working, for the departures with no
     // platform of their own (a hidden one included). An arrival's platform
     // is where it arrives, so the arrivals board has none.
@@ -1468,6 +1553,121 @@ mod tests {
         assert!(is_today(&after_midnight, today));
         after_midnight.service_date = today;
         assert!(!is_today(&after_midnight, today), "that is tomorrow");
+    }
+
+    /// Late rows are a digit (expected, the lowest soonest), `u` (delayed,
+    /// time unknown), `o` (overdue) or `n` (cancelled, or no live data);
+    /// upcoming ones are `U`. The rows shown are given by index.
+    #[test]
+    fn late_and_upcoming_rows_share_the_limit() {
+        let status = LiveStatus {
+            status: BoardStatus::Delayed,
+            delay_minutes: None,
+            expected_total: None,
+            overdue: false,
+        };
+        let shown = |board: &str, limit: usize| -> Vec<usize> {
+            let mut late = Vec::new();
+            let mut upcoming = Vec::new();
+            for (index, row) in board.chars().enumerate() {
+                let booked = Reverse(i64::try_from(index).unwrap());
+                let rank = match row {
+                    'U' => {
+                        upcoming.push((index, status));
+                        continue;
+                    }
+                    'u' => LateRank::Unknown(booked),
+                    'o' => LateRank::Overdue(booked),
+                    'n' => LateRank::NoWord(booked),
+                    digit => LateRank::Expected(digit.to_digit(10).unwrap().into()),
+                };
+                late.push((rank, index, status));
+            }
+            share_rows(late, upcoming, limit)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect()
+        };
+        for (board, limit, rows) in [
+            // Half each, rounded up for the late ones; the soonest are kept,
+            // in booked order.
+            ("15324UUUUU", 4, &[0, 3, 5, 6][..]),
+            ("15324UUUUU", 5, &[0, 2, 3, 5, 6]),
+            ("1UUUUU", 4, &[0, 1, 2, 3]),
+            // Either fills what the other can't.
+            ("15324U", 4, &[0, 2, 3, 5]),
+            ("15324", 4, &[0, 2, 3, 4]),
+            ("UUUUU", 4, &[0, 1, 2, 3]),
+            ("12UU", 8, &[0, 1, 2, 3]),
+            ("", 8, &[]),
+            // By rank, then the latest booked.
+            ("9uonUUUU", 2, &[0, 4]),
+            ("9uonUUUU", 4, &[0, 1, 4, 5]),
+            ("n9ouUUUU", 6, &[1, 2, 3, 4, 5, 6]),
+            ("nnoouuUUUU", 6, &[3, 4, 5, 6, 7, 8]),
+            ("nnnUUUU", 4, &[1, 2, 3, 4]),
+            // A single row.
+            ("21UU", 1, &[1]),
+            ("uonUU", 1, &[3]),
+            ("nou", 1, &[2]),
+        ] {
+            assert_eq!(shown(board, limit), rows, "{board} {limit}");
+        }
+    }
+
+    #[test]
+    fn a_late_trains_rank_is_by_what_darwin_says() {
+        let day = NaiveDate::from_ymd_opt(2099, 11, 5).unwrap();
+        let mut value = row(Some("23:30:00"), 0);
+        value["service_date"] = Value::from("2099-11-04");
+        let row = parse_row(&value, "ZGA").unwrap();
+        let held = LiveStatus {
+            status: BoardStatus::Delayed,
+            delay_minutes: None,
+            expected_total: None,
+            overdue: false,
+        };
+        let overdue = LiveStatus {
+            overdue: true,
+            ..held
+        };
+        let booked = Reverse(-30);
+        for (status, delayed_unknown, rank) in [
+            // 01:05 the next day, on the board's clock.
+            (
+                LiveStatus {
+                    expected_total: Some(1505),
+                    ..held
+                },
+                true,
+                LateRank::Expected(65),
+            ),
+            (held, true, LateRank::Unknown(booked)),
+            (overdue, true, LateRank::Unknown(booked)),
+            (overdue, false, LateRank::Overdue(booked)),
+            (
+                LiveStatus {
+                    status: BoardStatus::Cancelled,
+                    ..held
+                },
+                true,
+                LateRank::NoWord(booked),
+            ),
+            (
+                LiveStatus {
+                    status: BoardStatus::Booked,
+                    ..held
+                },
+                false,
+                LateRank::NoWord(booked),
+            ),
+        ] {
+            assert_eq!(
+                LateRank::of(&row, status, delayed_unknown, day),
+                rank,
+                "{status:?} {delayed_unknown}"
+            );
+        }
     }
 
     /// The members' rows of a group's board merge on one clock, each keeping
@@ -3352,10 +3552,14 @@ mod db_tests {
             assert_eq!(unknown["expected"], Value::Null, "{uid}");
             assert_eq!(unknown["delayMinutes"], Value::Null, "{uid}");
         }
-        // The late trains count for `limit` and `hasMore`, in booked order.
+        // The late trains count for `limit` and `hasMore`, for half of it.
         let (two, _) = board(&router, "/stations/ZBA/board?limit=2").await;
-        assert_eq!(uids(&two), ["ZL0002", "ZL0003"]);
+        assert_eq!(uids(&two), ["ZL0001", "ZL0013"]);
         assert_eq!(two["hasMore"], true);
+        // After the ones with a time comes "delayed, time unknown", also when
+        // it has a forecast since passed; then the one with no live data.
+        let (four, _) = board(&router, "/stations/ZBA/board?limit=4").await;
+        assert_eq!(uids(&four), ["ZL0002", "ZL0004", "ZL0001", "ZL0013"]);
         let (six, _) = board(&router, "/stations/ZBA/board?limit=6").await;
         assert_eq!(six["hasMore"], false);
         let (filtered, _) = board(&router, "/stations/ZBA/board?limit=30&operator=ZQ").await;
@@ -3363,6 +3567,174 @@ mod db_tests {
             uids(&filtered),
             ["ZL0003", "ZL0004", "ZL0001", "ZL0012", "ZL0013"]
         );
+    }
+
+    /// Late trains take at most half of the rows asked for while there are
+    /// upcoming ones for the rest. The ones expected soonest are kept, and
+    /// the board stays in booked order.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn late_trains_leave_room_for_upcoming_ones(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(london("2099-11-04T10:16:00Z"));
+        station(&pool).await;
+        for (uid, booked, forecast) in [
+            ("ZL0110", "09:00", "10:20"),
+            ("ZL0111", "09:10", "10:50"),
+            ("ZL0112", "09:20", "10:30"),
+            ("ZL0113", "09:30", "10:40"),
+            ("ZL0114", "09:40", "10:25"),
+        ] {
+            timetable(&pool, DATE, uid, &format!("{booked}:00"), 0, None, None).await;
+            darwin(&pool, DATE, uid, booked, expected(forecast)).await;
+        }
+        // Booked 5 minutes ago with no word since.
+        timetable(&pool, DATE, "ZL0115", "10:11:00", 0, None, None).await;
+        // Upcoming, the first at this very minute and running late.
+        for (uid, booked) in [
+            ("ZL0120", "10:16"),
+            ("ZL0121", "10:20"),
+            ("ZL0122", "10:21"),
+            ("ZL0123", "10:22"),
+            ("ZL0124", "10:23"),
+        ] {
+            timetable(&pool, DATE, uid, &format!("{booked}:00"), 0, None, None).await;
+        }
+        darwin(&pool, DATE, "ZL0120", "10:16", expected("10:35")).await;
+        sqlx::query(
+            "UPDATE schedule_destination_departures SET operator_atoc = 'ZX' \
+             WHERE train_uid IN ('ZL0121', 'ZL0122', 'ZL0123', 'ZL0124')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tocs (atoc_code, name, legal_name) \
+             VALUES ('ZQ', 'Zed', 'Zed'), ('ZX', 'Zex', 'Zex')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let router = router(pool, enabled(&[]));
+        for (query, shown, more) in [
+            // The default 8 rows: 4 and 4.
+            (
+                "",
+                &[
+                    "ZL0110", "ZL0112", "ZL0113", "ZL0114", "ZL0120", "ZL0121", "ZL0122", "ZL0123",
+                ][..],
+                true,
+            ),
+            // An odd limit gives the late ones the extra row.
+            (
+                "limit=5",
+                &["ZL0110", "ZL0112", "ZL0114", "ZL0120", "ZL0121"],
+                true,
+            ),
+            ("limit=1", &["ZL0110"], true),
+            // Too few upcoming trains: late ones fill the space.
+            (
+                "limit=4&operator=ZQ",
+                &["ZL0110", "ZL0112", "ZL0114", "ZL0120"],
+                true,
+            ),
+            (
+                "limit=10",
+                &[
+                    "ZL0110", "ZL0111", "ZL0112", "ZL0113", "ZL0114", "ZL0120", "ZL0121", "ZL0122",
+                    "ZL0123", "ZL0124",
+                ],
+                true,
+            ),
+            // No late ones: upcoming trains fill it.
+            ("limit=3&operator=ZX", &["ZL0121", "ZL0122", "ZL0123"], true),
+            // Room for all.
+            (
+                "limit=11",
+                &[
+                    "ZL0110", "ZL0111", "ZL0112", "ZL0113", "ZL0114", "ZL0115", "ZL0120", "ZL0121",
+                    "ZL0122", "ZL0123", "ZL0124",
+                ],
+                false,
+            ),
+        ] {
+            let (board, _) = board(&router, &format!("/stations/ZBA/board?{query}")).await;
+            assert_eq!(uids(&board), shown, "{query}");
+            assert_eq!(board["hasMore"], more, "{query}");
+        }
+    }
+
+    /// The arrivals board shares its rows the same way, across midnight too.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn late_arrivals_leave_room_for_upcoming_ones(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(london("2099-11-05T00:10:00Z"));
+        station(&pool).await;
+        for (uid, wta, forecast) in [
+            ("ZL0130", "22:00", "00:20"),
+            ("ZL0131", "22:30", "00:40"),
+            ("ZL0132", "23:00", "00:30"),
+        ] {
+            arriving(&pool, DATE, &Arriving::ends(uid, &format!("{wta}:00"))).await;
+            let call = Darwin {
+                wta,
+                arrival_forecast: Some(forecast),
+                ..Darwin::default()
+            };
+            darwin(&pool, DATE, uid, "", call).await;
+        }
+        for (uid, wta) in [
+            ("ZL0140", "00:20:00"),
+            ("ZL0141", "00:30:00"),
+            ("ZL0142", "00:40:00"),
+        ] {
+            arriving(&pool, "2099-11-05", &Arriving::ends(uid, wta)).await;
+        }
+        let router = router(pool, enabled(&[]));
+        let (board, _) = board(&router, "/stations/ZBA/board?board=arrivals&limit=4").await;
+        assert_eq!(arrivals(&board), ["ZL0130", "ZL0132", "ZL0140", "ZL0141"]);
+        assert_eq!(board["hasMore"], true);
+    }
+
+    /// After midnight the late trains can be of two service dates: which is
+    /// expected first is by the board's clock, not each date's own.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn late_trains_of_two_dates_compare_on_the_boards_clock(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(london("2099-11-05T01:00:00Z"));
+        station(&pool).await;
+        for (day, uid, booked, forecast) in [
+            (DATE, "ZL0150", "23:30", "01:05"),
+            ("2099-11-05", "ZL0151", "00:30", "01:30"),
+        ] {
+            timetable(&pool, day, uid, &format!("{booked}:00"), 0, None, None).await;
+            darwin(&pool, day, uid, booked, expected(forecast)).await;
+        }
+        for (uid, booked) in [("ZL0152", "01:10:00"), ("ZL0153", "01:20:00")] {
+            timetable(&pool, "2099-11-05", uid, booked, 0, None, None).await;
+        }
+        let router = router(pool, enabled(&[]));
+        for (limit, shown) in [(1, &["ZL0150"][..]), (2, &["ZL0150", "ZL0152"])] {
+            let (board, _) = board(&router, &format!("/stations/ZBA/board?limit={limit}")).await;
+            assert_eq!(uids(&board), shown, "{limit}");
+            assert_eq!(board["hasMore"], true, "{limit}");
+        }
+    }
+
+    /// A single row goes to a late train only when it has an expected time.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_single_row_is_the_next_train_unless_a_late_one_has_a_time(pool: PgPool) {
+        let _now = crate::routes::pin_london_now_for_tests(london("2099-11-04T10:16:00Z"));
+        station(&pool).await;
+        timetable(&pool, DATE, "ZL0160", "10:05:00", 0, None, None).await;
+        timetable(&pool, DATE, "ZL0161", "10:20:00", 0, None, None).await;
+        let router = router(pool.clone(), enabled(&[]));
+        let (one, _) = board(&router, "/stations/ZBA/board?limit=1").await;
+        assert_eq!(uids(&one), ["ZL0161"]);
+        assert_eq!(one["hasMore"], true);
+        darwin(&pool, DATE, "ZL0160", "10:05", expected("10:30")).await;
+        let (one, _) = board(&router, "/stations/ZBA/board?limit=1").await;
+        assert_eq!(uids(&one), ["ZL0160"]);
     }
 
     /// Just after midnight the trains booked before it are still there: the
