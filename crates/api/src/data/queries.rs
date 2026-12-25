@@ -2196,6 +2196,7 @@ struct LegCandidateRow {
     headcode: Option<String>,
     day_offset: i16,
     stop_scheduled: Option<chrono::NaiveTime>,
+    stop_day_offset: Option<i16>,
 }
 
 /// [`search_journey_leg_candidates`] with a leg's filters (DS-215). With
@@ -2266,9 +2267,7 @@ pub async fn search_journey_leg_candidates_filtered(
         let calls =
             crate::data::stop_filters::fetch_calls(pool, search.service_date, &uids).await?;
         rows.extend(band.into_iter().filter(|row| {
-            let stop = row
-                .stop_scheduled
-                .zip(row.leg_destination_arrival_day_offset);
+            let stop = row.stop_scheduled.zip(row.stop_day_offset);
             calls
                 .get(&row.train_uid)
                 .is_some_and(|calls| filter.accepts(calls, row.scheduled, row.day_offset, stop))
@@ -2390,8 +2389,13 @@ const LEG_CANDIDATES_SQL: &str = r"
                    CASE WHEN own.scheduled IS NULL THEN main.destination_arrival
                         ELSE own.arrival
                    END AS leg_destination_arrival,
-                   COALESCE(own.day_offset, main.destination_arrival_day_offset)
-                       AS leg_destination_arrival_day_offset,
+                   -- A stop's `day_offset` is its departure's. An arrival
+                   -- later on the clock than that departure was the day
+                   -- before: a train that waits there over midnight.
+                   CASE WHEN own.scheduled IS NULL THEN main.destination_arrival_day_offset
+                        WHEN own.arrival > own.scheduled THEN GREATEST(own.day_offset - 1, 0)::int2
+                        ELSE own.day_offset
+                   END AS leg_destination_arrival_day_offset,
                    -- The public (GBTT) times the traveller is shown: the
                    -- departure at the leg's origin, the terminus arrival,
                    -- and the arrival at the leg's own destination (NULL
@@ -2406,9 +2410,11 @@ const LEG_CANDIDATES_SQL: &str = r"
                    main.headcode,
                    -- For the stop filters (DS-215): the train's day
                    -- offset at the leg's origin, and its departure from
-                   -- the leg's destination call (NULL at the terminus).
+                   -- the leg's destination call (NULL at the terminus),
+                   -- with that departure's own day.
                    main.day_offset,
-                   own.scheduled AS stop_scheduled
+                   own.scheduled AS stop_scheduled,
+                   own.day_offset AS stop_day_offset
             FROM schedule_destination_departures main
             LEFT JOIN LATERAL (
                 SELECT stop.day_offset, stop.scheduled,
@@ -8791,6 +8797,133 @@ LTSTAFFRD 1630         TF";
         assert_eq!(arrivals("EUS", None).await, ["10:31:00"]);
         assert_eq!(arrivals("EUS", Some("10:31")).await, ["10:31:00"]);
         assert_eq!(arrivals("EUS", Some("10:32")).await, Vec::<String>::new());
+        delete_day(&pool, date).await;
+    }
+
+    /// A train that waits over midnight at the leg's destination arrives the
+    /// day before it leaves, and a stop filter still finds it by its
+    /// departure. One that arrives and leaves after midnight does both on the
+    /// next day.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p api \
+                search_journey_leg_candidates_dates_an_arrival -- --ignored --test-threads=1`"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture, read with and without a stop filter"
+    )]
+    async fn search_journey_leg_candidates_dates_an_arrival_by_its_own_day() {
+        use crate::data::stop_filters::{SearchStopFilter, StopFilters};
+        let time = |text: &str| text.parse::<chrono::NaiveTime>().unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2067, 2, 18).expect("valid fixture date");
+        let calls = [
+            // Arrives 23:58, leaves 00:02.
+            ("WAITS1", "EUS", "23:00:00", None, 0),
+            ("WAITS1", "MKC", "00:02:00", Some("23:58:00"), 1),
+            // Arrives 00:20, leaves 00:22.
+            ("AFTER1", "EUS", "23:30:00", None, 0),
+            ("AFTER1", "MKC", "00:22:00", Some("00:20:00"), 1),
+        ];
+        let rows: Vec<ScheduleDestinationDeparturesRow> = calls
+            .into_iter()
+            .map(
+                |(uid, crs, departs, arrives, day_offset)| ScheduleDestinationDeparturesRow {
+                    service_date: date,
+                    destination_crs: "NMP".to_string(),
+                    scheduled: time(departs),
+                    day_offset,
+                    train_uid: uid.to_string(),
+                    origin_crs: crs.to_string(),
+                    true_origin_crs: Some("EUS".to_string()),
+                    calling_point_arrival: arrives.map(time),
+                    public_calling_point_arrival: arrives.map(time),
+                    destination_arrival: Some(time("00:50:00")),
+                    destination_arrival_day_offset: 1,
+                    ..Default::default()
+                },
+            )
+            .collect();
+        let pool = test_pool().await;
+        delete_day(&pool, date).await;
+        upsert_schedule_destination_departures(&pool, &rows)
+            .await
+            .expect("seed rows");
+        sqlx::query("DELETE FROM schedule_calling_points_full WHERE service_date = $1")
+            .bind(date)
+            .execute(&pool)
+            .await
+            .expect("clear calling points");
+        // Here `day_offset` is the arrival's.
+        sqlx::query(
+            "INSERT INTO schedule_calling_points_full \
+                (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, day_offset) \
+             VALUES ($1, 'WAITS1', 0, 'EUSTON', 'origin', NULL, '23:00', 0), \
+                    ($1, 'WAITS1', 1, 'MKNSCEN', 'intermediate', '23:58', '00:02', 0), \
+                    ($1, 'WAITS1', 2, 'NMPTN', 'terminate', '00:50', NULL, 1), \
+                    ($1, 'AFTER1', 0, 'EUSTON', 'origin', NULL, '23:30', 0), \
+                    ($1, 'AFTER1', 1, 'MKNSCEN', 'intermediate', '00:20', '00:22', 1), \
+                    ($1, 'AFTER1', 2, 'NMPTN', 'terminate', '00:50', NULL, 1)",
+        )
+        .bind(date)
+        .execute(&pool)
+        .await
+        .expect("seed calling points");
+
+        let set = |tiploc: &str| std::collections::HashSet::from([tiploc.to_string()]);
+        let filter = SearchStopFilter {
+            filters: StopFilters {
+                avoid: set("WATFDJ"),
+                ..StopFilters::default()
+            },
+            station_tiplocs: set("EUSTON"),
+            stops_at_tiplocs: Some(set("MKNSCEN")),
+        };
+        for stop_filter in [None, Some(&filter)] {
+            let page = search_journey_leg_candidates_filtered(
+                &pool,
+                &LegCandidateSearch {
+                    origin_crs: "EUS",
+                    destination_crs: "MKC",
+                    service_date: date,
+                    depart_after: None,
+                    depart_before: None,
+                    arrive_after: None,
+                    arrive_before: None,
+                    operators: None,
+                    starts_at: None,
+                    terminates_at: None,
+                    stop_filter,
+                    after: None,
+                    newest_first: false,
+                    limit: 50,
+                },
+            )
+            .await
+            .expect("search candidates")
+            .expect("service date is published");
+            let arrivals: Vec<_> = page
+                .departures
+                .iter()
+                .map(|row| {
+                    (
+                        row["uid"].as_str().unwrap(),
+                        row["leg_destination_arrival"].as_str().unwrap(),
+                        row["leg_destination_arrival_day_offset"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                arrivals,
+                [("WAITS1", "23:58:00", 0), ("AFTER1", "00:20:00", 1)],
+                "with a stop filter: {}",
+                stop_filter.is_some()
+            );
+        }
+
+        sqlx::query("DELETE FROM schedule_calling_points_full WHERE service_date = $1")
+            .bind(date)
+            .execute(&pool)
+            .await
+            .expect("clear calling points");
         delete_day(&pool, date).await;
     }
 }
