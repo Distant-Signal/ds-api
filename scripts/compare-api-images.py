@@ -333,9 +333,6 @@ INSERT INTO delegated_grants (user_id, client, client_display_name, scopes, crea
                               last_used_at)
 VALUES ('fixture-owner', 'compare', 'Compare', '{journeys:read}',
         now() - interval '40 days', now() - interval '1 hour');
--- The booked plan the api records when it makes a journey, which the seed's lacks.
-INSERT INTO journey_revisions (journey_id, revision_no, reason, actor)
-VALUES (900203, 1, 'booked', 'owner');
 -- A board of its own: trains that should have left (`at` is in minutes from now
 -- and `late` in minutes from `at`), and what is not a train. Around midnight
 -- some are the day before's.
