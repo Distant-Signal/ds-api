@@ -28,11 +28,16 @@ The one difference allowed is the parser's own wording in a 400 for a
 malformed date or time (Request.malformed). It fails (exit 1) on:
 
 - any other difference;
-- a status that is not the one the request expects, on either side, so a
+- a status that is not the one the request expects, on the new side, so a
   list that no longer fits the seed cannot pass by comparing errors;
 - an answer without what the request says it has (Request.has), on either
   side, so two empty lists cannot pass;
-- a handler that panicked (`api_handler_panics_total`).
+- a handler that panicked (`api_handler_panics_total`), on the new side.
+
+What only the old image got wrong is printed but not counted: OLD, often the
+live image, can be from before a fix that NEW has. That is an unexpected
+status where NEW has the expected one (and what the request says it has), or
+a panic. Read NEW's answer there: it was compared with nothing.
 
 Compare an image with itself to see that the comparison is quiet. With the
 clock stopped, Postgres's own timeouts may not fire: each request has a time
@@ -197,7 +202,7 @@ NOT_COVERED: Mapping[str, Sequence[str]] = {
 IGNORED = frozenset({"connection", "date"})
 REQUEST_SECONDS = 60
 START_SECONDS = 180
-MAX_DIFF_LINES = 40
+MAX_DIFF_LINES = 400
 
 # The session tokens the seed stores the hashes of.
 SESSIONS = {
@@ -1653,20 +1658,36 @@ def problems(request: Request, old: Answer, new: Answer) -> list[str]:
     return found
 
 
+def is_fixed(request: Request, old: Answer, new: Answer) -> bool:
+    """Whether only the old image answered with a status not expected."""
+    return (
+        old.status != request.status
+        and new.status == request.status
+        and (not request.has or new.has(request.has))
+    )
+
+
 def report(old: tuple[list[Answer], float], new: tuple[list[Answer], float]) -> int:
-    """Print what is wrong at one moment, and return how many requests are."""
-    wrong = 0
+    """Print what is wrong at one moment, and return how many requests are.
+
+    What only the old image got wrong is printed, not counted.
+    """
+    wrong = fixed = 0
     for request, before, after in zip(requests(), old[0], new[0], strict=True):
         found = problems(request, before, after)
         if found:
-            wrong += 1
-            print(f"\n{request.method} {request.path}")
+            only_old = is_fixed(request, before, after)
+            fixed += only_old
+            wrong += not only_old
+            note = " (not counted: only the old image is wrong)" if only_old else ""
+            print(f"\n{request.method} {request.path}{note}")
             print("\n".join(f"  {line}" for line in found))
     for side, (_, panics) in (("old", old), ("new", new)):
         if panics:
-            wrong += 1
+            wrong += side == "new"
             print(f"\nthe {side} image had {panics:g} handlers panic")
-    print(f"\n{len(old[0])} requests, {wrong} problems")
+    print(f"\n{len(old[0])} requests, {wrong} problems", end="")
+    print(f", {fixed} wrong in the old image only" if fixed else "")
     return wrong
 
 

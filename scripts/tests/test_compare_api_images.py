@@ -1,11 +1,14 @@
 """Tests of compare-api-images.py: what counts as a difference."""
 
+import contextlib
 import importlib.util
+import io
 import sys
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -37,6 +40,21 @@ def problems(old: str, new: str, *, status: int = 200, malformed: bool = False) 
     return len(compare.problems(request, *answers))
 
 
+def report(old: int, new: int, *, panics: tuple[int, int] = (0, 0)) -> tuple[int, str]:
+    """Report one request that should be a 400, by the status of each answer."""
+    request = compare.Request("/x", 400)
+    sides = [
+        ([compare.Answer(status, [], f"answer {status}")], count)
+        for status, count in zip((old, new), panics, strict=True)
+    ]
+    printed = io.StringIO()
+    with (
+        mock.patch.object(compare, "requests", return_value=[request]),
+        contextlib.redirect_stdout(printed),
+    ):
+        return compare.report(*sides), printed.getvalue()
+
+
 class Differences(unittest.TestCase):
     """`problems` and the names of random values."""
 
@@ -55,6 +73,30 @@ class Differences(unittest.TestCase):
         request = compare.Request("/x", 200)
         answer = compare.Answer(500, [], "query failed")
         self.assertEqual(len(compare.problems(request, answer, answer)), 2)
+
+    def test_what_only_the_old_image_gets_wrong_is_shown_not_counted(self) -> None:
+        """A fix in the new image does not fail the run; its own errors do."""
+        wrong, printed = report(500, 400)
+        self.assertEqual(wrong, 0)
+        self.assertIn("the old image answered 500, not 400", printed)
+        self.assertIn("1 wrong in the old image only", printed)
+        for old, new in ((400, 500), (500, 500), (500, 200)):
+            self.assertEqual(report(old, new)[0], 1, (old, new))
+
+    def test_only_the_new_images_panics_count(self) -> None:
+        """A panic in the old image is shown."""
+        wrong, printed = report(400, 400, panics=(1, 0))
+        self.assertEqual(wrong, 0)
+        self.assertIn("the old image had 1 handlers panic", printed)
+        self.assertEqual(report(400, 400, panics=(0, 1))[0], 1)
+
+    def test_a_fixed_status_with_no_rows_still_counts(self) -> None:
+        """The new answer must have what the request says it has."""
+        request = compare.Request("/x", has="trains")
+        old = compare.Answer(500, [], "query failed")
+        for body, fixed in (('{"trains":[1]}', True), ('{"trains":[]}', False)):
+            new = compare.Answer(200, [], body)
+            self.assertEqual(compare.is_fixed(request, old, new), fixed, body)
 
     def test_only_the_wording_may_differ_and_only_if_malformed(self) -> None:
         """The parser's wording is the one difference allowed."""
