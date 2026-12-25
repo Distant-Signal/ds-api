@@ -32,9 +32,12 @@ pub(crate) const DEFAULT_CORPUS_FILE_PATTERN: &str = "CORPUSExtract.json.gz";
     reason = "clap derives each env var from the field name, so the prefix is part of the interface"
 )]
 pub(crate) struct CifCheckArgs {
-    /// Quarantine a delivery whose MSN banner `Generated` date is more than
-    /// this many days before the delivery (a replayed old extract). Real
-    /// deliveries are generated the same day. 0 disables.
+    /// A delivery whose MSN banner `Generated` date is more than this many
+    /// days before the delivery is old: accepted with a warning and counted
+    /// (`schedule_feed_old_extract_accepted_total`) when it is no older than
+    /// the last accepted one, quarantined when there is none to compare it
+    /// with. Real deliveries are generated the same day, except while the
+    /// supplier pauses. 0 disables.
     #[arg(long, env, default_value_t = 3)]
     pub cif_max_generated_age_days: u32,
 

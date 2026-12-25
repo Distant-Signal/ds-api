@@ -41,9 +41,10 @@ pub(crate) const STATS_FILE: &str = ".cif-stats.json";
 /// The thresholds (`CIF_*` env vars, `scheduleFeed.ingest.cifChecks`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CifChecks {
-    /// Reject a delivery whose MSN `Generated` date is more than this many
-    /// days before the delivery's own date: a replayed old extract. 0
-    /// disables the check.
+    /// A delivery whose MSN `Generated` date is more than this many days
+    /// before its own date is old. With no accepted delivery to compare it
+    /// with it is rejected (it may be a replayed extract); otherwise it is
+    /// accepted with a warning, see [`check`]. 0 disables the check.
     pub max_generated_age_days: u32,
     /// Reject an MCA with fewer `BS` (schedule) records. 0 disables.
     pub min_schedules: u64,
@@ -57,7 +58,8 @@ pub(crate) struct CifChecks {
 pub(crate) struct CifStats {
     /// The MSN banner's `Generated` date.
     pub generated: NaiveDate,
-    /// The banner's `Sequence`, when present (informational).
+    /// The banner's `Sequence`, when present. Only warned about, see
+    /// [`CifStats::sequence_went_back`].
     pub sequence: Option<u32>,
     /// `BS` records in the MCA.
     pub schedules: u64,
@@ -236,14 +238,39 @@ fn read_banner(path: &Path) -> anyhow::Result<(NaiveDate, Option<u32>)> {
     Ok((generated, sequence))
 }
 
+impl CifStats {
+    /// Whether this extract has `previous`'s `Generated` date and a lower
+    /// sequence number, so it may be the earlier of two made that day. Not
+    /// a reason to refuse it: how the number wraps isn't known.
+    fn sequence_went_back(&self, previous: &Self) -> bool {
+        self.generated == previous.generated
+            && matches!((self.sequence, previous.sequence), (Some(now), Some(before)) if now < before)
+    }
+}
+
+/// How old an accepted extract is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Age {
+    Fresh,
+    /// Generated more than `max_generated_age_days` before the delivery,
+    /// this many days.
+    Old(i64),
+}
+
 /// Applies `checks` to a delivery delivered at `delivered_at`, against the
 /// last accepted delivery's `previous` stats (none for the first).
+///
+/// The supplier can pause (at Christmas it sent one extract every night for
+/// days), and the daily publish needs a delivery each day. So an old extract
+/// is accepted, as [`Age::Old`], when it is no older than the last accepted
+/// one: it takes nothing back. An extract older than that is a replay, and
+/// always rejected.
 pub(crate) fn check(
     stats: &CifStats,
     previous: Option<&CifStats>,
     delivered_at: DateTime<Utc>,
     checks: &CifChecks,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Age> {
     let delivered = delivered_at.date_naive();
     // A London export date can be a day ahead of the UTC delivery time.
     if stats.generated > delivered + chrono::Days::new(1) {
@@ -252,9 +279,10 @@ pub(crate) fn check(
             stats.generated
         )));
     }
-    if checks.max_generated_age_days > 0
-        && stats.generated + chrono::Days::new(u64::from(checks.max_generated_age_days)) < delivered
-    {
+    let old = checks.max_generated_age_days > 0
+        && stats.generated + chrono::Days::new(u64::from(checks.max_generated_age_days))
+            < delivered;
+    if old && previous.is_none() {
         return Err(reject_for_now(format!(
             "generated {} is more than {} days before the delivery date {delivered} (a replayed old extract?)",
             stats.generated, checks.max_generated_age_days
@@ -267,13 +295,21 @@ pub(crate) fn check(
         )));
     }
     let Some(previous) = previous else {
-        return Ok(());
+        return Ok(Age::Fresh);
     };
     if stats.generated < previous.generated {
         return Err(reject_for_now(format!(
             "generated {} is older than the last accepted delivery's {}",
             stats.generated, previous.generated
         )));
+    }
+    if stats.sequence_went_back(previous) {
+        tracing::warn!(
+            generated = %stats.generated,
+            sequence = ?stats.sequence,
+            previous_sequence = ?previous.sequence,
+            "the CIF extract has the last accepted one's Generated date and a lower sequence; it may be the earlier of the two"
+        );
     }
     if checks.max_drop_percent > 0 {
         for (what, now, before) in [
@@ -290,7 +326,11 @@ pub(crate) fn check(
             }
         }
     }
-    Ok(())
+    Ok(if old {
+        Age::Old((delivered - stats.generated).num_days())
+    } else {
+        Age::Fresh
+    })
 }
 
 /// Writes `stats` into `dir` (see [`STATS_FILE`]).
@@ -299,6 +339,29 @@ pub(crate) fn write_stats(dir: &Path, stats: &CifStats) -> anyhow::Result<()> {
     std::fs::write(&path, serde_json::to_vec(stats)?)?;
     std::fs::File::open(&path)?.sync_all()?;
     Ok(())
+}
+
+/// Sets the gauge of the accepted extract's age: the `Generated` date (its
+/// midnight, UTC) of the newest accepted delivery in `storage_dir`, the one
+/// schedule-reference publishes. Read from disk, so a restart sets it
+/// again. Absent until a delivery is accepted.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a Unix timestamp stays far below 2^52"
+)]
+pub(crate) fn report_generated(storage_dir: &Path) {
+    if let Some(stats) = previous_stats(storage_dir, "") {
+        metrics::gauge!(ds_runtime::metrics::metric_name(
+            "schedule_feed_accepted_extract_generated_seconds"
+        ))
+        .set(
+            stats
+                .generated
+                .and_time(chrono::NaiveTime::MIN)
+                .and_utc()
+                .timestamp() as f64,
+        );
+    }
 }
 
 /// The stats of the newest accepted (marked complete) delivery in
@@ -584,6 +647,75 @@ pub(crate) mod tests {
             ..CHECKS
         };
         check(&s, None, at("2026-09-30"), &lax).unwrap();
+    }
+
+    /// The supplier sends the last extract again while it pauses: accepted,
+    /// and known to be old, as is a newer one that is old when it comes. One
+    /// from before the last accepted extract is a replay however recent.
+    #[test]
+    fn an_old_extract_is_accepted_unless_it_is_older_than_the_last_accepted() {
+        let previous = stats("2026-12-21", 1000, 100);
+        for (generated, delivered, age) in [
+            ("2026-12-21", "2026-12-24", Age::Fresh),
+            ("2026-12-21", "2026-12-25", Age::Old(4)),
+            ("2026-12-21", "2027-01-04", Age::Old(14)),
+            ("2026-12-22", "2026-12-28", Age::Old(6)),
+        ] {
+            let got = check(
+                &stats(generated, 1000, 100),
+                Some(&previous),
+                at(delivered),
+                &CHECKS,
+            );
+            assert_eq!(got.unwrap(), age, "{generated} on {delivered}");
+        }
+        for delivered in ["2026-12-21", "2026-12-25"] {
+            let err = check(
+                &stats("2026-12-20", 1000, 100),
+                Some(&previous),
+                at(delivered),
+                &CHECKS,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("older than the last accepted"),
+                "{err}"
+            );
+        }
+        // The other checks still apply to an old one.
+        let err = check(
+            &stats("2026-12-21", 500, 100),
+            Some(&previous),
+            at("2026-12-25"),
+            &CHECKS,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("fell from 1000 to 500"), "{err}");
+    }
+
+    #[test]
+    fn a_lower_sequence_counts_only_on_the_same_date() {
+        let with = |generated: &str, sequence| CifStats {
+            sequence,
+            ..stats(generated, 1000, 100)
+        };
+        let previous = with("2026-12-21", Some(975));
+        for (generated, sequence, went_back) in [
+            ("2026-12-21", Some(974), true),
+            ("2026-12-21", Some(975), false),
+            ("2026-12-21", Some(976), false),
+            ("2026-12-21", None, false),
+            ("2026-12-22", Some(1), false),
+        ] {
+            let now = with(generated, sequence);
+            assert_eq!(
+                now.sequence_went_back(&previous),
+                went_back,
+                "{generated} {sequence:?}"
+            );
+            // Never refused for it.
+            check(&now, Some(&previous), at("2026-12-22"), &CHECKS).unwrap();
+        }
     }
 
     #[test]

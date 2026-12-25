@@ -530,3 +530,212 @@ fn every_source_metric_is_registered_at_zero() {
         assert!(rendered.contains(&line), "missing {line:?} in\n{rendered}");
     }
 }
+
+fn outcomes(audit: &[serde_json::Value]) -> Vec<&str> {
+    audit
+        .iter()
+        .map(|line| line["outcome"].as_str().unwrap())
+        .collect()
+}
+
+/// A delivery refused by a threshold is checked again by the next process,
+/// with several sources as with one: refused again under the same settings,
+/// accepted once they allow it, and then settled.
+#[tokio::test]
+async fn a_delivery_refused_by_a_threshold_is_checked_again_after_a_restart() {
+    let mut setup = Setup::new();
+    put(&setup.incoming(), "timetable_full.zip", &real_zip(), ago(1));
+    let precedence = Precedence::default();
+    let multi = setup.multi(precedence);
+    let sink = FakeSink::new(Answer::Accept);
+    for (min_schedules, expected) in [
+        (10, &["quarantined"][..]),
+        (10, &["quarantined"]),
+        (1, &["accepted"]),
+        (1, &[]),
+    ] {
+        setup.config.cif_checks.cif_min_schedules = min_schedules;
+        // Fresh lanes: a restart. Later cycles of one process do nothing.
+        let mut lanes = setup.lanes(precedence);
+        let audit = setup
+            .cycles(&sink, &Routing::defaults(), &multi, &mut lanes, 4)
+            .await;
+        assert_eq!(outcomes(&audit), expected, "{min_schedules}: {audit:?}");
+    }
+    assert_eq!(sink.feed_records().len(), 1);
+}
+
+/// A delivery that is not a full CIF extract never can be, so a restart
+/// leaves it alone.
+#[tokio::test]
+async fn a_delivery_that_is_not_cif_stays_refused_after_a_restart() {
+    let mut setup = Setup::new();
+    let generated = Utc::now().format("%d/%m/%Y").to_string();
+    let mut files = cif_check::tests::delivery_files(Some(&generated));
+    files.remove(0);
+    let entries: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, text)| (*name, text.as_bytes()))
+        .collect();
+    let bytes = delivery::build_test_zip(&entries);
+    put(&setup.incoming(), "timetable_full.zip", &bytes, ago(1));
+    let precedence = Precedence::default();
+    let multi = setup.multi(precedence);
+    let sink = FakeSink::new(Answer::Accept);
+    for expected in [&["quarantined"][..], &[]] {
+        let mut lanes = setup.lanes(precedence);
+        let audit = setup
+            .cycles(&sink, &Routing::defaults(), &multi, &mut lanes, 4)
+            .await;
+        assert_eq!(outcomes(&audit), expected, "{audit:?}");
+        // The settings make no difference to it.
+        setup.config.cif_checks.cif_min_schedules = 0;
+        setup.config.cif_checks.cif_max_generated_age_days = 0;
+    }
+    assert_eq!(sink.feed_records().len(), 0);
+}
+
+/// Checking a refused winner again never lets the other source's copy in:
+/// it stays superseded, refused winner or not.
+#[tokio::test]
+async fn a_winner_refused_for_now_never_promotes_the_loser() {
+    let mut setup = Setup::new();
+    put(&setup.incoming(), "timetable_full.zip", &real_zip(), ago(3));
+    put(
+        setup.watch.path(),
+        "timetable_full.zip",
+        &other_zip(),
+        ago(1),
+    );
+    let precedence = Precedence::default();
+    let multi = setup.multi(precedence);
+    let sink = FakeSink::new(Answer::Accept);
+    for (min_schedules, expected) in [
+        (10, &["quarantined", "superseded"][..]),
+        (10, &["quarantined"]),
+        (1, &["accepted"]),
+    ] {
+        setup.config.cif_checks.cif_min_schedules = min_schedules;
+        let mut lanes = setup.lanes(precedence);
+        let audit = setup
+            .cycles(&sink, &Routing::defaults(), &multi, &mut lanes, 5)
+            .await;
+        assert_eq!(outcomes(&audit), expected, "{min_schedules}: {audit:?}");
+    }
+    let records = sink.feed_records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["delivery_source"], "bucket");
+}
+
+/// The `(counter, gauge)` an alert reads: old extracts accepted, and the
+/// accepted extract's `Generated` date.
+fn extract_metrics(handle: &metrics_exporter_prometheus::PrometheusHandle) -> [Option<String>; 2] {
+    let rendered = handle.render();
+    [
+        "schedule_feed_old_extract_accepted_total",
+        "schedule_feed_accepted_extract_generated_seconds",
+    ]
+    .map(|name| {
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("distant_signal_{name} ")))
+            .map(str::to_string)
+    })
+}
+
+/// Midnight UTC, `days` days ago: the banner's date and the gauge's value.
+fn generated(days: i64) -> (String, Option<String>) {
+    let date = (Utc::now() - chrono::Duration::days(days)).date_naive();
+    let midnight = date.and_time(chrono::NaiveTime::MIN).and_utc();
+    (
+        date.format("%d/%m/%Y").to_string(),
+        Some(midnight.timestamp().to_string()),
+    )
+}
+
+/// The supplier pauses and sends its last extract again: still published
+/// once that is over the age limit, so each day has a delivery, and counted.
+#[tokio::test]
+async fn the_last_extract_sent_again_is_accepted_however_old_it_is() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let setup = Setup::new();
+    let (date, midnight) = generated(10);
+    let bytes = cif_check::tests::delivery_zip(&date);
+    let precedence = Precedence::default();
+    let multi = setup.multi(precedence);
+    let sink = FakeSink::new(Answer::Accept);
+    let mut lanes = setup.lanes(precedence);
+    // Delivered the day it was made, then again today.
+    for (minutes, records, counted) in [(10 * 24 * 60, 1, None), (1, 2, Some("1".to_string()))] {
+        put(
+            &setup.incoming(),
+            "timetable_full.zip",
+            &bytes,
+            ago(minutes),
+        );
+        let audit = setup
+            .cycles(&sink, &Routing::defaults(), &multi, &mut lanes, 3)
+            .await;
+        assert_eq!(outcomes(&audit), ["accepted"], "{audit:?}");
+        assert_eq!(sink.feed_records().len(), records);
+        assert_eq!(extract_metrics(&handle), [counted, midnight.clone()]);
+    }
+    // schedule-reference publishes a delivery directory once, so the same
+    // content has to be a new one to be published for the new day.
+    let dirs = delivery_dirs(setup.storage.path());
+    assert_eq!(dirs.len(), 2, "{dirs:?}");
+    assert!(
+        dirs[1]
+            >= (Utc::now() - chrono::Duration::hours(1))
+                .format("%Y%m%dT%H%M%SZ")
+                .to_string(),
+        "{dirs:?}"
+    );
+
+    // A restart loses the count, not the date.
+    let restarted = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&restarted, || {
+        cif_check::report_generated(setup.storage.path());
+    });
+    assert_eq!(extract_metrics(&restarted.handle()), [None, midnight]);
+}
+
+/// An extract older than the last accepted one is refused, recent or not,
+/// and changes neither the timetable in use nor the metrics about it.
+#[tokio::test]
+async fn an_extract_older_than_the_last_accepted_one_is_refused() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let setup = Setup::new();
+    let (newest, midnight) = generated(1);
+    let precedence = Precedence::default();
+    let multi = setup.multi(precedence);
+    let sink = FakeSink::new(Answer::Accept);
+    let mut lanes = setup.lanes(precedence);
+    for (date, minutes, expected) in [
+        (newest, 9, "accepted"),
+        (generated(2).0, 6, "quarantined"),
+        (generated(10).0, 3, "quarantined"),
+    ] {
+        put(
+            &setup.incoming(),
+            "timetable_full.zip",
+            &cif_check::tests::delivery_zip(&date),
+            ago(minutes),
+        );
+        let audit = setup
+            .cycles(&sink, &Routing::defaults(), &multi, &mut lanes, 3)
+            .await;
+        assert_eq!(outcomes(&audit), [expected], "{audit:?}");
+        if expected == "quarantined" {
+            let reason = audit[0]["reason"].as_str().unwrap();
+            assert!(reason.contains("older than the last accepted"), "{reason}");
+        }
+        assert_eq!(extract_metrics(&handle), [None, midnight.clone()]);
+    }
+    assert_eq!(sink.feed_records().len(), 1);
+    assert_eq!(delivery_dirs(setup.storage.path()).len(), 1);
+}

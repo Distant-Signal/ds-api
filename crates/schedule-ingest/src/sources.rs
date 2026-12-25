@@ -20,7 +20,9 @@
 //!   decides: an arrival from the lower-ranked source is `superseded`
 //!   (never ingested); one from the higher-ranked source is ingested, and
 //!   the other copy's delivery directory is retired if it would otherwise
-//!   stay the newest. A quarantined winner never promotes the loser.
+//!   stay the newest. A quarantined winner never promotes the loser. One
+//!   quarantined by a threshold or a comparison is checked again after a
+//!   restart, as with SFTP alone.
 //! - anything else goes through the normal path, as before.
 //!
 //! The same content re-delivered through the *same* source is not a
@@ -147,8 +149,23 @@ pub(crate) enum Settled {
     /// Failed its checks (a CIF quarantine, a rejected CORPUS file, a
     /// record the database refused). Still a "winner" for precedence.
     Quarantined,
+    /// Quarantined by a check against the settings or another delivery
+    /// (`delivery::RejectedForNow`): a restart checks it again. A winner
+    /// for precedence, like [`Settled::Quarantined`].
+    QuarantinedForNow,
     Duplicate,
     Superseded,
+}
+
+impl Settled {
+    /// Whether the arrival was judged on its own content, so it can stand
+    /// against the other source's: accepted, or quarantined.
+    fn is_winner(self) -> bool {
+        matches!(
+            self,
+            Self::Accepted | Self::Quarantined | Self::QuarantinedForNow
+        )
+    }
 }
 
 /// One delivered file from one source.
@@ -174,7 +191,8 @@ pub(crate) struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     /// This very file (source, name, size, delivery time) was decided
-    /// before, e.g. by this process before a restart. Nothing to do.
+    /// before, e.g. by this process before a restart. Nothing to do. Never
+    /// given for [`Settled::QuarantinedForNow`], which is judged afresh.
     Handled(Entry),
     /// The same content already came through the other source.
     Duplicate { of: Entry },
@@ -199,7 +217,8 @@ pub(crate) fn judge(
             && e.arrival.bytes == arrival.bytes
             && e.arrival.delivered_at == arrival.delivered_at
             && e.arrival.sha256 == arrival.sha256
-    }) {
+    }) && entry.outcome != Settled::QuarantinedForNow
+    {
         return Verdict::Handled(entry.clone());
     }
     let others = || {
@@ -208,15 +227,13 @@ pub(crate) fn judge(
             .rev()
             .filter(|e| e.arrival.source != arrival.source && e.arrival.kind == arrival.kind)
     };
-    if let Some(entry) = others().find(|e| {
-        e.arrival.sha256 == arrival.sha256
-            && matches!(e.outcome, Settled::Accepted | Settled::Quarantined)
-    }) {
+    if let Some(entry) =
+        others().find(|e| e.arrival.sha256 == arrival.sha256 && e.outcome.is_winner())
+    {
         return Verdict::Duplicate { of: entry.clone() };
     }
     let rival = others().find(|e| {
-        matches!(e.outcome, Settled::Accepted | Settled::Quarantined)
-            && (e.arrival.delivered_at - arrival.delivered_at).abs() <= window
+        e.outcome.is_winner() && (e.arrival.delivered_at - arrival.delivered_at).abs() <= window
     });
     match rival {
         Some(rival) if precedence.rank(rival.arrival.source) < precedence.rank(arrival.source) => {
@@ -638,6 +655,61 @@ mod tests {
         ));
     }
 
+    /// The ledger's own words: a refusal an older version stored, whatever
+    /// its reason, stays final after an upgrade.
+    #[test]
+    fn a_stored_quarantine_keeps_its_meaning() {
+        let refused = arrival(SourceId::Bucket, "aa", 0);
+        for (outcome, is_final) in [("quarantined", true), ("quarantined_for_now", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join(LEDGER_FILE);
+            std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+            let mut line = serde_json::to_value(&refused).unwrap();
+            line["outcome"] = outcome.into();
+            std::fs::write(&ledger, format!("{line}\n")).unwrap();
+            let multi = MultiSource::new(dir.path(), Precedence::default(), 120);
+            assert_eq!(multi.entries().len(), 1, "{outcome}");
+            assert_eq!(
+                matches!(multi.judge(&refused), Verdict::Handled(_)),
+                is_final,
+                "{outcome}"
+            );
+        }
+    }
+
+    /// Only a quarantine that depends on the settings or on another delivery
+    /// is judged again, and its latest outcome counts.
+    #[test]
+    fn a_quarantine_for_now_is_not_final() {
+        let judged = |outcomes: &[Settled]| {
+            let ledger: Vec<Entry> = outcomes
+                .iter()
+                .map(|outcome| entry(SourceId::Bucket, "aa", 0, *outcome))
+                .collect();
+            judge(
+                &ledger,
+                &arrival(SourceId::Bucket, "aa", 0),
+                Precedence::default(),
+                WINDOW,
+            )
+        };
+        assert_eq!(
+            judged(&[Settled::QuarantinedForNow]),
+            Verdict::Proceed {
+                disagrees_with: None
+            }
+        );
+        for last in [Settled::Accepted, Settled::Quarantined] {
+            assert!(
+                matches!(
+                    judged(&[Settled::QuarantinedForNow, last]),
+                    Verdict::Handled(_)
+                ),
+                "{last:?}"
+            );
+        }
+    }
+
     /// Arrival order x precedence x the earlier copy's outcome.
     #[test]
     fn disagreement_table() {
@@ -664,6 +736,13 @@ mod tests {
                 bucket_first,
                 SourceId::Bucket,
                 Settled::Quarantined,
+                SourceId::Sftp,
+                true,
+            ),
+            (
+                bucket_first,
+                SourceId::Bucket,
+                Settled::QuarantinedForNow,
                 SourceId::Sftp,
                 true,
             ),

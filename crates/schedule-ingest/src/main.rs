@@ -174,6 +174,7 @@ async fn run() -> anyhow::Result<()> {
     let sink = sink::DbSink::connect(&config.database_url, &progress).await?;
     // Registered at 0 so the alert's increase() sees the first rejection.
     metrics::counter!(ds_runtime::metrics::metric_name(ZIP_REJECTED_METRIC)).increment(0);
+    metrics::counter!(ds_runtime::metrics::metric_name(OLD_EXTRACT_METRIC)).increment(0);
     metrics::counter!(ds_runtime::metrics::metric_name(INGEST_REJECTED_METRIC)).increment(0);
 
     // PL-6: directories extracted before the completion marker existed are
@@ -189,6 +190,8 @@ async fn run() -> anyhow::Result<()> {
             tracing::error!(error = ?err, "failed to adopt pre-existing delivery directories; they stay invisible to schedule-reference until re-extracted");
         }
     }
+
+    cif_check::report_generated(&config.storage_dir);
 
     // The delivery sources (`sources.rs`). With the bucket on, its own task
     // downloads into a landing folder that is the bucket lane's watch
@@ -792,10 +795,20 @@ async fn run_scan_cycle(
     // before the delivery is marked complete, against the last accepted
     // delivery; a failure quarantines it like an over-cap zip.
     let checks = config.cif_checks.checks();
+    let mut old_extract = false;
     let check = |extracted: &std::path::Path| -> anyhow::Result<()> {
         let stats = cif_check::inspect(extracted)?;
         let previous = cif_check::previous_stats(&config.storage_dir, &dir_name);
-        cif_check::check(&stats, previous.as_ref(), delivered_at, &checks)?;
+        let age = cif_check::check(&stats, previous.as_ref(), delivered_at, &checks)?;
+        if let cif_check::Age::Old(days) = age {
+            tracing::warn!(
+                zip = %zip_filename,
+                generated = %stats.generated,
+                days,
+                "accepting an old CIF extract: it is no older than the last accepted one, but the supplier has sent nothing newer"
+            );
+            old_extract = true;
+        }
         tracing::info!(
             zip = %zip_filename,
             generated = %stats.generated,
@@ -817,16 +830,22 @@ async fn run_scan_cycle(
     ) {
         Ok((extracted, how)) => {
             tracing::info!(zip = %zip_filename, dir = %dir_name, outcome = ?how, sha256 = %delivered.sha256, "delivery directory complete");
+            if old_extract {
+                metrics::counter!(ds_runtime::metrics::metric_name(OLD_EXTRACT_METRIC))
+                    .increment(1);
+            }
             // The winner of a disagreement is now visible: retire the
             // loser's newer directory, so schedule-reference publishes the
             // winner.
             if let Some(loser) = &retire {
                 delivery::retire_delivery(&config.storage_dir, &loser.arrival);
             }
+            cif_check::report_generated(&config.storage_dir);
             extracted
         }
         Err(err) if delivery::is_rejected(&err) => {
-            tracing::error!(error = %err, zip = %zip_filename, "quarantining a zip delivery that can never be extracted; waiting for a new upload");
+            let for_now = delivery::is_rejected_for_now(&err);
+            tracing::error!(error = %err, zip = %zip_filename, checked_again_after_restart = for_now, "quarantining a zip delivery; waiting for a new upload");
             lane.ctx.audit(
                 &delivered,
                 delivered_at,
@@ -837,12 +856,13 @@ async fn run_scan_cycle(
                 sources::Kind::Cif,
                 &delivered,
                 delivered_at,
-                sources::Settled::Quarantined,
+                if for_now {
+                    sources::Settled::QuarantinedForNow
+                } else {
+                    sources::Settled::Quarantined
+                },
             );
-            metrics::counter!(ds_runtime::metrics::metric_name(
-                "schedule_feed_zip_rejected_total"
-            ))
-            .increment(1);
+            metrics::counter!(ds_runtime::metrics::metric_name(ZIP_REJECTED_METRIC)).increment(1);
             *rejected_mtime = Some(zip_mtime);
             return Ok(());
         }
@@ -927,6 +947,10 @@ fn record_ingested(storage_dir: &std::path::Path, request: &ScheduleFeedIngestRe
         tracing::warn!(error = ?err, dir = %dir_name, "failed to record the accepted delivery; a restart will post it once more");
     }
 }
+
+/// Counts deliveries accepted although their extract is old
+/// ([`cif_check::Age::Old`]): one a delivery while the supplier pauses.
+const OLD_EXTRACT_METRIC: &str = "schedule_feed_old_extract_accepted_total";
 
 /// Counts zip deliveries quarantined by the PL-5 extraction caps; the
 /// chart's `DistantSignalScheduleFeedZipRejected` alert reads it.
