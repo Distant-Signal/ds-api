@@ -44,7 +44,7 @@ jobs:
     env:
       # What a pull request compares with itself: any build of main whose
       # answers have the statuses the script expects.
-      SAMPLE: ghcr.io/distant-signal/images/api:build.51698816405-fba55fc84ad59a9a9af63e8d0e547d1d2131607f@sha256:8ddb5ef4ac1c79e9cce8b8d667a506d0e4c31c6ca62189836211f9c205f53546
+      SAMPLE: ghcr.io/distant-signal/images/api:build.51782894843-4b54e2374f7f38a9dcd9dbaba670063e5df32b81@sha256:048f66fe4ab7e503dcc144d1b740522cd0c594900c82ef9aab158ba4e2b7f45d
       # Empty only on a pull request. The script refuses anything but an api
       # image of ours by digest.
       OLD: ${{ inputs.old }}
