@@ -158,7 +158,8 @@ pub(crate) async fn journey_summary(
                  'originName', jl.origin_place, 'destinationName', jl.destination_place, \
                  'lineName', jl.line_name, 'plannedDeparture', jl.planned_departure, \
                  'plannedArrival', jl.planned_arrival, \
-                 'originStopId', jl.origin_stop_id, 'destinationStopId', jl.destination_stop_id) \
+                 'originStopId', jl.origin_stop_id, 'destinationStopId', jl.destination_stop_id, \
+                 'bookedDeparture', jl.booked_departure, 'bookedArrival', jl.booked_arrival) \
                  ORDER BY jl.leg_order), '[]'::jsonb) \
              FROM journey_legs jl \
              LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \

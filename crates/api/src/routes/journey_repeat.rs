@@ -404,7 +404,7 @@ async fn move_journey(
     if has_started {
         return Err(started());
     }
-    crate::routes::journey_itinerary::check_legs_call(app, &valid).await?;
+    crate::routes::journey_itinerary::check_legs_call(app, &mut valid).await?;
     let resolved = crate::routes::journey_itinerary::resolve_legs(app, &valid).await?;
     let leg_ids: Vec<(i64,)> =
         sqlx::query_as("SELECT id FROM journey_legs WHERE journey_id = $1 ORDER BY leg_order")

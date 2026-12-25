@@ -56,6 +56,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::App;
 use crate::auth::delegated::{DelegatedOrSessionUser, WriteScope, error_response};
+use crate::data::booked_call::{self, BookedCall};
 use crate::data::delegated::IdempotencyClaim;
 use crate::data::{journeys, leg_validation, train_tracking};
 
@@ -132,6 +133,13 @@ pub(crate) struct ItineraryLegRequest {
     transit_line_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     headsign: Option<String>,
+    /// A train leg's timetabled times at the calls picked, from the plan
+    /// (additive, 2026-12-24; `data::booked_call`). Skipped when absent, so a
+    /// body without them hashes as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    booked_departure: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    booked_arrival: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ts_rs::TS)]
@@ -302,6 +310,8 @@ pub(crate) enum ValidLeg {
         service_date: NaiveDate,
         origin_crs: Option<String>,
         destination_crs: Option<String>,
+        /// As the client sent them until [`check_legs_call`] has run.
+        booked: BookedCall,
     },
     /// Its stop ids are checked against `tfl_stops`, and its network ride
     /// against the timetable, when it is saved.
@@ -446,6 +456,10 @@ pub(crate) fn validate_leg(
                     .destination_crs
                     .as_deref()
                     .map(|crs| crs.trim().to_ascii_uppercase()),
+                booked: BookedCall {
+                    departure: leg.booked_departure,
+                    arrival: leg.booked_arrival,
+                },
             })
         }
         Some(journeys::LEG_KIND_UNTRACKED) => {
@@ -453,9 +467,12 @@ pub(crate) fn validate_leg(
                 || leg.service_date.is_some()
                 || leg.origin_crs.is_some()
                 || leg.destination_crs.is_some()
+                || leg.booked_departure.is_some()
+                || leg.booked_arrival.is_some()
             {
                 return Err(invalid(
-                    "An untracked leg takes no trainUid, serviceDate, originCrs or destinationCrs.",
+                    "An untracked leg takes no trainUid, serviceDate, originCrs, destinationCrs, \
+                     bookedDeparture or bookedArrival.",
                 ));
             }
             let untracked = journeys::validate_untracked_leg(
@@ -492,16 +509,19 @@ pub(crate) fn validate_leg(
 /// Untracked legs have no timetable and are skipped. The code is
 /// [`leg_validation::LegCallError::code`]; with more than one leg the
 /// message starts "Leg N: ", N counting every leg of the itinerary
-/// (1-based). Runs after the `Idempotency-Key` is checked, like the caps,
+/// (1-based). A leg's booked times become the ones to store, or a `422`
+/// (`booked_call::check`). Runs after the `Idempotency-Key` is checked, like the caps,
 /// so a replay still gets its first answer, and before the save's
 /// transaction starts (it reads through the pool).
-pub(crate) async fn check_legs_call(app: &App, legs: &[ValidLeg]) -> Result<(), RouteError> {
-    for (index, leg) in legs.iter().enumerate() {
+pub(crate) async fn check_legs_call(app: &App, legs: &mut [ValidLeg]) -> Result<(), RouteError> {
+    let count = legs.len();
+    for (index, leg) in legs.iter_mut().enumerate() {
         let ValidLeg::Train {
             train_uid,
             service_date,
             origin_crs,
             destination_crs,
+            booked,
         } = leg
         else {
             continue;
@@ -515,19 +535,27 @@ pub(crate) async fn check_legs_call(app: &App, legs: &[ValidLeg]) -> Result<(), 
         )
         .await
         .map_err(internal("check the train's calling points"))?;
-        if let Some(rejection) = rejection {
-            let code = rejection.code();
-            let message = if legs.len() > 1 {
-                format!("Leg {}: {}", index + 1, rejection.message)
+        let refused = |code: &'static str, message: String| {
+            let message = if count > 1 {
+                format!("Leg {}: {message}", index + 1)
             } else {
-                rejection.message
+                message
             };
-            return Err(RouteError::coded(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                code,
-                message,
-            ));
+            RouteError::coded(StatusCode::UNPROCESSABLE_ENTITY, code, message)
+        };
+        if let Some(rejection) = rejection {
+            return Err(refused(rejection.code(), rejection.message));
         }
+        *booked = booked_call::check(
+            &app.database,
+            train_uid,
+            *service_date,
+            (origin_crs.as_deref(), destination_crs.as_deref()),
+            *booked,
+        )
+        .await
+        .map_err(internal("check the calls picked"))?
+        .map_err(|why| refused(why.code, why.message))?;
     }
     Ok(())
 }
@@ -658,6 +686,7 @@ pub(crate) async fn resolve_legs(
                 service_date,
                 origin_crs,
                 destination_crs,
+                booked,
             } => {
                 let trains_id = crate::data::trains::find_or_create_train(
                     &app.database,
@@ -671,6 +700,7 @@ pub(crate) async fn resolve_legs(
                     service_date: *service_date,
                     origin_crs: origin_crs.clone(),
                     destination_crs: destination_crs.clone(),
+                    booked: *booked,
                 });
             }
         }
@@ -697,7 +727,7 @@ async fn save_itinerary(
             "A delegated save needs an Idempotency-Key header.",
         ));
     }
-    let (request, custom_name, legs) =
+    let (request, custom_name, mut legs) =
         validate(body, MAX_ITINERARY_LEGS, crate::routes::london_today())?;
     let operator_filter =
         check_operator_filter(app, request.operator_filter.as_ref(), &legs).await?;
@@ -794,7 +824,7 @@ async fn save_itinerary(
         }
     }
 
-    check_legs_call(app, &legs).await?;
+    check_legs_call(app, &mut legs).await?;
     let resolved = resolve_legs(app, &legs).await?;
 
     // From here on, only the transaction's own connection.
@@ -1094,6 +1124,23 @@ mod tests {
             serde_json::to_string(&request).unwrap(),
             r#"{"customName":"Trip","legs":[{"trainUid":"c12345","serviceDate":"2026-10-20","originCrs":"cre","destinationCrs":null}]}"#
         );
+    }
+
+    /// The calls picked are part of the body, so another call under the same
+    /// key is a conflict. Without them it hashes as above.
+    #[test]
+    fn a_train_leg_with_its_calls_picked_hashes_as_another_body() {
+        let hash = |times: &str| {
+            let body = format!(
+                r#"{{"legs":[{{"trainUid":"c12345","serviceDate":"2026-10-20"{times}}}]}}"#
+            );
+            itinerary_request_hash(&serde_json::from_str(&body).unwrap()).unwrap()
+        };
+        let first = hash(r#","bookedDeparture":"2026-10-20T09:31:00Z""#);
+        let second = hash(r#","bookedDeparture":"2026-10-20T10:01:00Z""#);
+        assert_ne!(first, second);
+        assert_ne!(first, hash(""));
+        assert_eq!(hash(""), hash(r#","bookedDeparture":null"#));
     }
 
     #[test]

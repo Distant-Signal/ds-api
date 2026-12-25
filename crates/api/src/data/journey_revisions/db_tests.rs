@@ -90,6 +90,7 @@ async fn create(pool: &PgPool, trains_id: i64) -> (i64, i64) {
             service_date: date(),
             origin_crs: Some("ZRA".to_string()),
             destination_crs: Some("ZRB".to_string()),
+            booked: BookedCall::default(),
         }],
     )
     .await
@@ -225,6 +226,291 @@ async fn a_change_after_the_journey_starts_appends_a_revision_and_keeps_the_book
 
     let summary = summary(&pool, journey_id).await.expect("summary");
     assert_eq!(summary.revision_count, 2);
+}
+
+/// RV0001 calls at ZRA twice, leaving at `first` and `second`, and gets to ZRB
+/// at 11:30. Called again, it retimes the train.
+async fn comes_back(pool: &PgPool, first: &str, second: &str) {
+    exec(
+        pool,
+        "DELETE FROM schedule_calling_points_full \
+         WHERE service_date = '2099-05-04' AND uid = 'RV0001'",
+    )
+    .await;
+    exec(
+        pool,
+        &format!(
+            "INSERT INTO schedule_calling_points_full \
+                 (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, \
+                  day_offset) VALUES \
+             ('2099-05-04', 'RV0001', 1, 'RVTSTA', 'origin', NULL, '{first}', 0), \
+             ('2099-05-04', 'RV0001', 2, 'RVTSTA', 'intermediate', '{second}', '{second}', 0), \
+             ('2099-05-04', 'RV0001', 3, 'RVTSTB', 'terminate', '11:30', NULL, 0)"
+        ),
+    )
+    .await;
+}
+
+/// Keeps RV0001's calls as they are now on the train, as when it was first
+/// tracked.
+async fn store_calls(pool: &PgPool, first: &str, second: &str) {
+    let call = |tiploc: &str, kind: &str, arrival: Option<&str>, departure: Option<&str>| {
+        serde_json::json!({
+            "tiploc": tiploc, "kind": kind, "dayOffset": 0,
+            "bookedArrival": arrival, "bookedDeparture": departure,
+        })
+    };
+    let (first, second) = (format!("{first}:00"), format!("{second}:00"));
+    sqlx::query(
+        "UPDATE trains SET calling_points = $1 \
+         WHERE service_date = '2099-05-04' AND train_uid = 'RV0001'",
+    )
+    .bind(serde_json::json!([
+        call("RVTSTA", "Origin", None, Some(&first)),
+        call("RVTSTA", "Intermediate", Some(&second), Some(&second)),
+        call("RVTSTB", "Terminate", Some("11:30:00"), None),
+    ]))
+    .execute(pool)
+    .await
+    .expect("store the calls");
+}
+
+/// Picks the leg's train again at `departure`, as the route does, at `now`.
+/// The departures booked since, newest plan first.
+async fn pick(
+    pool: &PgPool,
+    (journey_id, leg_id): (i64, i64),
+    departure: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Vec<Option<DateTime<Utc>>> {
+    let mut tx = pool.begin().await.expect("begin");
+    let before = BookedCall {
+        departure: sqlx::query_scalar("SELECT booked_departure FROM journey_legs WHERE id = $1")
+            .bind(leg_id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("the leg"),
+        arrival: None,
+    };
+    sqlx::query("UPDATE journey_legs SET booked_departure = $1 WHERE id = $2")
+        .bind(departure)
+        .bind(leg_id)
+        .execute(&mut *tx)
+        .await
+        .expect("pick");
+    let repick = (before.departure != Some(departure)).then_some(Repick { leg_id, before });
+    record_train_pick(&mut tx, journey_id, repick, now)
+        .await
+        .expect("record");
+    tx.commit().await.expect("commit");
+    booked_departures(pool, journey_id).await
+}
+
+async fn booked_departures(pool: &PgPool, journey_id: i64) -> Vec<Option<DateTime<Utc>>> {
+    list_revisions(pool, journey_id)
+        .await
+        .expect("list")
+        .iter()
+        .map(|revision| revision.legs[0].booked_departure)
+        .collect()
+}
+
+/// A save that changes nothing about the plan.
+async fn save(pool: &PgPool, journey_id: i64, now: DateTime<Utc>) -> Vec<Option<DateTime<Utc>>> {
+    let mut conn = pool.acquire().await.expect("acquire");
+    record_plan_change(&mut conn, journey_id, now)
+        .await
+        .expect("record");
+    booked_departures(pool, journey_id).await
+}
+
+/// A new plan, whatever changed.
+async fn replan(pool: &PgPool, journey_id: i64, now: DateTime<Utc>) -> Vec<Option<DateTime<Utc>>> {
+    let mut conn = pool.acquire().await.expect("acquire");
+    append_revision(
+        &mut conn,
+        journey_id,
+        &RevisionMeta::user_choice(),
+        None,
+        now,
+    )
+    .await
+    .expect("append");
+    booked_departures(pool, journey_id).await
+}
+
+/// The same train picked again for its other call: before travel the booked
+/// plan takes it, even with the old call's times kept from before; after, it
+/// is a new plan, once.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn picking_the_trains_other_call_changes_the_plan() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    let (one, _) = seed(&pool).await;
+    comes_back(&pool, "10:00", "10:40").await;
+    let leg = create(&pool, one).await;
+    let (first, second) = (Some(london(10, 0)), Some(london(10, 40)));
+    assert_eq!(
+        pick(&pool, leg, london(10, 40), london(8, 0)).await,
+        [second]
+    );
+    assert_eq!(pick(&pool, leg, london(10, 0), london(8, 1)).await, [first]);
+    // 10:10: the train has left its first call.
+    assert_eq!(
+        pick(&pool, leg, london(10, 40), london(10, 10)).await,
+        [second, first]
+    );
+    assert_eq!(
+        pick(&pool, leg, london(10, 40), london(10, 11)).await,
+        [second, first],
+        "nothing changed"
+    );
+    // A time that is none of the train's calls (another train's, left by an
+    // older service) is not booked, and is not a new pick on every later save.
+    exec(
+        &pool,
+        &format!(
+            "UPDATE journey_legs SET booked_departure = '2099-05-04T18:00:00Z' WHERE id = {}",
+            leg.1
+        ),
+    )
+    .await;
+    let plans = [first, second, first];
+    assert_eq!(replan(&pool, leg.0, london(10, 12)).await, plans);
+    assert_eq!(save(&pool, leg.0, london(10, 13)).await, plans);
+}
+
+/// A leg with nothing picked is booked at the train's first call. Picking the
+/// second after travel has started is a new plan.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_first_pick_after_travel_starts_books_its_call() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    let (one, _) = seed(&pool).await;
+    comes_back(&pool, "10:00", "10:40").await;
+    let leg = create(&pool, one).await;
+    let (first, second) = (Some(london(10, 0)), Some(london(10, 40)));
+    assert_eq!(save(&pool, leg.0, london(8, 0)).await, [first]);
+    let plans = [second, first];
+    assert_eq!(
+        pick(&pool, leg, london(10, 40), london(10, 10)).await,
+        plans
+    );
+    assert_eq!(save(&pool, leg.0, london(10, 11)).await, plans);
+}
+
+/// Picked at 10:20, the first of two calls, since retimed to 10:05. The other
+/// is now at 10:25, nearer to the time picked. A plan written since books
+/// 10:05, the call every page reads the leg at.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_plan_written_after_a_retiming_books_the_call_picked_not_the_nearest() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    let (one, _) = seed(&pool).await;
+    comes_back(&pool, "10:20", "10:40").await;
+    store_calls(&pool, "10:20", "10:40").await;
+    let leg = create(&pool, one).await;
+    let (before, after) = (Some(london(10, 20)), Some(london(10, 5)));
+    assert_eq!(
+        pick(&pool, leg, london(10, 20), london(8, 0)).await,
+        [before]
+    );
+    comes_back(&pool, "10:05", "10:25").await;
+    // Another change to the journey leaves this leg's booked times as they
+    // were, as for any leg. Once travel has started it is not a new plan.
+    assert_eq!(save(&pool, leg.0, london(8, 1)).await, [before]);
+    assert_eq!(save(&pool, leg.0, london(10, 21)).await, [before]);
+    let plans = [after, before];
+    assert_eq!(replan(&pool, leg.0, london(10, 22)).await, plans);
+    assert_eq!(save(&pool, leg.0, london(10, 23)).await, plans);
+    // Picking the same call again, at its time now, is no change either.
+    assert_eq!(pick(&pool, leg, london(10, 5), london(10, 24)).await, plans);
+}
+
+/// A plan written after one retiming, and then the train retimed again: the
+/// time that plan booked is now the other call's. A save that changes nothing
+/// adds no plan, and the compensation baseline stays where it was.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_second_retiming_adds_no_plan() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    let (one, _) = seed(&pool).await;
+    comes_back(&pool, "10:20", "10:40").await;
+    store_calls(&pool, "10:20", "10:40").await;
+    let leg = create(&pool, one).await;
+    let (booked, later) = (Some(london(10, 20)), Some(london(10, 40)));
+    assert_eq!(
+        pick(&pool, leg, london(10, 20), london(8, 0)).await,
+        [booked]
+    );
+    comes_back(&pool, "10:40", "11:00").await;
+    let plans = [later, booked];
+    assert_eq!(replan(&pool, leg.0, london(10, 21)).await, plans);
+    comes_back(&pool, "10:20", "10:40").await;
+    for minute in [22, 23] {
+        assert_eq!(save(&pool, leg.0, london(10, minute)).await, plans);
+    }
+    let baselines: Vec<bool> = list_revisions(&pool, leg.0)
+        .await
+        .expect("list")
+        .iter()
+        .map(|revision| revision.is_compensation_baseline)
+        .collect();
+    assert_eq!(baselines, [true, false]);
+}
+
+/// Picked again after a retiming, before travel: the booked plan takes the
+/// time picked, though the call is the same.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_call_picked_again_before_travel_is_booked_at_its_time_now() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    let (one, _) = seed(&pool).await;
+    comes_back(&pool, "10:00", "10:40").await;
+    store_calls(&pool, "10:00", "10:40").await;
+    let leg = create(&pool, one).await;
+    let (before, after) = (Some(london(10, 40)), Some(london(10, 50)));
+    assert_eq!(
+        pick(&pool, leg, london(10, 40), london(8, 0)).await,
+        [before]
+    );
+    comes_back(&pool, "10:10", "10:50").await;
+    assert_eq!(
+        pick(&pool, leg, london(10, 50), london(8, 1)).await,
+        [after]
+    );
+}
+
+/// Saved with no call picked and retimed since: picking the call the plan
+/// already has, at its time now, is no new plan, and the compensation baseline
+/// stays on the booked one. The train's other call is a new plan.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_first_pick_of_the_call_booked_adds_no_plan_after_a_retiming() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    let (one, _) = seed(&pool).await;
+    comes_back(&pool, "10:00", "10:40").await;
+    store_calls(&pool, "10:00", "10:40").await;
+    let leg = create(&pool, one).await;
+    let booked = Some(london(10, 0));
+    assert_eq!(save(&pool, leg.0, london(8, 0)).await, [booked]);
+    comes_back(&pool, "10:05", "10:45").await;
+    assert_eq!(
+        pick(&pool, leg, london(10, 5), london(10, 10)).await,
+        [booked]
+    );
+    let revisions = list_revisions(&pool, leg.0).await.expect("list");
+    assert!(revisions[0].is_compensation_baseline);
+    assert_eq!(
+        pick(&pool, leg, london(10, 45), london(10, 11)).await,
+        [Some(london(10, 45)), booked]
+    );
 }
 
 #[tokio::test]

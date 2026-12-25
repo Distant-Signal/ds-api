@@ -295,7 +295,7 @@ pub async fn prune_regular_occurrences(pool: &PgPool, date: NaiveDate) -> Result
     Ok(deleted)
 }
 
-async fn prune_past_travel(
+pub(crate) async fn prune_past_travel(
     pool: &PgPool,
     date: NaiveDate,
     instant: DateTime<Utc>,
@@ -341,11 +341,13 @@ async fn prune_past_travel(
     // bound legs, none with a different date from its subscription.
     //
     // Any surviving journey leg still pointing at a train about to go is
-    // marked unmatched, as `train_tracking::delete_tracked_train` does; the
-    // FK then sets its `train_subscription_id` to NULL. Tickets attached to
+    // marked unmatched, as `train_tracking::delete_tracked_train` does, and
+    // loses the calls picked on that train (`data::booked_call`); the FK then
+    // sets its `train_subscription_id` to NULL. Tickets attached to
     // the train, its notification state and its group shares cascade.
     sqlx::query(
-        "UPDATE journey_legs SET match_mode = 'unmatched' \
+        "UPDATE journey_legs SET match_mode = 'unmatched', booked_departure = NULL, \
+             booked_arrival = NULL \
          WHERE train_subscription_id IN (SELECT id FROM train_subscriptions WHERE service_date < $1)",
     )
     .bind(date)

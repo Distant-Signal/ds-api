@@ -3932,6 +3932,7 @@ mod journey_leg_list_tests {
             service_date: date,
             origin_crs: None,
             destination_crs: None,
+            booked: crate::data::booked_call::BookedCall::default(),
         };
         let mut tx = pool.begin().await.expect("begin");
         let (journey_b, created) = create_journey_from_itinerary(

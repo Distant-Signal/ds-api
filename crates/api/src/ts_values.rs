@@ -486,6 +486,10 @@ pub struct DeletedJourneyLeg {
     pub planned_arrival: Option<String>,
     pub origin_stop_id: Option<String>,
     pub destination_stop_id: Option<String>,
+    /// The timetabled times of the calls picked (kept since 2026-12-24), for
+    /// "Save again".
+    pub booked_departure: Option<String>,
+    pub booked_arrival: Option<String>,
 }
 
 /// A trip plan train leg's live `status`: `trip_plan_live`'s boarding-call

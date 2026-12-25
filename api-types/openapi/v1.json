@@ -876,6 +876,17 @@
             "description": "Whether the passenger has got to this leg's own destination\n(additive, 2026-12-16), by `data::leg_arrival`: the train reported\nan arrival there after the leg's boarding (a departure from there,\nfor a leg that is not a loop and does not end at its train's\norigin), or the leg's outcome is recorded and can be trusted: with\nsuch a report, or the train completed, or its data settled (pruned\nand past, or over a day old); a recorded cancellation only with\nsuch a report. A recorded `completed` train with no delay counts,\nthe train is over. It holds after the `trains` row is pruned. It\ndoes not wait for the whole train to finish, and a train cancelled\nor still running beyond the destination does not undo it. `false`\nfor an untracked leg, one with no destination, and one with no\nmatched train and no trusted recorded outcome.",
             "type": "boolean"
           },
+          "calls": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LegCalls"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which of the train's calls the leg boards and ends at (additive,\n2026-12-24), when the train calls twice at either station: the calls\npicked, else the ones `data::leg_visit` chooses. `arrivedAt` and\n`connection` are about these. `null` when the stations already say\nwhich calls, and with no train or no calls of it held."
+          },
           "connection": {
             "anyOf": [
               {
@@ -2076,6 +2087,40 @@
           "usual",
           "closest"
         ]
+      },
+      "LegCalls": {
+        "description": "The calls a leg boards and ends at, on a train that calls twice at either\nof its stations: positions in the leg's `trackedTrainState.journeyStops`\n(from 0) and those calls' timetabled times.",
+        "properties": {
+          "alightStop": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "arrival": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "boardStop": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "departure": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "boardStop",
+          "alightStop"
+        ],
+        "type": "object"
       },
       "LegConnection": {
         "description": "The change onto a leg from the one before it (`connection` on every\nleg of `GET /Journeys/{id}` after the first).",

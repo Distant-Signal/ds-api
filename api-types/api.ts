@@ -419,7 +419,14 @@ skippedStations?: Array<string>,
  * the CIF-picker and manual-entry paths have no platform signal at
  * all, and an older frontend build omits the fields entirely.
  */
-platform?: string | null, plannedPlatform?: string | null, } | { "mode": "knownTrain", trainUid: string, serviceDate: string, originCrs?: string | null, destinationCrs?: string | null, } | { "mode": "window", originCrs: string, destinationCrs: string, serviceDate: string, departWindow?: TimeWindow, arriveWindow?: TimeWindow, } | { "mode": "untracked" } & UntrackedLegRequest;
+platform?: string | null, plannedPlatform?: string | null, } | { "mode": "knownTrain", trainUid: string, serviceDate: string, originCrs?: string | null, destinationCrs?: string | null, 
+/**
+ * The timetabled times of the calls picked, as the train's row
+ * showed them, for a train that calls twice at a station (additive,
+ * 2026-12-24; `data::booked_call`). Either alone will do; both need
+ * `originCrs` and `destinationCrs`.
+ */
+bookedDeparture?: string | null, bookedArrival?: string | null, } | { "mode": "window", originCrs: string, destinationCrs: string, serviceDate: string, departWindow?: TimeWindow, arriveWindow?: TimeWindow, } | { "mode": "untracked" } & UntrackedLegRequest;
 
 export type CreateJourneyRequest = { customName?: string | null, leg: CreateJourneyLegRequest, };
 
@@ -849,7 +856,12 @@ export type DeletedJourneyLeg = { serviceDate?: string | null, originCrs?: strin
 /**
  * Kept since 2026-11-11 (DS-474), for "Save again".
  */
-plannedArrival?: string | null, originStopId?: string | null, destinationStopId?: string | null, };
+plannedArrival?: string | null, originStopId?: string | null, destinationStopId?: string | null, 
+/**
+ * The timetabled times of the calls picked (kept since 2026-12-24), for
+ * "Save again".
+ */
+bookedDeparture?: string | null, bookedArrival?: string | null, };
 
 /**
  * `delegated_deletions.summary`: the journey a connected app or (Recently
@@ -1606,7 +1618,13 @@ originStopId?: string | null, destinationStopId?: string | null,
  * absent, so older bodies hash as before):
  * `journeys::attach_leg_timetable`.
  */
-transitNetwork?: string | null, transitLineId?: string | null, headsign?: string | null, };
+transitNetwork?: string | null, transitLineId?: string | null, headsign?: string | null, 
+/**
+ * A train leg's timetabled times at the calls picked, from the plan
+ * (additive, 2026-12-24; `data::booked_call`). Skipped when absent, so a
+ * body without them hashes as before.
+ */
+bookedDeparture?: string | null, bookedArrival?: string | null, };
 
 export type ItineraryLegResponse = { legId: number, legPublicId: string, 
 /**
@@ -1807,6 +1825,14 @@ arrivedAtDestination: boolean,
  * known; `null` before it, and for a leg recorded without one.
  */
 arrivedAt: string | null, 
+/**
+ * Which of the train's calls the leg boards and ends at (additive,
+ * 2026-12-24), when the train calls twice at either station: the calls
+ * picked, else the ones `data::leg_visit` chooses. `arrivedAt` and
+ * `connection` are about these. `null` when the stations already say
+ * which calls, and with no train or no calls of it held.
+ */
+calls: LegCalls | null, 
 /**
  * `null` when the leg has no matched train yet, or no known
  * origin/destination to check against (nothing to report -- not
@@ -2532,6 +2558,13 @@ departure: string, basis: LeaveByBasis, };
  * What a leave-by is timed from.
  */
 export type LeaveByBasis = "booked" | "suggestion" | "usual" | "closest";
+
+/**
+ * The calls a leg boards and ends at, on a train that calls twice at either
+ * of its stations: positions in the leg's `trackedTrainState.journeyStops`
+ * (from 0) and those calls' timetabled times.
+ */
+export type LegCalls = { boardStop: number, alightStop: number, departure: string | null, arrival: string | null, };
 
 /**
  * One row of `GET .../legs/{legId}/candidates`: the shared calling-point
@@ -3270,7 +3303,14 @@ export type NearbyStation = { code: string, name: string, distanceKm: number, };
  * own doc comment for the full explanation; this plan's `wire_format_tests`
  * step below reproduces that same regression test against this enum).
  */
-export type NewJourneyLegRequest = { "mode": "knownTrain", trainUid: string, serviceDate: string, originCrs?: string | null, destinationCrs?: string | null, } | { "mode": "window", originCrs: string, destinationCrs: string, serviceDate: string, departWindow?: TimeWindow, arriveWindow?: TimeWindow, filters?: LegSearchFilters | null, } | { "mode": "untracked" } & UntrackedLegRequest;
+export type NewJourneyLegRequest = { "mode": "knownTrain", trainUid: string, serviceDate: string, originCrs?: string | null, destinationCrs?: string | null, 
+/**
+ * The timetabled times of the calls picked, as the train's row
+ * showed them, for a train that calls twice at a station (additive,
+ * 2026-12-24; `data::booked_call`). Either alone will do; both need
+ * `originCrs` and `destinationCrs`.
+ */
+bookedDeparture?: string | null, bookedArrival?: string | null, } | { "mode": "window", originCrs: string, destinationCrs: string, serviceDate: string, departWindow?: TimeWindow, arriveWindow?: TimeWindow, filters?: LegSearchFilters | null, } | { "mode": "untracked" } & UntrackedLegRequest;
 
 /**
  * One date a template passes over before its next date.

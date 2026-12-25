@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::{App, Router};
 use crate::auth::AuthenticatedUser;
 use crate::auth::delegated::{DelegatedOrSessionUser, DeleteScope, ReadScope};
+use crate::data::booked_call::{self, BookedCall};
 use crate::data::{
     journey_feasibility, journey_follows, journeys, leg_validation, schedule_matching,
     train_tracking, unlisted_links,
@@ -241,6 +242,14 @@ pub(crate) enum CreateJourneyLegRequest {
         origin_crs: Option<String>,
         #[serde(default)]
         destination_crs: Option<String>,
+        /// The timetabled times of the calls picked, as the train's row
+        /// showed them, for a train that calls twice at a station (additive,
+        /// 2026-12-24; `data::booked_call`). Either alone will do; both need
+        /// `originCrs` and `destinationCrs`.
+        #[serde(default)]
+        booked_departure: Option<DateTime<Utc>>,
+        #[serde(default)]
+        booked_arrival: Option<DateTime<Utc>>,
     },
     /// An open time-window search -- no train chosen yet. Design doc §2.1;
     /// creates an `'unmatched'` leg the caller browses via
@@ -396,6 +405,14 @@ pub(crate) enum AddJourneyLegRequest {
         origin_crs: Option<String>,
         #[serde(default)]
         destination_crs: Option<String>,
+        /// The timetabled times of the calls picked, as the train's row
+        /// showed them, for a train that calls twice at a station (additive,
+        /// 2026-12-24; `data::booked_call`). Either alone will do; both need
+        /// `originCrs` and `destinationCrs`.
+        #[serde(default)]
+        booked_departure: Option<DateTime<Utc>>,
+        #[serde(default)]
+        booked_arrival: Option<DateTime<Utc>>,
     },
     /// An open time-window search, as `CreateJourneyLegRequest::Window`,
     /// plus `filters` (DS-215): the Trains section's Between stations
@@ -1060,6 +1077,8 @@ async fn post_journey(
             service_date,
             origin_crs,
             destination_crs,
+            booked_departure,
+            booked_arrival,
         } => {
             journeys::validate_train_uid(&train_uid)
                 .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -1099,6 +1118,17 @@ async fn post_journey(
                 destination_crs.as_deref(),
             )
             .await?;
+            let booked = check_booked_call(
+                &app,
+                &train_uid,
+                service_date,
+                (origin_crs.as_deref(), destination_crs.as_deref()),
+                BookedCall {
+                    departure: booked_departure,
+                    arrival: booked_arrival,
+                },
+            )
+            .await?;
             let trains_id =
                 crate::data::trains::find_or_create_train(&app.database, &train_uid, service_date)
                     .await
@@ -1113,14 +1143,14 @@ async fn post_journey(
             let destination_override = destination_crs
                 .as_deref()
                 .map(|s| s.trim().to_ascii_uppercase());
-            let (journey_id, leg_id, tracking_id) = journeys::create_journey_with_known_train_leg(
+            let (journey_id, leg_id, tracking_id) = journeys::create_journey_with_known_train_call(
                 &app.database,
                 &user.id,
                 custom_name.as_deref(),
                 trains_id,
                 service_date,
-                origin_override.as_deref(),
-                destination_override.as_deref(),
+                (origin_override.as_deref(), destination_override.as_deref()),
+                booked,
             )
             .await
             .map_err(internal_error("create journey (known-train leg)"))?;
@@ -1246,6 +1276,8 @@ async fn post_journey_leg(
             service_date,
             origin_crs,
             destination_crs,
+            booked_departure,
+            booked_arrival,
         } => {
             journeys::validate_train_uid(&train_uid)
                 .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -1283,6 +1315,17 @@ async fn post_journey_leg(
                 destination_crs.as_deref(),
             )
             .await?;
+            let booked = check_booked_call(
+                &app,
+                &train_uid,
+                service_date,
+                (origin_crs.as_deref(), destination_crs.as_deref()),
+                BookedCall {
+                    departure: booked_departure,
+                    arrival: booked_arrival,
+                },
+            )
+            .await?;
             let trains_id =
                 crate::data::trains::find_or_create_train(&app.database, &train_uid, service_date)
                     .await
@@ -1306,6 +1349,7 @@ async fn post_journey_leg(
                 origin_override.as_deref(),
                 destination_override.as_deref(),
                 before,
+                booked,
             )
             .await
             .map_err(internal_error("add leg to journey (known-train)"))?;
@@ -1508,6 +1552,21 @@ async fn reject_uncallable_train_leg(
         Some(rejection) => Err((StatusCode::UNPROCESSABLE_ENTITY, rejection.message)),
         None => Ok(()),
     }
+}
+
+/// The times to store for the calls a client named (`data::booked_call`), or
+/// its refusal as plain text.
+async fn check_booked_call(
+    app: &App,
+    train_uid: &str,
+    service_date: NaiveDate,
+    ends: (Option<&str>, Option<&str>),
+    asked: BookedCall,
+) -> Result<BookedCall, (StatusCode, String)> {
+    booked_call::check(&app.database, train_uid, service_date, ends, asked)
+        .await
+        .map_err(internal_error("check the calls picked"))?
+        .map_err(|refused| (StatusCode::UNPROCESSABLE_ENTITY, refused.message))
 }
 
 /// A journey's opaque id for a response (DS-534).
@@ -1836,6 +1895,12 @@ pub(crate) struct JourneyLegDetailResponse {
     /// When the train reported its arrival at the leg's destination, when
     /// known; `null` before it, and for a leg recorded without one.
     arrived_at: Option<DateTime<Utc>>,
+    /// Which of the train's calls the leg boards and ends at (additive,
+    /// 2026-12-24), when the train calls twice at either station: the calls
+    /// picked, else the ones `data::leg_visit` chooses. `arrivedAt` and
+    /// `connection` are about these. `null` when the stations already say
+    /// which calls, and with no train or no calls of it held.
+    calls: Option<crate::data::leg_visit::LegCalls>,
     /// `null` when the leg has no matched train yet, or no known
     /// origin/destination to check against (nothing to report -- not
     /// "checked and clean"). See `station_skip.rs` and this plan's §5.2.
@@ -2688,6 +2753,17 @@ async fn build_journey_detail_response(
             _ => None,
         };
 
+        let calls = tracked_train_state.as_ref().and_then(|state| {
+            let stops = state.journey_stops.as_deref()?;
+            let (board, alight) = leg_ends(&leg, Some(state));
+            crate::data::leg_visit::leg_calls(
+                stops,
+                board?,
+                alight?,
+                &boarding_hint(&leg, state, board, Some(&arrival)),
+            )
+        });
+
         let untracked_status = leg
             .planned_departure
             .zip(leg.planned_arrival)
@@ -2711,6 +2787,7 @@ async fn build_journey_detail_response(
             snapshot_at,
             arrived_at_destination: arrival.arrived,
             arrived_at: arrival.arrived_at,
+            calls,
             leg_skip,
             kind: leg.kind,
             transit_mode: leg.transit_mode,
@@ -2949,41 +3026,66 @@ pub(crate) fn leg_inputs<'a>(
                 };
             }
             let state = state.as_ref();
-            let stops = state.and_then(|s| s.journey_stops.as_deref());
-            let board_crs = leg
-                .origin_crs
-                .as_deref()
-                .or_else(|| state.and_then(|s| s.pin_origin_crs.as_deref()))
-                .or_else(|| stops.and_then(|stops| stops.first()?.crs.as_deref()));
+            let (board_crs, alight_crs) = leg_ends(leg, state);
             journey_feasibility::LegInput::Train {
                 board_crs,
-                alight_crs: leg
-                    .destination_crs
-                    .as_deref()
-                    .or_else(|| state.and_then(|s| s.pin_destination_crs.as_deref()))
-                    .or_else(|| state.and_then(|s| s.schedule_destination_crs.as_deref())),
+                alight_crs,
                 train: state.and_then(|s| {
                     Some(journey_feasibility::TrainInput {
                         uid: s.train_uid.as_deref()?,
                         date: s.service_date,
                         stops: s.journey_stops.as_deref()?,
-                        boarding: crate::data::leg_visit::BoardingHint {
-                            service_date: Some(leg.service_date),
-                            depart_after: leg.depart_after,
-                            depart_before: leg.depart_before,
-                            pin_departure: s.pin_scheduled_departure.filter(|_| {
-                                board_crs.zip(s.pin_origin_crs.as_deref()).is_some_and(
-                                    |(board, pin)| board.trim().eq_ignore_ascii_case(pin.trim()),
-                                )
-                            }),
-                            pin_call: None,
-                            chosen: arrivals.get(index).and_then(|arrival| arrival.calls),
-                        },
+                        boarding: boarding_hint(leg, s, board_crs, arrivals.get(index)),
                     })
                 }),
             }
         })
         .collect()
+}
+
+/// The stations a train leg boards and ends at: its own, else its train's.
+fn leg_ends<'a>(
+    leg: &'a journeys::JourneyLegWithNamesRow,
+    state: Option<&'a train_tracking::TrackedTrainState>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let stops = state.and_then(|s| s.journey_stops.as_deref());
+    (
+        leg.origin_crs
+            .as_deref()
+            .or_else(|| state.and_then(|s| s.pin_origin_crs.as_deref()))
+            .or_else(|| stops.and_then(|stops| stops.first()?.crs.as_deref())),
+        leg.destination_crs
+            .as_deref()
+            .or_else(|| state.and_then(|s| s.pin_destination_crs.as_deref()))
+            .or_else(|| state.and_then(|s| s.schedule_destination_crs.as_deref())),
+    )
+}
+
+/// What is stored about where a leg boards, for `data::leg_visit`, and the
+/// calls its arrival was judged at.
+fn boarding_hint(
+    leg: &journeys::JourneyLegWithNamesRow,
+    state: &train_tracking::TrackedTrainState,
+    board_crs: Option<&str>,
+    arrival: Option<&crate::data::leg_arrival::LegArrival>,
+) -> crate::data::leg_visit::BoardingHint {
+    crate::data::leg_visit::BoardingHint {
+        service_date: Some(leg.service_date),
+        depart_after: leg.depart_after,
+        depart_before: leg.depart_before,
+        pin_departure: state.pin_scheduled_departure.filter(|_| {
+            board_crs
+                .zip(state.pin_origin_crs.as_deref())
+                .is_some_and(|(board, pin)| board.trim().eq_ignore_ascii_case(pin.trim()))
+        }),
+        booked: BookedCall {
+            departure: leg.booked_departure,
+            arrival: leg.booked_arrival,
+        },
+        pin_call: None,
+        picked: None,
+        chosen: arrival.and_then(|arrival| arrival.calls),
+    }
 }
 
 /// `#[serde(deny_unknown_fields)]` is load-bearing here, not decorative --
@@ -3788,6 +3890,12 @@ struct MatchLegRequest {
     /// before.
     #[serde(default)]
     search: Option<MatchLegSearch>,
+    /// The timetabled times of the calls picked, from the candidate row
+    /// (additive, 2026-12-24; `data::booked_call`). Absent clears the leg's.
+    #[serde(default)]
+    booked_departure: Option<DateTime<Utc>>,
+    #[serde(default)]
+    booked_arrival: Option<DateTime<Utc>>,
 }
 
 /// [`MatchLegRequest::search`]: the same fields as adding a window leg
@@ -3912,6 +4020,17 @@ async fn post_leg_train(
         destination_crs,
     )
     .await?;
+    let booked = check_booked_call(
+        &app,
+        &train_uid,
+        body.service_date,
+        (origin_crs, destination_crs),
+        BookedCall {
+            departure: body.booked_departure,
+            arrival: body.booked_arrival,
+        },
+    )
+    .await?;
     let trains_id =
         crate::data::trains::find_or_create_train(&app.database, &train_uid, body.service_date)
             .await
@@ -3924,6 +4043,7 @@ async fn post_leg_train(
         &user.id,
         trains_id,
         search.as_ref(),
+        booked,
     )
     .await
     .map_err(internal_error(
