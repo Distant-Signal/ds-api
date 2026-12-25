@@ -365,7 +365,18 @@ pub(crate) async fn analyse(
         .map(journeys::JourneyLegWithNamesRow::timetable_key)
         .collect();
     let timetables = crate::data::timetabled_legs::resolve_all(&app.database, &keys).await;
-    let inputs = crate::routes::journeys::leg_inputs(&legs, &leg_states, &timetables);
+    // The page's own judgement of each leg's arrival (`data::leg_arrival`):
+    // a train cancelled after the passenger got off is not a cancelled
+    // leg, here as on the page, or the sweep and the page would open and
+    // end the same break in turn. Best effort, as on the page.
+    let leg_arrivals = crate::data::leg_arrival::for_legs(&app.database, &legs, &by_id)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = ?err, journey_id, "could not read leg arrivals; judging cancellations on the whole train");
+            vec![crate::data::leg_arrival::LegArrival::default(); legs.len()]
+        });
+    let inputs =
+        crate::routes::journeys::leg_inputs(&legs, &leg_states, &timetables, &leg_arrivals);
     // The journey owner's own extra change minutes (DS-757), for the sweep
     // and every caller of this alike. A failed read judges without it.
     let extra = crate::data::preferences::journey_owner_change_extra_minutes(
@@ -388,16 +399,6 @@ pub(crate) async fn analyse(
     let mut conn = app.database.acquire().await?;
     let arrivals = journey_breaks::leg_arrivals(&mut conn, &leg_ids, now).await?;
     drop(conn);
-    // The page's own judgement of each leg's arrival (`data::leg_arrival`):
-    // a train cancelled after the passenger got off is not a cancelled
-    // leg, here as on the page, or the sweep and the page would open and
-    // end the same break in turn. Best effort, as on the page.
-    let leg_arrivals = crate::data::leg_arrival::for_legs(&app.database, &legs, &by_id)
-        .await
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = ?err, journey_id, "could not read leg arrivals; judging cancellations on the whole train");
-            vec![crate::data::leg_arrival::LegArrival::default(); legs.len()]
-        });
     let facts = legs
         .iter()
         .zip(&leg_states)

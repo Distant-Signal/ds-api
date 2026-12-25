@@ -2391,6 +2391,7 @@ async fn attach_tickets_and_delay_repay(
             Some((
                 index,
                 super::journey_tickets::LegDelayRepayInput {
+                    leg_id: leg.id,
                     state,
                     destination: (
                         leg.destination_crs.as_deref(),
@@ -2587,7 +2588,7 @@ async fn build_journey_detail_response(
     };
     let mut timings = journey_feasibility::journey_timings(
         &app.database,
-        &leg_inputs(&leg_rows, &leg_states, &timetables),
+        &leg_inputs(&leg_rows, &leg_states, &timetables, &leg_arrivals),
         now,
         extra,
     )
@@ -2912,11 +2913,14 @@ async fn attach_leg_snapshots(
 /// else its train's pin, else the train's own route, as the frontend's
 /// connector reads them. A timetabled leg (DS-237, `timetables`, one per
 /// leg) brings its line's rides, so a late arrival re-times it to the next
-/// one; its times are the timetable's ride when it found one.
+/// one; its times are the timetable's ride when it found one. `arrivals`, one
+/// per leg, say which calls a leg on a train that calls twice was judged at,
+/// so its connections are timed at the same ones.
 pub(crate) fn leg_inputs<'a>(
     leg_rows: &'a [journeys::JourneyLegWithNamesRow],
     leg_states: &'a [Option<train_tracking::TrackedTrainState>],
     timetables: &[Option<crate::data::timetabled_legs::LegTimetable>],
+    arrivals: &[crate::data::leg_arrival::LegArrival],
 ) -> Vec<journey_feasibility::LegInput<'a>> {
     leg_rows
         .iter()
@@ -2946,12 +2950,13 @@ pub(crate) fn leg_inputs<'a>(
             }
             let state = state.as_ref();
             let stops = state.and_then(|s| s.journey_stops.as_deref());
+            let board_crs = leg
+                .origin_crs
+                .as_deref()
+                .or_else(|| state.and_then(|s| s.pin_origin_crs.as_deref()))
+                .or_else(|| stops.and_then(|stops| stops.first()?.crs.as_deref()));
             journey_feasibility::LegInput::Train {
-                board_crs: leg
-                    .origin_crs
-                    .as_deref()
-                    .or_else(|| state.and_then(|s| s.pin_origin_crs.as_deref()))
-                    .or_else(|| stops.and_then(|stops| stops.first()?.crs.as_deref())),
+                board_crs,
                 alight_crs: leg
                     .destination_crs
                     .as_deref()
@@ -2962,6 +2967,18 @@ pub(crate) fn leg_inputs<'a>(
                         uid: s.train_uid.as_deref()?,
                         date: s.service_date,
                         stops: s.journey_stops.as_deref()?,
+                        boarding: crate::data::leg_visit::BoardingHint {
+                            service_date: Some(leg.service_date),
+                            depart_after: leg.depart_after,
+                            depart_before: leg.depart_before,
+                            pin_departure: s.pin_scheduled_departure.filter(|_| {
+                                board_crs.zip(s.pin_origin_crs.as_deref()).is_some_and(
+                                    |(board, pin)| board.trim().eq_ignore_ascii_case(pin.trim()),
+                                )
+                            }),
+                            pin_call: None,
+                            chosen: arrivals.get(index).and_then(|arrival| arrival.calls),
+                        },
                     })
                 }),
             }

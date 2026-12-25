@@ -631,6 +631,7 @@ pub(crate) fn delay_repay_destination(
 
 /// One train leg [`leg_delay_repays`] estimates.
 pub(crate) struct LegDelayRepayInput<'a> {
+    pub leg_id: i64,
     pub state: &'a crate::data::train_tracking::TrackedTrainState,
     /// The leg's own destination CRS and name.
     pub destination: (Option<&'a str>, Option<&'a str>),
@@ -667,6 +668,9 @@ struct LiveReadings {
     /// The leg's train row is gone (pruned, or never matched).
     row_gone: bool,
     service_date: chrono::NaiveDate,
+    /// The leg's own call there, on a train that calls twice
+    /// (`data::leg_visit`).
+    visit: Option<crate::data::leg_visit::LegVisit>,
 }
 
 /// The delay and outcome for a leg: the journey page's own judgement of
@@ -696,11 +700,17 @@ fn judged(
         live.working_delay,
         live.train_completed,
         crate::data::leg_arrival::settled(live.row_gone, live.service_date),
+        live.visit,
     );
     if arrival.arrived {
         return (
             arrival.delay,
+            // An arrival saved for a leg stands even when its own call is now
+            // known to be missed.
             live.outcome
+                .filter(|outcome| {
+                    live.visit.is_none() || *outcome != delay_repay_rules::Outcome::NotReached
+                })
                 .or_else(|| arrival.delay.map(|_| delay_repay_rules::Outcome::Arrived)),
         );
     }
@@ -765,25 +775,24 @@ async fn boarding_readings(
 }
 
 /// What was read live for each leg that has a train and a stop to measure
-/// at: the delays and outcomes in order, and the evidence of arrival keyed
-/// by position among those legs. Best effort, as `leg_delay_repays`.
+/// at, in order: the readings at its destination and the outcome there. Best
+/// effort, as `leg_delay_repays`.
 async fn read_live(
     app: &App,
     inputs: &[LegDelayRepayInput<'_>],
     targets: &[Option<crate::data::stop_delay::StopDelayTarget>],
 ) -> (
-    Vec<Option<crate::data::stop_delay::StopDelay>>,
-    std::collections::HashMap<usize, crate::data::leg_arrival::Evidence>,
+    Vec<crate::data::leg_arrival::LegReading>,
     Vec<Option<delay_repay_rules::Outcome>>,
 ) {
     let wanted: Vec<crate::data::stop_delay::StopDelayTarget> =
         targets.iter().flatten().cloned().collect();
     // The evidence the train got to each destination after the passenger
     // boarded, asked as the journey page asks it (`data::leg_arrival`).
-    // Best effort: a failed read leaves every leg without evidence, so
-    // none is served as measured.
+    // Best effort: a failed read leaves every leg without evidence or a
+    // delay, so none is served as measured.
     if wanted.is_empty() {
-        (Vec::new(), std::collections::HashMap::new(), Vec::new())
+        (Vec::new(), Vec::new())
     } else {
         let queries: Vec<crate::data::leg_arrival::EvidenceQuery> = inputs
             .iter()
@@ -791,6 +800,7 @@ async fn read_live(
             .filter_map(|(input, target)| {
                 let target = target.as_ref()?;
                 Some(crate::data::leg_arrival::EvidenceQuery::for_leg(
+                    input.leg_id,
                     target.trains_id,
                     target.stop_crs.as_deref().unwrap_or_default(),
                     input.origin_crs,
@@ -798,38 +808,33 @@ async fn read_live(
                 ))
             })
             .collect();
-        let evidence = crate::data::leg_arrival::read_evidence_for(&app.database, &queries)
+        let readings = crate::data::leg_arrival::read_legs(&app.database, &queries, &wanted)
             .await
             .unwrap_or_else(|err| {
-                tracing::warn!(error = ?err, "could not read arrival evidence for Delay Repay");
-                std::collections::HashMap::new()
+                tracing::warn!(error = ?err, "could not read leg arrivals for Delay Repay");
+                vec![crate::data::leg_arrival::LegReading::default(); wanted.len()]
             });
         let outcome_targets: Vec<crate::data::delay_repay_outcome::OutcomeTarget> = wanted
             .iter()
-            .enumerate()
+            .zip(&readings)
             .map(
-                |(position, target)| crate::data::delay_repay_outcome::OutcomeTarget {
+                |(target, reading)| crate::data::delay_repay_outcome::OutcomeTarget {
                     trains_id: target.trains_id,
                     train_uid: target.train_uid.clone(),
                     service_date: target.service_date,
                     destination_crs: target.stop_crs.clone().unwrap_or_default(),
-                    evidence: evidence.get(&position).copied(),
+                    evidence: reading.evidence,
+                    visit: reading.visit,
                 },
             )
             .collect();
-        let delays = crate::data::stop_delay::stop_delays(&app.database, &wanted)
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(error = ?err, "could not read leg delays for Delay Repay");
-                vec![None; wanted.len()]
-            });
         let outcomes = crate::data::delay_repay_outcome::outcomes(&app.database, &outcome_targets)
             .await
             .unwrap_or_else(|err| {
                 tracing::warn!(error = ?err, "could not read leg outcomes for Delay Repay");
                 vec![None; wanted.len()]
             });
-        (delays, evidence, outcomes)
+        (readings, outcomes)
     }
 }
 
@@ -865,9 +870,8 @@ pub(crate) async fn leg_delay_repays(
         })
         .collect();
     let boardings = boarding_readings(app, inputs).await;
-    let (delays, evidence, outcomes) = read_live(app, inputs, &targets).await;
-    let mut position = 0_usize;
-    let mut delays = delays.into_iter();
+    let (readings, outcomes) = read_live(app, inputs, &targets).await;
+    let mut readings = readings.into_iter();
     let mut outcomes = outcomes.into_iter();
     inputs
         .iter()
@@ -879,17 +883,17 @@ pub(crate) async fn leg_delay_repays(
                 if is_irish(input.state) {
                     return None;
                 }
-                let (live_delay, live_outcome, leg_evidence) = if target.is_some() {
-                    let leg_evidence = evidence.get(&position).copied();
-                    position += 1;
+                let (reading, live_outcome) = if target.is_some() {
                     (
-                        delays.next().flatten(),
+                        readings.next().unwrap_or_default(),
                         outcomes.next().flatten(),
-                        leg_evidence,
                     )
                 } else {
-                    (None, None, None)
+                    (crate::data::leg_arrival::LegReading::default(), None)
                 };
+                // The departure from the call the leg boards at, when the
+                // train calls there twice.
+                let boarding = reading.visit.map_or(boarding, |visit| visit.boarding);
                 // A leg with no destination was recorded, before 2026-11-17,
                 // with the delay wherever its train last reported: not an
                 // arrival there, so only its cancellation is read.
@@ -898,13 +902,14 @@ pub(crate) async fn leg_delay_repays(
                 });
                 let (delay, outcome) = judged(
                     &LiveReadings {
-                        delay: live_delay,
+                        delay: reading.delay,
                         outcome: live_outcome,
-                        evidence: leg_evidence,
+                        evidence: reading.evidence,
                         working_delay: target.as_ref().and_then(|t| t.working_delay_minutes),
                         train_completed: input.state.status.as_deref() == Some("completed"),
                         row_gone: target.is_none(),
                         service_date: input.state.service_date,
+                        visit: reading.visit,
                     },
                     recorded,
                 );
@@ -1248,6 +1253,7 @@ mod tests {
             train_completed: false,
             row_gone: false,
             service_date: crate::routes::london_today(),
+            visit: None,
         }
     }
 

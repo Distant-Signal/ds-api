@@ -44,6 +44,7 @@ pub mod leg_outcomes;
 pub mod leg_snapshot;
 pub mod leg_tickets;
 pub mod leg_validation;
+pub mod leg_visit;
 pub mod line_train_summaries;
 pub mod live_stops;
 pub mod notification_settings;

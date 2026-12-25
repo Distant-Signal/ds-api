@@ -15,7 +15,7 @@
 //! at the leg's own destination (`ds_store::trains::stop_delay`). A leg is
 //! recorded once, when its train is over ([`decide`]), and a delay is
 //! recorded only on the evidence of arrival the journey page uses
-//! ([`crate::data::leg_arrival::read_evidence_for`]): an ARRIVAL at the
+//! ([`crate::data::leg_arrival::read_legs`]): an ARRIVAL at the
 //! leg's destination after boarding, or, for a leg that is not a loop and
 //! does not end at its train's origin, a DEPARTURE there. A report at the
 //! destination before boarding (the origin departure of a loop or circle
@@ -44,6 +44,22 @@
 //! is recorded: a leg with no destination is recorded with no delay, never the delay at
 //! wherever the train last reported.
 //!
+//! On a train that calls twice at either end, all of this is about the
+//! leg's own call there (`leg_visit`). When the train did not make that
+//! call the leg is recorded, once the train is over, as cancelled with no
+//! delay: for this passenger the train did not run to their stop, and without
+//! it the row would read as an arrival once the train's data is pruned. When
+//! the train finished with nothing reported there, what happened is recorded
+//! as not known (no delay, `final_train_cancelled` `NULL`). The columns have no
+//! way to say "not arrived" without "cancelled", so once the train's data is
+//! pruned such a leg is served, like any leg with no known outcome, as arrived
+//! with no delay, time or status, which the page shows as no live record.
+//!
+//! Both, and a cancellation, are recorded once the service date is past and
+//! [`LATE_REPORTS`] after the call was booked: until then a late report or a
+//! correction from Darwin can still change them. Legs recorded before that
+//! rule (2026-12-24) keep what they have.
+//!
 //! Rows recorded before the evidence rule (2026-12) may hold a delay
 //! measured at a loop leg's origin departure or a cancelled train's, before
 //! the passenger arrived; the journey page does not trust them without
@@ -59,7 +75,8 @@
 //!
 //! Known limits, unchanged by the evidence rule: a cancellation issued
 //! before an overnight train reaches the destination after midnight is
-//! recorded at 00:05 the next day as no delay, cancelled, permanently; and
+//! recorded at 00:05 the next day as no delay, cancelled, permanently, unless
+//! the train calls twice at either end; and
 //! a leg taking a DEPARTURE as evidence takes the latest ARRIVAL at that
 //! station first, which on a route that visits the destination before the
 //! origin (a lasso) may be one made before boarding (theoretical).
@@ -92,8 +109,9 @@
 use chrono::NaiveDate;
 use sqlx::PgPool;
 
-use crate::data::leg_arrival::{EvidenceQuery, read_evidence_for};
+use crate::data::leg_arrival::{EvidenceQuery, LegReading, read_legs};
 use crate::data::leg_snapshot::{LegSnapshot, TrainFacts};
+use crate::data::leg_visit::LegVisit;
 use crate::data::stop_delay::{StopDelay, StopDelayTarget};
 
 /// Legs read per batch.
@@ -131,10 +149,35 @@ pub(crate) enum Decision {
     },
 }
 
+/// How long after a leg's own call is booked a report there, or a
+/// reinstatement, is waited for: an overnight train can reach it minutes after
+/// its service date is past.
+const LATE_REPORTS: chrono::Duration = chrono::Duration::hours(3);
+
+/// What is known of the leg's own call at its destination, on a train that
+/// calls twice at either end (`leg_visit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnCall {
+    /// The train did not make it.
+    pub missed: bool,
+    /// It was booked at least [`LATE_REPORTS`] ago.
+    pub reports_in: bool,
+}
+
+impl OwnCall {
+    fn new(visit: &LegVisit, now: chrono::DateTime<chrono::Utc>) -> Self {
+        Self {
+            missed: visit.missed,
+            reports_in: visit.due.is_none_or(|due| now >= due + LATE_REPORTS),
+        }
+    }
+}
+
 /// Whether a leg's train is over, and what to record if it is. `today` is
 /// London's service date; `delay` the public delay at the leg's
 /// destination (`None` when not known), which only counts when `arrived`:
-/// the evidence of arrival exists (`leg_arrival`'s rule).
+/// the evidence of arrival exists (`leg_arrival`'s rule). `own`: the leg's own
+/// call there, on a train that calls twice at either end.
 pub(crate) fn decide(
     service_date: NaiveDate,
     today: NaiveDate,
@@ -142,6 +185,7 @@ pub(crate) fn decide(
     status: Option<&str>,
     arrived: bool,
     delay: Option<StopDelay>,
+    own: Option<OwnCall>,
 ) -> Decision {
     // Matches `travel_order::train_arrived_sql`: two days on, every train
     // has arrived or never will.
@@ -156,12 +200,21 @@ pub(crate) fn decide(
             Decision::Wait
         };
     }
+    // What the day, or a report just after midnight, still brings may undo a
+    // cancellation, a missed call or a call with no report yet.
+    let over = service_date < today && own.is_none_or(|own| own.reports_in);
+    // Not known when the leg's own call simply has no report.
+    let cancelled = match own {
+        Some(own) if own.missed => Some(true),
+        Some(_) if !arrived => None,
+        _ => Some(false),
+    };
     let measured = delay
         .filter(|d| arrived && !d.provisional)
         .map(|d| d.minutes);
     match status {
         Some("cancelled") => {
-            if service_date < today {
+            if over {
                 Decision::Record {
                     delay_minutes: measured,
                     cancelled: Some(true),
@@ -174,13 +227,14 @@ pub(crate) fn decide(
             delay_minutes: measured,
             cancelled: Some(false),
         },
+        Some("completed") if cancelled != Some(false) && !over => Decision::Wait,
         Some("completed") => Decision::Record {
             delay_minutes: None,
-            cancelled: Some(false),
+            cancelled,
         },
         _ if stale => Decision::Record {
             delay_minutes: None,
-            cancelled: status.map(|_| false),
+            cancelled: status.and(cancelled),
         },
         _ => Decision::Wait,
     }
@@ -454,40 +508,35 @@ async fn record_batch(pool: &PgPool, legs: &[LegFacts], today: NaiveDate) -> any
             targets.push(target);
         }
     }
-    let mut delays: Vec<Option<StopDelay>> = vec![None; legs.len()];
-    let mut arrived = vec![false; legs.len()];
+    let mut readings = vec![LegReading::default(); legs.len()];
     if !targets.is_empty() {
         let queries: Vec<EvidenceQuery> = positions
             .iter()
             .zip(&targets)
             .map(|(index, target)| {
                 let leg = &legs[*index];
-                let origin = leg.origin_crs.as_ref().map(|crs| crs.trim().to_uppercase());
-                let boards_at_pin = match (&leg.origin_crs, &leg.pin_origin_crs) {
-                    (Some(origin), Some(pin)) => origin.trim().eq_ignore_ascii_case(pin.trim()),
-                    _ => false,
-                };
-                EvidenceQuery {
-                    trains_id: target.trains_id,
-                    destination: target.stop_crs.clone().unwrap_or_default(),
-                    origin,
-                    planned_departure: boards_at_pin
-                        .then_some(leg.pin_scheduled_departure)
-                        .flatten(),
-                }
+                EvidenceQuery::for_pin(
+                    Some(leg.id),
+                    target.trains_id,
+                    target.stop_crs.as_deref().unwrap_or_default(),
+                    leg.origin_crs.as_deref(),
+                    leg.pin_origin_crs.as_deref(),
+                    leg.pin_scheduled_departure,
+                )
             })
             .collect();
-        let evidence = read_evidence_for(pool, &queries).await?;
-        let found = crate::data::stop_delay::stop_delays(pool, &targets).await?;
-        for (position, (index, delay)) in positions.into_iter().zip(found).enumerate() {
-            delays[index] = delay;
-            arrived[index] = evidence.contains_key(&position);
+        for (index, reading) in positions
+            .into_iter()
+            .zip(read_legs(pool, &queries, &targets).await?)
+        {
+            readings[index] = reading;
         }
     }
+    let now = chrono::Utc::now();
     let mut ids = Vec::new();
     let mut minutes = Vec::new();
     let mut cancelled = Vec::new();
-    for ((leg, delay), arrived) in legs.iter().zip(delays).zip(arrived) {
+    for (leg, reading) in legs.iter().zip(readings) {
         if let Decision::Record {
             delay_minutes,
             cancelled: was_cancelled,
@@ -496,8 +545,9 @@ async fn record_batch(pool: &PgPool, legs: &[LegFacts], today: NaiveDate) -> any
             today,
             leg.trains_id.is_some(),
             leg.status.as_deref(),
-            arrived,
-            delay,
+            reading.evidence.is_some(),
+            reading.delay,
+            reading.visit.map(|visit| OwnCall::new(&visit, now)),
         ) {
             ids.push(leg.id);
             minutes.push(delay_minutes);
@@ -557,6 +607,10 @@ mod tests {
 
     const TODAY: &str = "2026-11-06";
 
+    fn own(missed: bool, reports_in: bool) -> OwnCall {
+        OwnCall { missed, reports_in }
+    }
+
     #[test]
     fn a_train_that_reported_at_the_destination_is_recorded_at_once() {
         let today = d(TODAY);
@@ -567,7 +621,8 @@ mod tests {
                 true,
                 Some("en_route"),
                 true,
-                Some(measured(0))
+                Some(measured(0)),
+                None
             ),
             record(Some(0), Some(false)),
             "on time"
@@ -579,7 +634,8 @@ mod tests {
                 true,
                 Some("en_route"),
                 true,
-                Some(measured(17))
+                Some(measured(17)),
+                None
             ),
             record(Some(17), Some(false)),
             "15 or more minutes late"
@@ -598,7 +654,8 @@ mod tests {
                 true,
                 Some("en_route"),
                 false,
-                Some(measured(3))
+                Some(measured(3)),
+                None
             ),
             Decision::Wait,
             "a running train"
@@ -610,7 +667,8 @@ mod tests {
                 true,
                 Some("completed"),
                 false,
-                Some(measured(3))
+                Some(measured(3)),
+                None
             ),
             record(None, Some(false)),
             "a finished train: the arrival never came"
@@ -622,7 +680,8 @@ mod tests {
                 true,
                 Some("cancelled"),
                 false,
-                Some(measured(3))
+                Some(measured(3)),
+                None
             ),
             record(None, Some(true)),
             "cancelled before the destination"
@@ -634,11 +693,112 @@ mod tests {
                 true,
                 Some("en_route"),
                 false,
-                Some(measured(3))
+                Some(measured(3)),
+                None
             ),
             record(None, Some(false)),
             "stale"
         );
+    }
+
+    /// The train ran, but not to the leg's own call: cancelled as far as this
+    /// passenger goes, once the train is over.
+    #[test]
+    fn a_missed_call_is_recorded_as_cancelled_once_the_day_is_over() {
+        let today = d(TODAY);
+        let run = |date: NaiveDate, status| {
+            decide(
+                date,
+                today,
+                true,
+                Some(status),
+                false,
+                Some(forecast(3)),
+                Some(own(true, true)),
+            )
+        };
+        assert_eq!(run(today, "en_route"), Decision::Wait);
+        // Finished, but a late report or a correction can still come today.
+        assert_eq!(run(today, "completed"), Decision::Wait);
+        assert_eq!(run(d("2026-11-05"), "completed"), record(None, Some(true)));
+        assert_eq!(run(d("2026-11-04"), "en_route"), record(None, Some(true)));
+    }
+
+    /// The train finished with no report at the leg's own call: not saved at
+    /// once, and never as a train that got there.
+    #[test]
+    fn a_call_with_no_report_waits_and_is_recorded_as_not_known() {
+        let today = d(TODAY);
+        let run = |date: NaiveDate, status, arrived| {
+            decide(
+                date,
+                today,
+                true,
+                Some(status),
+                arrived,
+                Some(forecast(3)),
+                Some(own(false, true)),
+            )
+        };
+        assert_eq!(run(today, "completed", false), Decision::Wait);
+        assert_eq!(run(d("2026-11-05"), "completed", false), record(None, None));
+        assert_eq!(run(d("2026-11-04"), "en_route", false), record(None, None));
+        // A report there with no delay to measure is still an arrival.
+        assert_eq!(run(today, "completed", true), record(None, Some(false)));
+    }
+
+    /// Dated yesterday, booked to arrive at 00:30: its day is past before it
+    /// gets there.
+    #[test]
+    fn an_overnight_train_is_given_time_to_report_after_its_day_is_past() {
+        let today = d(TODAY);
+        let run = |status, missed, reports_in| {
+            decide(
+                d("2026-11-05"),
+                today,
+                true,
+                Some(status),
+                false,
+                None,
+                Some(own(missed, reports_in)),
+            )
+        };
+        for (status, missed, saved) in [
+            ("completed", true, Some(true)),
+            ("completed", false, None),
+            ("cancelled", false, Some(true)),
+        ] {
+            assert_eq!(run(status, missed, false), Decision::Wait, "{status}");
+            assert_eq!(run(status, missed, true), record(None, saved), "{status}");
+        }
+        // A delay measured there is saved at once.
+        assert_eq!(
+            decide(
+                d("2026-11-05"),
+                today,
+                true,
+                Some("en_route"),
+                true,
+                Some(measured(4)),
+                Some(own(false, false)),
+            ),
+            record(Some(4), Some(false))
+        );
+
+        let due: chrono::DateTime<chrono::Utc> = "2026-11-06T00:30:00Z".parse().unwrap();
+        let visit = LegVisit {
+            evidence: None,
+            delay: None,
+            reported_beyond: false,
+            missed: true,
+            due: Some(due),
+            ordinal: 0,
+            chosen: None,
+            boarding: None,
+        };
+        let at = |minutes| OwnCall::new(&visit, due + chrono::Duration::minutes(minutes));
+        assert_eq!(at(179), own(true, false));
+        assert_eq!(at(180), own(true, true));
     }
 
     #[test]
@@ -651,12 +811,21 @@ mod tests {
                 true,
                 Some("en_route"),
                 false,
-                Some(forecast(20))
+                Some(forecast(20)),
+                None
             ),
             Decision::Wait
         );
         assert_eq!(
-            decide(today, today, true, Some("awaiting_activation"), false, None),
+            decide(
+                today,
+                today,
+                true,
+                Some("awaiting_activation"),
+                false,
+                None,
+                None
+            ),
             Decision::Wait
         );
         assert_eq!(
@@ -666,7 +835,8 @@ mod tests {
                 true,
                 Some("en_route"),
                 false,
-                Some(forecast(4))
+                Some(forecast(4)),
+                None
             ),
             Decision::Wait,
             "yesterday's overnight train may still report"
@@ -685,7 +855,8 @@ mod tests {
                 true,
                 Some("completed"),
                 false,
-                Some(forecast(14))
+                Some(forecast(14)),
+                None
             ),
             record(None, Some(false))
         );
@@ -696,12 +867,13 @@ mod tests {
                 true,
                 Some("completed"),
                 true,
-                Some(measured(14))
+                Some(measured(14)),
+                None
             ),
             record(Some(14), Some(false))
         );
         assert_eq!(
-            decide(today, today, true, Some("completed"), false, None),
+            decide(today, today, true, Some("completed"), false, None, None),
             record(None, Some(false))
         );
     }
@@ -710,7 +882,7 @@ mod tests {
     fn a_cancellation_is_recorded_once_its_day_is_past() {
         let today = d(TODAY);
         assert_eq!(
-            decide(today, today, true, Some("cancelled"), false, None),
+            decide(today, today, true, Some("cancelled"), false, None, None),
             Decision::Wait,
             "it may yet be reinstated"
         );
@@ -721,7 +893,8 @@ mod tests {
                 true,
                 Some("cancelled"),
                 false,
-                Some(forecast(3))
+                Some(forecast(3)),
+                None
             ),
             record(None, Some(true))
         );
@@ -732,7 +905,8 @@ mod tests {
                 true,
                 Some("cancelled"),
                 true,
-                Some(measured(25))
+                Some(measured(25)),
+                None
             ),
             record(Some(25), Some(true)),
             "cancelled after the leg's destination"
@@ -750,13 +924,14 @@ mod tests {
                 true,
                 Some("en_route"),
                 false,
-                Some(forecast(12))
+                Some(forecast(12)),
+                None
             ),
             record(None, Some(false)),
             "a forecast is not a measurement"
         );
         assert_eq!(
-            decide(stale, today, true, None, false, None),
+            decide(stale, today, true, None, false, None, None),
             record(None, None),
             "a train never activated"
         );
@@ -842,12 +1017,12 @@ mod tests {
     fn a_leg_with_no_train_held_is_recorded_unknown_after_two_days() {
         let today = d(TODAY);
         assert_eq!(
-            decide(d("2026-11-05"), today, false, None, false, None),
+            decide(d("2026-11-05"), today, false, None, false, None, None),
             Decision::Wait,
             "it may still be matched"
         );
         assert_eq!(
-            decide(d("2026-11-04"), today, false, None, false, None),
+            decide(d("2026-11-04"), today, false, None, false, None, None),
             record(None, None),
             "never matched, or its data is gone"
         );

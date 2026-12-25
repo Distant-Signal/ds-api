@@ -2370,13 +2370,14 @@ const LEG_CANDIDATES_SQL: &str = r"
                    -- NOT `destination_arrival`, the arrival at the
                    -- schedule's TERMINUS, which for a York->Newcastle leg
                    -- on a London->Edinburgh service names a station the
-                   -- traveller never reaches. Two branches, mirroring the
-                   -- arrive_after/arrive_before filter below exactly: the
-                   -- leg's destination IS this schedule's terminus (a
-                   -- terminus has no departure row of its own, so the
-                   -- value lives on `main`), or it is an intermediate
-                   -- call, found by the same keys the EXISTS below uses.
-                   -- COALESCE onto `stop.scheduled` because
+                   -- traveller never reaches. It is the leg's call there
+                   -- (`own`): the first after boarding where passengers
+                   -- can get off, the one its arrival is later judged at
+                   -- (`data::leg_visit`), even when the train ends at that
+                   -- station too. Only a leg with no such call ends at the
+                   -- terminus, which has no departure row of its own, so
+                   -- its values are on `main`.
+                   -- `own.arrival` falls back to the departure because
                    -- `calling_point_arrival` is NULL by design for a
                    -- schedule's own true origin and for rows published
                    -- before that column existed: the booked DEPARTURE at
@@ -2386,112 +2387,65 @@ const LEG_CANDIDATES_SQL: &str = r"
                    -- `JourneyTimeline` already displays per stop. NULL
                    -- stays NULL when neither is known -- the caller
                    -- renders nothing rather than guessing.
-                   CASE WHEN main.destination_crs = $5 THEN main.destination_arrival
-                        ELSE (SELECT COALESCE(stop.calling_point_arrival, stop.scheduled)
-                              FROM schedule_destination_departures stop
-                              WHERE stop.service_date = $1
-                                AND stop.train_uid = main.train_uid
-                                AND stop.origin_crs = $5
-                                AND stop.can_alight IS NOT FALSE
-                                AND (stop.day_offset, stop.scheduled) > (main.day_offset, main.scheduled)
-                              ORDER BY stop.day_offset, stop.scheduled
-                              LIMIT 1)
+                   CASE WHEN own.scheduled IS NULL THEN main.destination_arrival
+                        ELSE own.arrival
                    END AS leg_destination_arrival,
-                   CASE WHEN main.destination_crs = $5 THEN main.destination_arrival_day_offset
-                        ELSE (SELECT stop.day_offset
-                              FROM schedule_destination_departures stop
-                              WHERE stop.service_date = $1
-                                AND stop.train_uid = main.train_uid
-                                AND stop.origin_crs = $5
-                                AND stop.can_alight IS NOT FALSE
-                                AND (stop.day_offset, stop.scheduled) > (main.day_offset, main.scheduled)
-                              ORDER BY stop.day_offset, stop.scheduled
-                              LIMIT 1)
-                   END AS leg_destination_arrival_day_offset,
+                   COALESCE(own.day_offset, main.destination_arrival_day_offset)
+                       AS leg_destination_arrival_day_offset,
                    -- The public (GBTT) times the traveller is shown: the
                    -- departure at the leg's origin, the terminus arrival,
-                   -- and the arrival at the leg's own destination (the same
-                   -- two branches as `leg_destination_arrival`; NULL when
-                   -- the call has no public arrival, e.g. a row published
-                   -- before the column).
+                   -- and the arrival at the leg's own destination (NULL
+                   -- when the call has no public arrival, e.g. a row
+                   -- published before the column).
                    main.public_departure, main.public_destination_arrival,
-                   CASE WHEN main.destination_crs = $5 THEN main.public_destination_arrival
-                        ELSE (SELECT stop.public_calling_point_arrival
-                              FROM schedule_destination_departures stop
-                              WHERE stop.service_date = $1
-                                AND stop.train_uid = main.train_uid
-                                AND stop.origin_crs = $5
-                                AND stop.can_alight IS NOT FALSE
-                                AND (stop.day_offset, stop.scheduled) > (main.day_offset, main.scheduled)
-                              ORDER BY stop.day_offset, stop.scheduled
-                              LIMIT 1)
+                   CASE WHEN own.scheduled IS NULL THEN main.public_destination_arrival
+                        ELSE own.public_calling_point_arrival
                    END AS leg_public_destination_arrival,
                    -- The CIF Train Identity, as `/public/trains/search`
                    -- rows carry it (`identity`).
                    main.headcode,
                    -- For the stop filters (DS-215): the train's day
                    -- offset at the leg's origin, and its departure from
-                   -- the leg's destination call (the same call as
-                   -- `leg_destination_arrival`; NULL at the terminus).
+                   -- the leg's destination call (NULL at the terminus).
                    main.day_offset,
-                   CASE WHEN main.destination_crs = $5 THEN NULL
-                        ELSE (SELECT stop.scheduled
-                              FROM schedule_destination_departures stop
-                              WHERE stop.service_date = $1
-                                AND stop.train_uid = main.train_uid
-                                AND stop.origin_crs = $5
-                                AND stop.can_alight IS NOT FALSE
-                                AND (stop.day_offset, stop.scheduled) > (main.day_offset, main.scheduled)
-                              ORDER BY stop.day_offset, stop.scheduled
-                              LIMIT 1)
-                   END AS stop_scheduled
+                   own.scheduled AS stop_scheduled
             FROM schedule_destination_departures main
+            LEFT JOIN LATERAL (
+                SELECT stop.day_offset, stop.scheduled,
+                       COALESCE(stop.calling_point_arrival, stop.scheduled) AS arrival,
+                       stop.public_calling_point_arrival
+                FROM schedule_destination_departures stop
+                WHERE stop.service_date = $1
+                  AND stop.train_uid = main.train_uid
+                  AND stop.origin_crs = $5
+                  -- The leg may END at a set-down-only call (published
+                  -- since 20261001170000), never at a pick-up-only one.
+                  AND stop.can_alight IS NOT FALSE
+                  -- Unconditional, unlike
+                  -- search_schedule_calling_point_departures'
+                  -- same-station-only ordering check -- a journey leg's
+                  -- destination must be reached AFTER its origin
+                  -- regardless of which two stations they are. See this
+                  -- function's own doc comment.
+                  AND (stop.day_offset, stop.scheduled) > (main.day_offset, main.scheduled)
+                ORDER BY stop.day_offset, stop.scheduled
+                LIMIT 1
+            ) own ON TRUE
             WHERE main.service_date = $1
               AND main.origin_crs = $2
               -- Boarding at a set-down-only call is never offered.
               AND main.can_board IS NOT FALSE
               AND ($3::time IS NULL OR main.day_offset >= 1 OR main.scheduled >= $3)
               AND ($4::time IS NULL OR (main.day_offset = 0 AND main.scheduled <= $4))
-              AND (
-                    main.destination_crs = $5
-                    OR EXISTS (
-                        SELECT 1
-                        FROM schedule_destination_departures stop
-                        WHERE stop.service_date = $1
-                          AND stop.train_uid = main.train_uid
-                          AND stop.origin_crs = $5
-                          -- The leg may END at a set-down-only call
-                          -- (published since 20261001170000), never at a
-                          -- pick-up-only one.
-                          AND stop.can_alight IS NOT FALSE
-                          -- Unconditional, unlike
-                          -- search_schedule_calling_point_departures'
-                          -- same-station-only ordering check -- a journey
-                          -- leg's destination must be reached AFTER its
-                          -- origin regardless of which two stations they
-                          -- are. See this function's own doc comment.
-                          AND (stop.day_offset, stop.scheduled) > (main.day_offset, main.scheduled)
-                    )
-              )
-              AND (
-                    ($6::time IS NULL AND $7::time IS NULL)
-                    OR (
-                        main.destination_crs = $5
-                        AND ($6::time IS NULL OR main.destination_arrival >= $6)
-                        AND ($7::time IS NULL OR main.destination_arrival <= $7)
-                    )
-                    OR EXISTS (
-                        SELECT 1
-                        FROM schedule_destination_departures stop
-                        WHERE stop.service_date = $1
-                          AND stop.train_uid = main.train_uid
-                          AND stop.origin_crs = $5
-                          AND stop.can_alight IS NOT FALSE
-                          AND (stop.day_offset, stop.scheduled) > (main.day_offset, main.scheduled)
-                          AND ($6::time IS NULL OR stop.calling_point_arrival >= $6)
-                          AND ($7::time IS NULL OR stop.calling_point_arrival <= $7)
-                    )
-              )
+              AND (own.scheduled IS NOT NULL OR main.destination_crs = $5)
+              -- The arrival bounds are on the leg's own call too, on
+              -- the same arrival the row shows.
+              AND ($6::time IS NULL
+                   OR CASE WHEN own.scheduled IS NULL THEN main.destination_arrival
+                           ELSE own.arrival END >= $6)
+              AND ($7::time IS NULL
+                   OR CASE WHEN own.scheduled IS NULL THEN main.destination_arrival
+                           ELSE own.arrival END <= $7)
               AND ($8::text[] IS NULL OR main.operator_atoc = ANY($8))
               -- The leg's Starts at and Terminates at (DS-215): the
               -- train's true origin and terminus, exactly.
@@ -8753,6 +8707,90 @@ LTSTAFFRD 1630         TF";
              requested window. Got: {uids:?}"
         );
 
+        delete_day(&pool, date).await;
+    }
+
+    /// A train that calls at the leg's destination and later ends there: the
+    /// leg's arrival is the first call after boarding, the one it is later
+    /// judged at (`data::leg_visit`), not the terminus.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p api \
+                search_journey_leg_candidates_ends_a_leg -- --ignored --test-threads=1`"]
+    async fn search_journey_leg_candidates_ends_a_leg_at_its_first_call_not_the_terminus() {
+        let time = |text: &str| text.parse::<chrono::NaiveTime>().unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2067, 2, 17).expect("valid fixture date");
+        // EUS 10:00, MKC 10:30, NMP 10:50, MKC 11:10 (ends).
+        let rows: Vec<ScheduleDestinationDeparturesRow> = [
+            ("EUS", "10:00:00", None),
+            ("MKC", "10:31:00", Some("10:30:00")),
+            ("NMP", "10:51:00", Some("10:50:00")),
+        ]
+        .into_iter()
+        .map(|(crs, departs, arrives)| ScheduleDestinationDeparturesRow {
+            service_date: date,
+            destination_crs: "MKC".to_string(),
+            scheduled: time(departs),
+            train_uid: "TWICE1".to_string(),
+            origin_crs: crs.to_string(),
+            true_origin_crs: Some("EUS".to_string()),
+            calling_point_arrival: arrives.map(time),
+            public_calling_point_arrival: arrives.map(time),
+            destination_arrival: Some(time("11:10:00")),
+            public_destination_arrival: Some(time("11:10:00")),
+            ..Default::default()
+        })
+        .collect();
+        let pool = test_pool().await;
+        delete_day(&pool, date).await;
+        upsert_schedule_destination_departures(&pool, &rows)
+            .await
+            .expect("seed rows");
+        let arrivals = async |from: &str, arrive_after: Option<&str>| -> Vec<String> {
+            search_journey_leg_candidates(
+                &pool,
+                from,
+                "MKC",
+                date,
+                None,
+                None,
+                arrive_after.map(time),
+                None,
+                None,
+                None,
+                50,
+            )
+            .await
+            .expect("search candidates")
+            .expect("service date is published")
+            .departures
+            .iter()
+            .map(|row| {
+                let public = &row["leg_public_destination_arrival"];
+                assert!(public.is_null() || *public == row["leg_destination_arrival"]);
+                row["leg_destination_arrival"].as_str().unwrap().to_string()
+            })
+            .collect()
+        };
+        assert_eq!(arrivals("EUS", None).await, ["10:30:00"]);
+        assert_eq!(arrivals("NMP", None).await, ["11:10:00"]);
+        // The arrival bounds are on that call too.
+        assert_eq!(arrivals("EUS", Some("11:00")).await, Vec::<String>::new());
+        assert_eq!(arrivals("NMP", Some("11:00")).await, ["11:10:00"]);
+
+        // A row published without an arrival shows its departure, and the
+        // bounds are on what it shows.
+        let mut rows = rows;
+        for row in &mut rows {
+            row.calling_point_arrival = None;
+            row.public_calling_point_arrival = None;
+        }
+        delete_day(&pool, date).await;
+        upsert_schedule_destination_departures(&pool, &rows)
+            .await
+            .expect("seed rows with no arrivals");
+        assert_eq!(arrivals("EUS", None).await, ["10:31:00"]);
+        assert_eq!(arrivals("EUS", Some("10:31")).await, ["10:31:00"]);
+        assert_eq!(arrivals("EUS", Some("10:32")).await, Vec::<String>::new());
         delete_day(&pool, date).await;
     }
 }
