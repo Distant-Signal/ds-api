@@ -41,6 +41,20 @@ boards:
 - `hasMore` is also `true` when only late trains were left out, so the rows not
   shown can be before the ones shown as well as after.
 
+## 2026-12-25: a National Rail incident that never ends has no `toDate`
+
+No shape change. An incident period whose end the National Rail feed gives as
+a date in the year 9999 now has `toDate: null` and `isNow: true`, as a period
+with no end already did. Before, that date was sent as it came. This is so
+wherever such a period is served: the incident reads and the `validityPeriods`
+of a line. A start in that year is always sent as 9999-01-01T00:00:00Z.
+
+This comes with `poller-incidents`, not with an api build:
+Distant-Signal/ds-pollers build
+`build.51777645336-42dc54f41f8a3b82fcd8df37af30b04eb188c5cd` or later
+(ds-pollers #54). The feed is not known to send such a date. DS-MCP: no change
+needed if it already reads `toDate: null` as no known end.
+
 ## 2026-12-25: a TfL status that never ends has no `toDate`
 
 No shape change. On a TfL line, a `validityPeriods` entry whose end TfL gives
