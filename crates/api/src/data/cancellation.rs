@@ -26,20 +26,43 @@ use std::collections::HashMap;
 
 use sqlx::PgPool;
 
+use crate::data::journey::JourneyStop;
+
 pub use ds_store::trains::cancellation::{
     Cancellation, CancellationKind, CancellationPlace, CancellationReason, CancellationStop,
     CancellationSummary, CancelledSection, ReasonSource, derive,
 };
 
-/// The [`CancellationSummary`] of each train in `trains` (`trains.id` and
-/// its current status), keyed by `trains.id`; a train with nothing
-/// cancelled is absent. Batched: one reasons read, then, only for the
-/// trains that may have a cancellation, one stored-calling-points read and
-/// one [`crate::data::journey::build_journey_stops_batch`].
+/// The [`CancellationSummary`] of each train in `trains`, as
+/// [`cancelled_runs`] reads them.
 pub async fn summaries_for_trains(
     pool: &PgPool,
     trains: &[(i64, Option<&str>)],
 ) -> anyhow::Result<HashMap<i64, CancellationSummary>> {
+    Ok(cancelled_runs(pool, trains)
+        .await?
+        .into_iter()
+        .map(|(id, run)| (id, CancellationSummary::from(&run.cancellation)))
+        .collect())
+}
+
+/// A train with part or all of its run cancelled.
+pub(crate) struct CancelledRun {
+    pub cancellation: Cancellation,
+    /// Its stops, with `cancelled` set on the calls it does not make; `None`
+    /// when they are not held.
+    pub stops: Option<Vec<JourneyStop>>,
+}
+
+/// The [`CancelledRun`] of each train in `trains` (`trains.id` and its
+/// current status), keyed by `trains.id`; a train with nothing cancelled is
+/// absent. Batched: one reasons read, then, only for the trains that may have
+/// a cancellation, one stored-calling-points read and one
+/// [`crate::data::journey::build_journey_stops_batch`].
+pub(crate) async fn cancelled_runs(
+    pool: &PgPool,
+    trains: &[(i64, Option<&str>)],
+) -> anyhow::Result<HashMap<i64, CancelledRun>> {
     let mut ids: Vec<i64> = trains.iter().map(|(id, _)| *id).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -88,7 +111,13 @@ pub async fn summaries_for_trains(
         });
         let status = status_of.get(id).copied().flatten();
         if let Some(cancellation) = derive(status, stored.get(id), stops.as_deref_mut()) {
-            out.insert(*id, CancellationSummary::from(&cancellation));
+            out.insert(
+                *id,
+                CancelledRun {
+                    cancellation,
+                    stops,
+                },
+            );
         }
     }
     Ok(out)

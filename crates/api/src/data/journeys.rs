@@ -3034,8 +3034,8 @@ pub(crate) async fn delete_journey_row_releasing_trains(
 /// `GET /Journeys/{id}` detail (`routes::journeys::JourneyDetailResponse`),
 /// mirroring `TrackedTrainListItem`'s own "list is lighter than detail"
 /// split. This surfaces a single leg's fields directly, not a nested array
-/// -- the "current leg" (the earliest leg that isn't already `completed`,
-/// or the journey's LAST leg if every leg is `completed`). A genuine
+/// -- the "current leg" (`data::current_leg`: the earliest leg that isn't
+/// over, or the journey's LAST leg if every leg is). A genuine
 /// multi-leg rollup (design doc §3's "worst status across legs" idiom) is a
 /// later phase's job.
 #[expect(
@@ -3201,7 +3201,10 @@ pub struct JourneyListItem {
     /// with no train picked, are over and have started. A train leg is over
     /// once its train is `completed` or has reached the leg's destination
     /// per `travel_order::train_arrived_sql`; an untracked leg once its
-    /// planned arrival has passed.
+    /// planned arrival has passed. A leg the traveller has arrived on
+    /// (`arrivedAtDestination` on `GET /Journeys/{id}`) has started and is
+    /// over, and is not cancelled, whatever its train did next (since
+    /// 2026-12-25).
     pub train_leg_count: i64,
     /// Whether the journey is over, by the same rule that splits the
     /// list's travel order (`travel_order`): the last leg has actually
@@ -3214,18 +3217,29 @@ pub struct JourneyListItem {
     /// so a client merging rows from another list (a train tracked on its
     /// own) can place them without re-deriving it. Additive, 2026-10-26.
     pub departs_at: Option<DateTime<Utc>>,
+    // This and the next two but one are counted after the list query
+    // (`LegCounts`).
+    #[sqlx(default)]
     pub cancelled_leg_count: i64,
     pub unmatched_leg_count: i64,
+    #[sqlx(default)]
     pub finished_leg_count: i64,
+    #[sqlx(default)]
     pub started_leg_count: i64,
     /// The delay at the journey's final arrival: the last train leg's
     /// public delay at its own destination. A journey is on time or late
     /// by this, not by an earlier leg. `None` when not known, when the
-    /// journey has no train leg, or when that train is cancelled.
+    /// journey has no train leg, or when that train was cancelled before the
+    /// traveller arrived on it (since 2026-12-25; before, whenever it was).
     #[sqlx(skip)]
     pub final_arrival_delay_minutes: Option<i32>,
     #[sqlx(skip)]
     pub final_arrival_delay_provisional: bool,
+    /// The last train leg, internal: the key to its judged arrival.
+    #[serde(skip_serializing)]
+    #[ts(skip)]
+    #[schemars(skip)]
+    pub final_leg_id: Option<i64>,
     /// The last train leg's train, date, destination, running delay and
     /// status, internal: what `final_arrival_delay_minutes` is read for.
     #[serde(skip_serializing)]
@@ -3303,6 +3317,22 @@ pub struct JourneyListItem {
     /// otherwise (`data::irish_trains`). Additive (2026-11-06).
     #[sqlx(skip)]
     pub irish_train: Option<crate::data::irish_trains::IrishTrain>,
+    /// Whether the row's leg has started and is over going by the train or
+    /// the clock alone, internal: inputs to the counts above.
+    #[serde(skip_serializing)]
+    #[ts(skip)]
+    #[schemars(skip)]
+    pub leg_started: bool,
+    #[serde(skip_serializing)]
+    #[ts(skip)]
+    #[schemars(skip)]
+    pub leg_finished: bool,
+    /// The row's leg, internal: what `data::current_leg` chooses by.
+    #[sqlx(flatten)]
+    #[serde(skip_serializing)]
+    #[ts(skip)]
+    #[schemars(skip)]
+    pub leg: crate::data::current_leg::LegFacts,
 }
 
 /// What `GET /Journeys/mine` lists besides the caller's own journeys.
@@ -3351,10 +3381,13 @@ impl crate::data::stop_delay::PublicDelayFields for FinalArrivalDelay {
     }
 }
 
-/// Fills each row's `final_arrival_delay_*` in one batched read.
+/// Fills each row's `final_arrival_delay_*` in one batched read. A cancelled
+/// train has none, unless `arrivals` says that the traveller had arrived on it
+/// first: then it is the delay they were judged to have arrived with.
 async fn apply_final_arrival_delays(
     pool: &PgPool,
     rows: &mut [JourneyListItem],
+    arrivals: &crate::data::current_leg::Arrivals,
 ) -> anyhow::Result<()> {
     let mut finals: Vec<FinalArrivalDelay> = rows
         .iter()
@@ -3376,11 +3409,18 @@ async fn apply_final_arrival_delays(
         .collect();
     crate::data::stop_delay::apply_public_delays(pool, &mut finals).await?;
     for (row, fin) in rows.iter_mut().zip(finals) {
+        let cancelled = row.final_status.as_deref() == Some("cancelled");
+        let arrival = row
+            .final_leg_id
+            .filter(|_| cancelled)
+            .and_then(|leg| arrivals.get(&leg))
+            .filter(|arrival| arrival.arrived);
+        let delay = arrival.map_or(fin.delay, |arrival| arrival.delay);
         (
             row.final_arrival_delay_minutes,
             _,
             row.final_arrival_delay_provisional,
-        ) = crate::data::stop_delay::split(fin.delay);
+        ) = crate::data::stop_delay::split(delay);
     }
     Ok(())
 }
@@ -3614,7 +3654,32 @@ pub(crate) fn travel_ranked_journeys_ctes(scope: &str, limit: &str) -> String {
     )
 }
 
-/// `list_journeys_for_user`'s query, built once: its order and cap come
+/// Whether leg `leg` is a matched train leg whose `trains` row was pruned
+/// (`leg_snapshot`), given its subscription `sub`: its recorded outcome then
+/// stands in for the live state.
+pub(crate) fn pruned_leg_sql(leg: &str, sub: &str) -> String {
+    format!(
+        "({leg}.kind = 'train' AND {sub}.id IS NOT NULL AND {sub}.trains_id IS NULL \
+          AND {sub}.resolution_status IN ('resolved', 'schedule_matched'))"
+    )
+}
+
+/// A leg's status: its train's live one (`state`, `train_current_state`),
+/// else the recorded outcome of a pruned train. The outcome is read from the
+/// leg's own `final_*` columns (the sweep and a restore both write them): the
+/// snapshot document's copy is not read, so no row detoasts it.
+pub(crate) fn leg_status_sql(leg: &str, sub: &str, state: &str) -> String {
+    let pruned = pruned_leg_sql(leg, sub);
+    format!(
+        "COALESCE({state}.status, (CASE WHEN {pruned} AND {leg}.final_recorded_at IS NOT NULL \
+              THEN CASE {leg}.final_train_cancelled WHEN TRUE THEN 'cancelled' \
+                                                    WHEN FALSE THEN 'completed' END END))"
+    )
+}
+
+/// `list_journeys_for_user`'s query, one row per leg
+/// ([`current_leg::pick`](crate::data::current_leg::pick) keeps the current
+/// one), built once: its order and cap come
 /// from [`travel_ranked_journeys_ctes`]. `$1` is the caller, `$2` the cap
 /// and `$3` the ids of the journeys shared with them that it lists too.
 static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -3623,23 +3688,16 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
     let r_destination = leg_crs_sql(LegEnd::Destination, "jl", "ts", "tr");
     let r_origin_place = leg_place_sql(LegEnd::Origin, "jl");
     let r_destination_place = leg_place_sql(LegEnd::Destination, "jl");
-    // A matched train leg whose `trains` row was pruned (`leg_snapshot`): its
-    // recorded outcome stands in for the live status, from the leg's own
-    // `final_*` columns (the sweep and a restore both write them; the
-    // snapshot document's copy of them is not read, so no row detoasts it).
-    let pruned = "(jl.kind = 'train' AND ts.id IS NOT NULL AND ts.trains_id IS NULL \
-                   AND ts.resolution_status IN ('resolved', 'schedule_matched'))";
+    let pruned = pruned_leg_sql("jl", "ts");
     let snap_delay = format!(
         "(CASE WHEN {pruned} AND jl.final_recorded_at IS NOT NULL \
               THEN jl.final_arrival_delay_minutes END)"
     );
-    let snap_status = format!(
-        "(CASE WHEN {pruned} AND jl.final_recorded_at IS NOT NULL \
-              THEN CASE jl.final_train_cancelled WHEN TRUE THEN 'cancelled' \
-                                                 WHEN FALSE THEN 'completed' END END)"
-    );
-    // The leg's status: the live one, else the recorded outcome.
-    let st = format!("COALESCE(cs.status, {snap_status})");
+    let st = leg_status_sql("jl", "ts", "cs");
+    let facts = crate::data::current_leg::leg_facts_sql();
+    let fact_columns = crate::data::current_leg::LEG_FACTS_COLUMNS
+        .map(|column| format!("rl.{column}"))
+        .join(", ");
     format!(
         "WITH {ranked}, \
          ranked_legs AS ( \
@@ -3664,22 +3722,19 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
                     FIRST_VALUE({r_destination}) OVER last_leg AS last_destination_crs, \
                     FIRST_VALUE({r_destination_place}) OVER last_leg AS last_destination_place, \
                     COUNT(*) FILTER (WHERE jl.kind = 'train') OVER journey AS train_leg_count, \
-                    COUNT(*) FILTER (WHERE jl.kind = 'train' AND {st} = 'cancelled') \
-                        OVER journey AS cancelled_leg_count, \
                     COUNT(*) FILTER (WHERE jl.kind = 'train' AND jl.train_subscription_id IS NULL) \
                         OVER journey AS unmatched_leg_count, \
-                    COUNT(*) FILTER (WHERE CASE WHEN jl.kind = 'untracked' \
-                                                THEN jl.planned_arrival <= now() \
-                                                WHEN ts.trains_id IS NULL \
-                                                THEN COALESCE({st} = 'completed', FALSE) \
-                                                ELSE cs.status = 'completed' \
-                                                     OR (cs.status IS DISTINCT FROM 'cancelled' \
-                                                         AND {leg_arrived}) \
-                                           END) OVER journey AS finished_leg_count, \
-                    COUNT(*) FILTER (WHERE CASE WHEN jl.kind = 'untracked' \
-                                                THEN jl.planned_departure <= now() \
-                                                ELSE {st} IN ('en_route', 'completed') \
-                                           END) OVER journey AS started_leg_count, \
+                    COALESCE(CASE WHEN jl.kind = 'untracked' THEN jl.planned_arrival <= now() \
+                                  WHEN ts.trains_id IS NULL THEN {st} = 'completed' \
+                                  ELSE cs.status = 'completed' \
+                                       OR (cs.status IS DISTINCT FROM 'cancelled' \
+                                           AND {leg_arrived}) \
+                             END, FALSE) AS leg_finished, \
+                    COALESCE(CASE WHEN jl.kind = 'untracked' THEN jl.planned_departure <= now() \
+                                  ELSE {st} IN ('en_route', 'completed') \
+                             END, FALSE) AS leg_started, \
+                    FIRST_VALUE(CASE WHEN jl.kind = 'train' THEN jl.id END) \
+                        OVER last_train AS final_leg_id, \
                     FIRST_VALUE(CASE WHEN jl.kind = 'train' THEN ts.trains_id END) \
                         OVER last_train AS final_trains_id, \
                     FIRST_VALUE(CASE WHEN jl.kind = 'train' THEN tr.train_uid END) \
@@ -3694,16 +3749,7 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
                         OVER last_train AS final_status, \
                     FIRST_VALUE(CASE WHEN jl.kind = 'train' THEN {snap_delay} END) \
                         OVER last_train AS final_snapshot_delay_minutes, \
-                    ROW_NUMBER() OVER ( \
-                        PARTITION BY jl.journey_id \
-                        ORDER BY ({st} IS DISTINCT FROM 'completed' \
-                                  AND NOT (jl.kind = 'untracked' \
-                                           AND jl.planned_arrival <= now())) DESC, \
-                                 CASE WHEN {st} = 'completed' \
-                                        OR (jl.kind = 'untracked' \
-                                            AND jl.planned_arrival <= now()) \
-                                      THEN -jl.leg_order ELSE jl.leg_order END ASC \
-                    ) AS rn \
+                    {facts} \
              FROM journey_legs jl \
              LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
              LEFT JOIN train_current_state cs ON cs.trains_id = ts.trains_id \
@@ -3727,14 +3773,13 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
                 rl.delay_minutes AS working_delay_minutes, rl.trains_id, rl.train_uid, \
                 rl.kind, rl.transit_mode, rl.line_name, rl.planned_departure, \
                 rl.planned_arrival, rl.timetable_on_row, \
-                rl.train_leg_count, rl.cancelled_leg_count, rl.unmatched_leg_count, \
-                rl.finished_leg_count, rl.started_leg_count, \
-                rl.final_trains_id, rl.final_train_uid, rl.final_service_date, \
+                rl.train_leg_count, rl.unmatched_leg_count, rl.leg_finished, rl.leg_started, \
+                rl.final_leg_id, rl.final_trains_id, rl.final_train_uid, rl.final_service_date, \
                 rl.final_destination_crs, rl.final_working_delay_minutes, rl.final_status, \
                 rl.final_snapshot_delay_minutes, rl.snapshot_delay_minutes, \
-                rl.snapshot_kept, rl.snapshot_at \
+                rl.snapshot_kept, rl.snapshot_at, {fact_columns} \
          FROM recent r \
-         JOIN ranked_legs rl ON rl.journey_id = r.id AND rl.rn = 1 \
+         JOIN ranked_legs rl ON rl.journey_id = r.id \
          LEFT JOIN stations so ON so.crs = UPPER(rl.origin_crs)::bpchar \
          LEFT JOIN stations sd ON sd.crs = UPPER(rl.destination_crs)::bpchar \
          LEFT JOIN stations sfo ON sfo.crs = UPPER(rl.first_origin_crs)::bpchar \
@@ -3751,15 +3796,43 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
     )
 });
 
+/// One leg's part in its journey's counts, going by its train or the clock.
+struct CountedLeg {
+    journey_id: i64,
+    leg_id: i64,
+    cancelled: bool,
+    finished: bool,
+    started: bool,
+}
+
+/// How many of a journey's legs are cancelled, over and started.
+#[derive(Default)]
+struct LegCounts {
+    cancelled: i64,
+    finished: i64,
+    started: i64,
+}
+
+impl LegCounts {
+    /// Counts `leg`. One the traveller has arrived on is over, and is not a
+    /// cancelled leg of theirs even if its train was cancelled beyond their
+    /// stop.
+    fn add(&mut self, leg: &CountedLeg, arrived: bool) {
+        self.cancelled += i64::from(leg.cancelled && !arrived);
+        self.finished += i64::from(leg.finished || arrived);
+        self.started += i64::from(leg.started || arrived);
+    }
+}
+
 /// Journeys in travel order (`travel_order`, DS-112): still to come or
 /// under way, soonest first departure first, then travelled, most recent
 /// first; capped at the same `train_tracking::MINE_LIST_LIMIT` `GET
 /// /Train/mine` uses -- `pub(crate)` on that constant already permits this
 /// cross-module read (see its own doc comment, which anticipates exactly
 /// this: "any list this list's own cap should agree with"). Each journey
-/// is shown with its "current leg" -- the earliest leg that isn't already
-/// `completed`, or the journey's LAST leg (highest `leg_order`) if every
-/// leg is `completed`.
+/// is shown with its "current leg" (`data::current_leg`): the earliest leg
+/// that isn't over, or the journey's LAST leg (highest `leg_order`) if every
+/// leg is. Neither the order nor the cap depends on which leg that is.
 ///
 /// The first leg's departure is an untracked leg's `planned_departure`, a
 /// train leg's timetabled departure from the leg's own origin, else its
@@ -3769,10 +3842,9 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
 /// planned arrival has passed; a train leg's per
 /// `travel_order::train_arrived_sql`: TRUST's reported arrival, else the
 /// timetable plus the live delay, else plus
-/// `TRAVEL_ARRIVAL_GRACE_MINUTES`), or every leg is finished (the rule
-/// `ranked_legs` uses for the current leg). Ordering by `created_at` instead kept the
-/// newest-saved journeys, so a trip saved weeks ahead could drop off
-/// behind a hundred since-travelled ones.
+/// `TRAVEL_ARRIVAL_GRACE_MINUTES`), or every leg is finished. Ordering
+/// by `created_at` instead kept the newest-saved journeys, so a trip saved
+/// weeks ahead could drop off behind a hundred since-travelled ones.
 ///
 /// **Order and cap first, then legs (DB2-18).** `keyed` reads each of the
 /// user's journeys' legs once (one index scan per journey; `HAVING` drops
@@ -3849,11 +3921,47 @@ pub(crate) async fn list_journeys_for_user_capped(
         .bind(&readable_ids)
         .fetch_all(pool)
         .await?;
-    let mut rows = rows;
-    crate::data::stop_delay::apply_public_delays(pool, &mut rows).await?;
-    apply_final_arrival_delays(pool, &mut rows).await?;
-    apply_leg_snapshots(&mut rows);
     let now = Utc::now();
+    let legs: Vec<CountedLeg> = rows
+        .iter()
+        .map(|row| CountedLeg {
+            journey_id: row.id,
+            leg_id: row.leg_id,
+            cancelled: row.leg.cancelled,
+            finished: row.leg_finished,
+            started: row.leg_started,
+        })
+        .collect();
+    // A journey of one leg has nothing to choose between, but whether the
+    // traveller got there decides if a cancelled train counts.
+    let (mut rows, arrivals) = crate::data::current_leg::pick(
+        pool,
+        rows,
+        now,
+        crate::data::current_leg::LeadIn::Shown,
+        |row| row.id,
+        |row| &row.leg,
+        |row| {
+            (row.leg_count > 1 || row.leg.cancelled)
+                .then(|| row.leg.input())
+                .flatten()
+        },
+    )
+    .await;
+    let mut counts: std::collections::HashMap<i64, LegCounts> = std::collections::HashMap::new();
+    for leg in &legs {
+        let arrived = arrivals.get(&leg.leg_id).is_some_and(|a| a.arrived);
+        counts.entry(leg.journey_id).or_default().add(leg, arrived);
+    }
+    for row in &mut rows {
+        let counted = counts.remove(&row.id).unwrap_or_default();
+        row.cancelled_leg_count = counted.cancelled;
+        row.finished_leg_count = counted.finished;
+        row.started_leg_count = counted.started;
+    }
+    crate::data::stop_delay::apply_public_delays(pool, &mut rows).await?;
+    apply_final_arrival_delays(pool, &mut rows, &arrivals).await?;
+    apply_leg_snapshots(&mut rows);
     crate::data::irish_trains::attach(pool, &mut rows, now).await;
     for row in &mut rows {
         if let (Some(departure), Some(arrival)) = (row.planned_departure, row.planned_arrival) {
@@ -6840,7 +6948,7 @@ mod db_tests {
     #[ignore = "requires a live database; see this plan's Global Constraints for the \
                 DATABASE_URL incantation, then run with `cargo test -p api \
                 list_journeys_for_user -- --ignored --test-threads=1`"]
-    async fn list_journeys_for_user_picks_the_earliest_non_completed_leg() {
+    async fn list_journeys_for_user_picks_the_earliest_leg_not_over() {
         let pool = connect().await;
         let _trains = crate::test_support::fixture_trains_cleanup(&pool).await;
         let user_id = "TEST-LIST-JOURNEYS-MULTI-LEG";
@@ -6939,7 +7047,7 @@ mod db_tests {
             .find(|j| j.id == journey_id)
             .expect("Our journey should be in the list");
 
-        // Verify that leg 2's data is shown (earliest non-completed leg)
+        // Leg 1's train has finished, so leg 2 is the current one.
         assert_eq!(our_journey.leg_id, leg_id_2, "Should show leg 2's ID");
         assert_eq!(
             our_journey.origin_crs.as_deref(),
@@ -7076,7 +7184,7 @@ mod db_tests {
     /// them can use [`JourneyLegRow`] to see `leg_order` (that struct
     /// deliberately omits it, same as every other read in this file), so
     /// they read it back directly the same way
-    /// `list_journeys_for_user_picks_the_earliest_non_completed_leg` above
+    /// `list_journeys_for_user_picks_the_earliest_leg_not_over` above
     /// already reads other raw columns not exposed by this file's own
     /// structs.
     async fn leg_order_of(pool: &PgPool, leg_id: i64) -> i32 {
@@ -8099,7 +8207,7 @@ mod db_tests {
 
         // Seed a `trains` row WITH real origin/destination set directly --
         // same raw-SQL fixture pattern
-        // `list_journeys_for_user_picks_the_earliest_non_completed_leg`
+        // `list_journeys_for_user_picks_the_earliest_leg_not_over`
         // already uses -- so `create_subscription_for_train`'s pin
         // read-back is non-`None` for both ends, and the destination end
         // (left un-overridden below) has a real pin value to fall back to.

@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 
+use crate::data::current_leg::{Arrivals, LeadIn, LegFacts};
 use crate::data::users;
 
 /// The three-tier role stored in `group_members.role` -- see the design
@@ -1805,12 +1806,9 @@ struct GroupJourneyRow {
     journey_public_id: String,
     custom_name: Option<String>,
     leg_count: i64,
-    // First-leg (lowest surviving `leg_order`, not necessarily `= 1` --
-    // see `list_group_journeys`'s own doc comment) identity + live status
-    // -- Judgment Call 2: a journey always has at least one leg (Phase 1's
-    // migration guarantees this, and `journeys::delete_leg` deletes the
-    // whole journey rather than leaving it leg-less), so this join can
-    // never come back NULL for a well-formed journey.
+    // The leg's identity and live status. A journey always has at least one
+    // leg (Phase 1's migration guarantees this, and `journeys::delete_leg`
+    // deletes the whole journey rather than leaving it leg-less).
     pin_origin_crs: Option<String>,
     pin_destination_crs: Option<String>,
     pin_origin_name: Option<String>,
@@ -1837,18 +1835,14 @@ struct GroupJourneyRow {
     snapshot_kept: bool,
     snapshot_at: Option<DateTime<Utc>>,
     snapshot_delay_minutes: Option<i32>,
-    leg_id: i64,
-    leg_service_date: chrono::NaiveDate,
-    sub_service_date: Option<chrono::NaiveDate>,
-    leg_origin_crs: Option<String>,
-    leg_destination_crs: Option<String>,
-    train_completed: bool,
+    #[sqlx(flatten)]
+    leg: LegFacts,
 }
 
 /// A shared journey's display shape for `GET /groups/{id}/journeys` --
-/// `GroupTrain`'s direct analogue, one level up. Carries the FIRST leg's
-/// identity/live-status fields (Judgment Call 2 in this feature's plan) so
-/// the group page can render something useful without duplicating a
+/// `GroupTrain`'s direct analogue, one level up. Carries the current leg's
+/// identity/live-status fields (`data::current_leg`) so the group page can
+/// render something useful without duplicating a
 /// worst-status-across-legs rollup that belongs to the journey's own
 /// detail page instead. `legCount` lets the row at least signal "there's
 /// more" for a multi-leg journey once Phase 2 ships.
@@ -1935,9 +1929,12 @@ pub struct GroupJourney {
     /// See `TrackedTrainState::first_report_expected_at`.
     pub first_report_expected_at: Option<DateTime<Utc>>,
     /// The summarised leg's kind: `train` or `untracked`. The row
-    /// summarises the journey's first train leg, else its first leg, so
-    /// `untracked` means the journey has no train legs. Additive
-    /// (2026-10-20).
+    /// summarises the journey's current leg (since 2026-12-25; before, its
+    /// first train leg, else its first leg): the earliest leg that isn't
+    /// over, else the last. A walk or a Tube ride before the first train is
+    /// left out, unlike on `GET /Journeys/mine`, so the row shows that train.
+    /// `untracked` is one after a train, or in a journey with no train leg.
+    /// Additive (2026-10-20).
     #[ts(as = "crate::ts_values::JourneyLegKind")]
     pub kind: String,
     /// The untracked leg's mode (`tube`, `walk`, ...); `None` on a train
@@ -1988,7 +1985,7 @@ pub struct GroupJourney {
     /// known; `null` before it, and for a leg recorded without one.
     pub arrived_at: Option<DateTime<Utc>>,
     /// The service date of the leg the row summarises (additive,
-    /// 2026-12-24): the journey's first train leg, else its first leg. For
+    /// 2026-12-24): the journey's current leg (see `kind`). For
     /// a leg with a train it is the date that train runs under, which for
     /// one running past midnight is the day it started. `serviceDate` is
     /// the journey's first leg's date, which can be earlier. An earlier
@@ -1999,7 +1996,7 @@ pub struct GroupJourney {
     /// `data::leg_arrival` judges the leg on.
     #[serde(skip_serializing)]
     #[ts(skip)]
-    pub leg: SummarisedLeg,
+    pub leg: LegFacts,
 }
 
 impl crate::data::stop_delay::PublicDelayFields for GroupJourney {
@@ -2027,14 +2024,6 @@ impl From<GroupJourneyRow> for GroupJourney {
             &row.group_id,
             &row.added_by,
         );
-        let leg = SummarisedLeg {
-            id: row.leg_id,
-            service_date: row.leg_service_date,
-            subscription_service_date: row.sub_service_date,
-            origin_crs: row.leg_origin_crs,
-            destination_crs: row.leg_destination_crs,
-            train_completed: row.train_completed,
-        };
         GroupJourney {
             journey_id: row.journey_id,
             journey_public_id: row.journey_public_id,
@@ -2081,8 +2070,8 @@ impl From<GroupJourneyRow> for GroupJourney {
             snapshot_delay_minutes: row.snapshot_delay_minutes,
             arrived_at_destination: false,
             arrived_at: None,
-            leg_service_date: leg.lookup_date(),
-            leg,
+            leg_service_date: row.leg.lookup_date(),
+            leg: row.leg,
         }
     }
 }
@@ -2280,48 +2269,12 @@ impl_train_states!(SharedTrain);
 impl_journey_states!(GroupJourney);
 impl_journey_states!(SharedJourney);
 
-/// The journey row's summarised leg, as `data::leg_arrival` judges it:
-/// the leg's own ends (`leg_crs_sql`: its own code, else the pin's, else
-/// the train's), not the subscription's pin.
-#[derive(Debug, Clone, Default)]
-pub struct SummarisedLeg {
-    pub id: i64,
-    pub service_date: chrono::NaiveDate,
-    pub subscription_service_date: Option<chrono::NaiveDate>,
-    pub origin_crs: Option<String>,
-    pub destination_crs: Option<String>,
-    /// The train's current status is `completed` (not the leg's recorded
-    /// outcome).
-    pub train_completed: bool,
-}
-
-impl SummarisedLeg {
-    /// The date the leg's train is looked up on: the subscription's, as the
-    /// journey page's tracked state has it, else the leg's own.
-    fn lookup_date(&self) -> chrono::NaiveDate {
-        self.subscription_service_date.unwrap_or(self.service_date)
-    }
-}
-
-/// The columns [`SummarisedLeg`] is read from, for the query's `jl` leg
-/// (and its `ts` subscription, `tr` train and `cs` state).
-fn summarised_leg_sql() -> String {
-    use crate::data::journeys::{LegEnd, leg_crs_sql};
-    let origin = leg_crs_sql(LegEnd::Origin, "jl", "ts", "tr");
-    let destination = leg_crs_sql(LegEnd::Destination, "jl", "ts", "tr");
-    format!(
-        "jl.id AS leg_id, jl.service_date AS leg_service_date, \
-         ts.service_date AS sub_service_date, {origin} AS leg_origin_crs, \
-         {destination} AS leg_destination_crs, \
-         COALESCE(cs.status = 'completed', FALSE) AS train_completed"
-    )
-}
-
 /// A journey row whose delay is judged at its summarised leg's own
 /// destination (`data::leg_arrival`), as the journey page judges each leg.
 trait HasLegArrival: crate::data::stop_delay::PublicDelayFields {
     /// The leg's judging input; `None` for an untracked or open leg.
     fn leg_input(&self) -> Option<crate::data::leg_arrival::LegInput>;
+    fn leg_facts(&self) -> &LegFacts;
     fn set_arrival(&mut self, arrived: bool, at: Option<DateTime<Utc>>);
 }
 
@@ -2332,19 +2285,15 @@ macro_rules! impl_leg_arrival {
                 if !self.has_train() {
                     return None;
                 }
+                // The Irish board's delay, where that is the train's state.
                 Some(crate::data::leg_arrival::LegInput {
-                    leg_id: self.leg.id,
-                    leg_service_date: self.leg.service_date,
-                    trains_id: self.trains_id,
-                    train_uid: self.train_uid.clone(),
-                    service_date: self.leg.lookup_date(),
-                    destination: self.leg.destination_crs.clone()?,
-                    origin: self.leg.origin_crs.clone(),
                     working_delay_minutes: self.working_delay_minutes,
-                    pin_origin_crs: self.pin_origin_crs.clone(),
-                    pin_scheduled_departure: self.pin_scheduled_departure,
-                    train_completed: self.leg.train_completed,
+                    ..self.leg.input()?
                 })
+            }
+
+            fn leg_facts(&self) -> &LegFacts {
+                &self.leg
             }
 
             fn set_arrival(&mut self, arrived: bool, at: Option<DateTime<Utc>>) {
@@ -2362,35 +2311,18 @@ impl_leg_arrival!(SharedJourney);
 /// own destination, and fills `arrivedAtDestination`/`arrivedAt`, by the
 /// rule the journey page serves (`leg_arrival::judge_legs`, the same code):
 /// the evidence of arrival, a trusted recorded outcome, else the forecast.
-/// Batched for the whole list (three reads, one row per distinct leg
-/// however many groups share it). A row the judgement does not cover (no
-/// destination, or a pruned train with nothing recorded) keeps the delay at
-/// the subscription's pin, as before.
-async fn apply_leg_arrivals<T: HasLegArrival>(pool: &PgPool, items: &mut [T]) -> Result<()> {
-    use std::collections::HashMap;
-    let mut slot_of_leg: HashMap<i64, usize> = HashMap::new();
-    let mut inputs: Vec<Option<crate::data::leg_arrival::LegInput>> = Vec::new();
-    let slots: Vec<Option<usize>> = items
-        .iter()
-        .map(|item| {
-            let input = item.leg_input()?;
-            Some(*slot_of_leg.entry(input.leg_id).or_insert_with(|| {
-                inputs.push(Some(input));
-                inputs.len() - 1
-            }))
-        })
-        .collect();
-    let arrivals = match crate::data::leg_arrival::judge_legs(pool, &inputs).await {
-        Ok(arrivals) => arrivals,
-        Err(err) => {
-            tracing::warn!(error = ?err, "could not read leg arrivals; serving the pin-based delay");
-            vec![crate::data::leg_arrival::LegArrival::default(); inputs.len()]
-        }
-    };
+/// `arrivals` is what [`pick_current_legs`] judged. A row the judgement does
+/// not cover (no destination, or a pruned train with nothing recorded) keeps
+/// the delay at the subscription's pin, as before.
+async fn apply_leg_arrivals<T: HasLegArrival>(
+    pool: &PgPool,
+    items: &mut [T],
+    arrivals: &Arrivals,
+) -> Result<()> {
     let mut fallback = Vec::new();
     let mut targets = Vec::new();
-    for (index, (item, slot)) in items.iter_mut().zip(slots).enumerate() {
-        match slot.map(|slot| arrivals[slot]) {
+    for (index, item) in items.iter_mut().enumerate() {
+        match item.leg_input().and_then(|leg| arrivals.get(&leg.leg_id)) {
             Some(arrival) if arrival.retargeted => {
                 item.set_public_delay(arrival.delay);
                 item.set_arrival(arrival.arrived, arrival.arrived_at);
@@ -2410,6 +2342,27 @@ async fn apply_leg_arrivals<T: HasLegArrival>(pool: &PgPool, items: &mut [T]) ->
         }
     }
     Ok(())
+}
+
+/// Keeps each journey's current leg (`data::current_leg`) of rows that hold
+/// every leg, `journey` naming a row's journey. A walk or a Tube ride before the
+/// first train is left out, so the row shows that train.
+async fn pick_current_legs<T: HasLegArrival, K: Eq + std::hash::Hash>(
+    pool: &PgPool,
+    rows: Vec<T>,
+    now: DateTime<Utc>,
+    journey: impl Fn(&T) -> K,
+) -> (Vec<T>, Arrivals) {
+    crate::data::current_leg::pick(
+        pool,
+        rows,
+        now,
+        LeadIn::Skipped,
+        journey,
+        T::leg_facts,
+        T::leg_input,
+    )
+    .await
 }
 
 /// `serviceMode` and `trackingPhase` for group and shared rows. Both
@@ -2488,14 +2441,10 @@ pub async fn list_group_trains(pool: &PgPool, group_id: &str) -> Result<Vec<Grou
 /// `snapshot_delay_minutes`, for the row's leg `jl` and subscription `ts`.
 /// Only status, delay and whether a copy exists reach a member: the same
 /// level of detail a live train gives them.
-fn pruned_leg_sql() -> (String, String) {
-    let pruned = "(jl.kind = 'train' AND ts.id IS NOT NULL AND ts.trains_id IS NULL \
-                   AND ts.resolution_status IN ('resolved', 'schedule_matched'))";
-    let status = format!(
-        "COALESCE(cs.status, (CASE WHEN {pruned} AND jl.final_recorded_at IS NOT NULL \
-              THEN CASE jl.final_train_cancelled WHEN TRUE THEN 'cancelled' \
-                                                 WHEN FALSE THEN 'completed' END END))"
-    );
+fn snapshot_leg_sql() -> (String, String) {
+    use crate::data::journeys::{leg_status_sql, pruned_leg_sql};
+    let pruned = pruned_leg_sql("jl", "ts");
+    let status = leg_status_sql("jl", "ts", "cs");
     let cols = format!(
         "(jl.final_snapshot IS NOT NULL) AS snapshot_kept, \
                 (CASE WHEN jl.final_snapshot IS NOT NULL THEN jl.final_snapshot_at END) \
@@ -2631,8 +2580,8 @@ fn first_last_legs_sql() -> String {
 /// [`crate::data::journeys::travel_ranked_journeys_ctes`] (DS-178).
 static LIST_GROUP_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let first_last_legs = first_last_legs_sql();
-    let (snap_status, snap_cols) = pruned_leg_sql();
-    let leg_cols = summarised_leg_sql();
+    let (snap_status, snap_cols) = snapshot_leg_sql();
+    let leg_cols = crate::data::current_leg::leg_facts_sql();
     let ranked = crate::data::journeys::travel_ranked_journeys_ctes(
         "j.id IN (SELECT gj0.journey_id FROM group_journeys gj0 WHERE gj0.group_id = $1)",
         "$2",
@@ -2660,8 +2609,6 @@ static LIST_GROUP_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLoc
          JOIN group_journeys gj ON gj.journey_id = r.id AND gj.group_id = $1 \
          JOIN journeys j ON j.id = gj.journey_id \
          JOIN journey_legs jl ON jl.journey_id = j.id \
-             AND jl.id = (SELECT jl3.id FROM journey_legs jl3 WHERE jl3.journey_id = j.id \
-                          ORDER BY (jl3.kind = 'train') DESC, jl3.leg_order LIMIT 1) \
          {first_last_legs} \
          JOIN users u ON u.id = gj.added_by \
          LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
@@ -2683,31 +2630,10 @@ static LIST_GROUP_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLoc
 /// "is the caller even a member," the same split [`list_group_trains`]
 /// already uses.
 ///
-/// The first-leg join and the `leg_count` subquery are this function's one
-/// real divergence from `list_group_trains` -- see `GroupJourney`'s own
-/// doc comment (Judgment Call 2 in this feature's plan) for why.
-///
-/// The row's leg is the first TRAIN leg, else the first leg (2026-10-20:
-/// an untracked Tube or walk leg has no train status for the group row to
-/// show, so a journey starting with one is summarised by its first train).
-///
-/// The first-leg join used to be `jl.leg_order = (SELECT MIN(...))`, NOT
-/// `jl.leg_order = 1` -- 2026-09 review finding (Medium): `leg_order`
-/// values are assigned once at leg-creation time and never renumbered
-/// (`journeys::delete_leg` deletes a leg outright, with no compensating
-/// `UPDATE` to the survivors' `leg_order`), so a journey whose original
-/// leg 1 was deleted has no row with `leg_order = 1` at all -- a plain
-/// `jl.leg_order = 1` INNER JOIN would then match zero rows and silently
-/// drop the whole journey from this listing, even though it is still
-/// directly readable and still has a first (now `leg_order = 2`, `3`, ...)
-/// leg. `MIN(leg_order)` is correct regardless of which specific leg(s)
-/// were ever deleted; renumbering `leg_order` on delete was the
-/// alternative fix considered and rejected here as the larger, riskier
-/// change for the same result -- `leg_order` is never shown to the
-/// frontend (only used for `ORDER BY` and this "first leg" join) and
-/// nothing else in this codebase assumes it starts at 1 or has no gaps
-/// (`owned_next_leg_order` already computes `MAX(leg_order) + 1`, gaps and
-/// all).
+/// The query returns every leg of each journey and the row kept is the
+/// current leg's (`data::current_leg`). `leg_order` can have gaps
+/// (`journeys::delete_leg` never renumbers), so nothing here may assume that
+/// a journey has a leg 1.
 pub async fn list_group_journeys(pool: &PgPool, group_id: &str) -> Result<Vec<GroupJourney>> {
     let rows: Vec<GroupJourneyRow> = sqlx::query_as(LIST_GROUP_JOURNEYS_SQL.as_str())
         .bind(group_id)
@@ -2719,7 +2645,8 @@ pub async fn list_group_journeys(pool: &PgPool, group_id: &str) -> Result<Vec<Gr
     // The Irish board state first, so the leg is judged on it as the page's
     // tracked state is.
     crate::data::irish_trains::attach(pool, &mut items, now).await;
-    apply_leg_arrivals(pool, &mut items).await?;
+    let (mut items, arrivals) = pick_current_legs(pool, items, now, |row| row.journey_id).await;
+    apply_leg_arrivals(pool, &mut items, &arrivals).await?;
     apply_leg_snapshots(&mut items);
     for item in &mut items {
         item.set_untracked_status_at(now);
@@ -3022,12 +2949,8 @@ struct SharedJourneyRow {
     snapshot_kept: bool,
     snapshot_at: Option<DateTime<Utc>>,
     snapshot_delay_minutes: Option<i32>,
-    leg_id: i64,
-    leg_service_date: chrono::NaiveDate,
-    sub_service_date: Option<chrono::NaiveDate>,
-    leg_origin_crs: Option<String>,
-    leg_destination_crs: Option<String>,
-    train_completed: bool,
+    #[sqlx(flatten)]
+    leg: LegFacts,
 }
 
 /// One journey shared into one group the CALLER is a member of --
@@ -3115,9 +3038,12 @@ pub struct SharedJourney {
     /// See `TrackedTrainState::first_report_expected_at`.
     pub first_report_expected_at: Option<DateTime<Utc>>,
     /// The summarised leg's kind: `train` or `untracked`. The row
-    /// summarises the journey's first train leg, else its first leg, so
-    /// `untracked` means the journey has no train legs. Additive
-    /// (2026-10-20).
+    /// summarises the journey's current leg (since 2026-12-25; before, its
+    /// first train leg, else its first leg): the earliest leg that isn't
+    /// over, else the last. A walk or a Tube ride before the first train is
+    /// left out, unlike on `GET /Journeys/mine`, so the row shows that train.
+    /// `untracked` is one after a train, or in a journey with no train leg.
+    /// Additive (2026-10-20).
     #[ts(as = "crate::ts_values::JourneyLegKind")]
     pub kind: String,
     /// The untracked leg's mode (`tube`, `walk`, ...); `None` on a train
@@ -3168,7 +3094,7 @@ pub struct SharedJourney {
     /// known; `null` before it, and for a leg recorded without one.
     pub arrived_at: Option<DateTime<Utc>>,
     /// The service date of the leg the row summarises (additive,
-    /// 2026-12-24): the journey's first train leg, else its first leg. For
+    /// 2026-12-24): the journey's current leg (see `kind`). For
     /// a leg with a train it is the date that train runs under, which for
     /// one running past midnight is the day it started. `serviceDate` is
     /// the journey's first leg's date, which can be earlier. An earlier
@@ -3179,7 +3105,7 @@ pub struct SharedJourney {
     /// `data::leg_arrival` judges the leg on.
     #[serde(skip_serializing)]
     #[ts(skip)]
-    pub leg: SummarisedLeg,
+    pub leg: LegFacts,
 }
 
 impl crate::data::stop_delay::PublicDelayFields for SharedJourney {
@@ -3207,14 +3133,6 @@ impl From<SharedJourneyRow> for SharedJourney {
             &row.group_id,
             &row.added_by,
         );
-        let leg = SummarisedLeg {
-            id: row.leg_id,
-            service_date: row.leg_service_date,
-            subscription_service_date: row.sub_service_date,
-            origin_crs: row.leg_origin_crs,
-            destination_crs: row.leg_destination_crs,
-            train_completed: row.train_completed,
-        };
         SharedJourney {
             group_id: row.group_id,
             group_name: row.group_name,
@@ -3263,8 +3181,8 @@ impl From<SharedJourneyRow> for SharedJourney {
             snapshot_delay_minutes: row.snapshot_delay_minutes,
             arrived_at_destination: false,
             arrived_at: None,
-            leg_service_date: leg.lookup_date(),
-            leg,
+            leg_service_date: row.leg.lookup_date(),
+            leg: row.leg,
         }
     }
 }
@@ -3353,8 +3271,8 @@ pub async fn shared_journey_groups(
 /// [`crate::data::journeys::travel_ranked_journeys_ctes`] (DS-178).
 static LIST_SHARED_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let first_last_legs = first_last_legs_sql();
-    let (snap_status, snap_cols) = pruned_leg_sql();
-    let leg_cols = summarised_leg_sql();
+    let (snap_status, snap_cols) = snapshot_leg_sql();
+    let leg_cols = crate::data::current_leg::leg_facts_sql();
     let ranked = crate::data::journeys::travel_ranked_journeys_ctes(
         &format!("j.user_id <> $1 AND j.id IN ({SHARED_WITH_USER_SQL})"),
         "$2",
@@ -3385,8 +3303,6 @@ static LIST_SHARED_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLo
          JOIN groups g ON g.id = gj.group_id \
          JOIN journeys j ON j.id = gj.journey_id \
          JOIN journey_legs jl ON jl.journey_id = j.id \
-             AND jl.id = (SELECT jl3.id FROM journey_legs jl3 WHERE jl3.journey_id = j.id \
-                          ORDER BY (jl3.kind = 'train') DESC, jl3.leg_order LIMIT 1) \
          {first_last_legs} \
          JOIN users u ON u.id = gj.added_by \
          LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
@@ -3411,10 +3327,7 @@ static LIST_SHARED_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLo
 /// applies here unchanged with `journeys`/`group_journeys` in place of
 /// `train_subscriptions`/`group_trains`.
 ///
-/// The first-leg join uses `MIN(leg_order)`, not `leg_order = 1` -- same
-/// 2026-09 review finding and reasoning as [`list_group_journeys`]'s own
-/// doc comment; this query is the second (and only other) place that
-/// assumption was made.
+/// The row kept is the current leg's, as in [`list_group_journeys`].
 pub async fn list_shared_journeys_for_user(
     pool: &PgPool,
     user_id: &str,
@@ -3429,7 +3342,11 @@ pub async fn list_shared_journeys_for_user(
     // The Irish board state first, so the leg is judged on it as the page's
     // tracked state is.
     crate::data::irish_trains::attach(pool, &mut items, now).await;
-    apply_leg_arrivals(pool, &mut items).await?;
+    let (mut items, arrivals) = pick_current_legs(pool, items, now, |row| {
+        (row.group_id.clone(), row.journey_id)
+    })
+    .await;
+    apply_leg_arrivals(pool, &mut items, &arrivals).await?;
     apply_leg_snapshots(&mut items);
     for item in &mut items {
         item.set_untracked_status_at(now);
@@ -6913,7 +6830,7 @@ mod db_tests {
                     .fetch_one(&pool)
                     .await
                     .unwrap();
-            // A walk before the train: the row still summarises the train.
+            // A walk before the train, already over: the row is about the train.
             sqlx::query(
                 "INSERT INTO journey_legs \
                     (journey_id, leg_order, service_date, match_mode, kind, transit_mode, \
@@ -8485,7 +8402,7 @@ mod group_train_wire_shape_tests {
             arrived_at_destination: false,
             arrived_at: None,
             leg_service_date: "2026-10-21".parse().unwrap(),
-            leg: SummarisedLeg::default(),
+            leg: LegFacts::default(),
             kind: "untracked".to_string(),
             transit_mode: Some("walk".to_string()),
             planned_departure: Some("2026-10-21T08:00:00Z".parse().unwrap()),
@@ -8696,7 +8613,7 @@ mod group_train_wire_shape_tests {
             arrived_at_destination: false,
             arrived_at: None,
             leg_service_date: journey.leg_service_date,
-            leg: SummarisedLeg::default(),
+            leg: LegFacts::default(),
             kind: "train".to_string(),
             transit_mode: None,
             planned_departure: None,

@@ -67,6 +67,63 @@ build `build.51734030868-841a5a2f95570ecbf4804a3a5e0378cfeab28be4` or later
 (ds-pollers #52). TfL is not known to send such a date. DS-MCP: no change
 needed if it already reads `toDate: null` as no known end.
 
+## 2026-12-25: a journey's row follows the traveller to the next leg (distant-signal#471)
+
+A change of meaning, no new fields. A list row shows a journey by one leg, and
+that leg now moves on when the traveller does.
+
+**The current leg** is the earliest leg that isn't over, else the last leg. A
+leg is over:
+
+- for a train, once the traveller has arrived at the leg's own destination
+  (`arrivedAtDestination` on `GET /Journeys/{id}`: a report or a recorded
+  outcome, never a forecast), even if the train runs on; with no such evidence,
+  once the train is `completed`, unless its call at that destination was
+  cancelled;
+- for an untracked leg, once its planned arrival has passed, as before.
+
+A leg whose train was cancelled before the traveller got there stays the current
+one until the plan is changed. So does a leg with no train picked.
+
+`GET /Journeys/mine` showed a train's leg until that train was `completed` at the
+end of its run. These fields are the current leg's, so they now change to the
+next leg earlier: `legId`, `legPublicId`, `originCrs`, `originName`,
+`destinationCrs`, `destinationName`, `serviceDate`, `matchMode`,
+`trainSubscriptionId`, `trainSubscriptionPublicId`, `resolutionStatus`, `status`,
+`delayMinutes`, `delayBasis`, `delayProvisional`, `trainDetail`, `snapshotAt`,
+`kind`, `transitMode`, `lineName`, `plannedDeparture`, `plannedArrival`,
+`untrackedStatus`, `trackingPhase`, `firstReportExpectedAt`, `cancellation` and
+`irishTrain`. A row whose `status` was `en_route` can turn to the next train's
+status, or to `null` on a walk. Don't read the row as "this train is still
+running". The first and last ends, `legCount`, `trainLegCount`,
+`unmatchedLegCount`, `travelled`, `departsAt` and the order of the list are
+unchanged.
+
+Three counts change for a leg that the traveller has arrived on and whose train
+is then cancelled beyond their stop. It worked, so it is now left out of
+`cancelledLegCount` and counted in `finishedLegCount` and `startedLegCount`.
+This holds for a journey of one leg too, though its row's own `status` is still
+the train's, `cancelled`. `finishedLegCount` still goes by the clock when no
+arrival is reported, so it can count a leg that is still the current one.
+
+`finalArrivalDelayMinutes` is no longer `null` when the last train was cancelled
+beyond the traveller's stop after they had arrived on it: it is the delay they
+arrived with, never provisional. It is still `null` when that train was cancelled
+before they arrived. The calendar feed's Delay Repay reminder goes by this delay
+for such a journey, and no longer calls its train cancelled.
+
+`GET /groups/{id}/journeys` and `GET /groups/shared-journeys` stayed on the
+journey's first train leg, whatever happened. They now show the current leg by
+the same rule, with one difference: a walk or a Tube ride before the first train
+is left out. While the traveller is still on it, `GET /Journeys/mine` shows it
+and the group lists already show the train. This changes `trainUid`, `status`,
+the delay and `pin*` fields, `resolutionStatus`, `serviceMode`, `liveTracking`,
+`trackingPhase`, `firstReportExpectedAt`, `irishTrain`, `trainDetail`,
+`snapshotAt`, `arrivedAtDestination`, `arrivedAt`, `legServiceDate` and `kind`
+with its planned times. `kind: "untracked"` no longer means that the journey has
+no train: it can be the walk between two, or after the last. `serviceDate` is
+still the journey's first leg's date.
+
 ## 2026-12-24: a leg remembers which call was picked (DS-987)
 
 For a train that calls twice at a leg's origin or destination. All additive.
@@ -7815,7 +7872,7 @@ means there:
 | `GET /Journeys/mine` | `[].delayMinutes` | the current leg's destination |
 | `GET /Journeys/{id}` (and its share-link twin) | each leg's tracked-train `delayMinutes` | the leg's own destination (2026-12-16; before, the subscription's pin destination) |
 | `GET /groups/{id}/trains`, `GET /groups/shared-trains` | `delayMinutes` | the sharer's pin destination |
-| `GET /groups/{id}/journeys`, `GET /groups/shared-journeys` | `delayMinutes` | the first train leg's own destination (2026-12-18, as the page; before, the first leg's pin destination) |
+| `GET /groups/{id}/journeys`, `GET /groups/shared-journeys` | `delayMinutes` | the current leg's own destination (2026-12-25; before, the first train leg's, and before 2026-12-18 the first leg's pin destination) |
 | `GET /Train/by-uid/{uid}/{date}` | `delayMinutes` | no stop of the user's own: the latest call the train reported at (an arrival or departure, never a pass); before any, TRUST's running delay with `delayBasis: "working"` |
 | `GET /public/lines/{id}/trains` | `liveStatus.delayMinutes` | as `by-uid` |
 

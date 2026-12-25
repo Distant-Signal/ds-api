@@ -1013,9 +1013,9 @@ export type GroupIdentityResponse = { id: string, name: string, };
 
 /**
  * A shared journey's display shape for `GET /groups/{id}/journeys` --
- * `GroupTrain`'s direct analogue, one level up. Carries the FIRST leg's
- * identity/live-status fields (Judgment Call 2 in this feature's plan) so
- * the group page can render something useful without duplicating a
+ * `GroupTrain`'s direct analogue, one level up. Carries the current leg's
+ * identity/live-status fields (`data::current_leg`) so the group page can
+ * render something useful without duplicating a
  * worst-status-across-legs rollup that belongs to the journey's own
  * detail page instead. `legCount` lets the row at least signal "there's
  * more" for a multi-leg journey once Phase 2 ships.
@@ -1078,9 +1078,12 @@ trackingPhase: TrackingPhase | null,
 firstReportExpectedAt: string | null, 
 /**
  * The summarised leg's kind: `train` or `untracked`. The row
- * summarises the journey's first train leg, else its first leg, so
- * `untracked` means the journey has no train legs. Additive
- * (2026-10-20).
+ * summarises the journey's current leg (since 2026-12-25; before, its
+ * first train leg, else its first leg): the earliest leg that isn't
+ * over, else the last. A walk or a Tube ride before the first train is
+ * left out, unlike on `GET /Journeys/mine`, so the row shows that train.
+ * `untracked` is one after a train, or in a journey with no train leg.
+ * Additive (2026-10-20).
  */
 kind: JourneyLegKind, 
 /**
@@ -1138,7 +1141,7 @@ arrivedAtDestination: boolean,
 arrivedAt: string | null, 
 /**
  * The service date of the leg the row summarises (additive,
- * 2026-12-24): the journey's first train leg, else its first leg. For
+ * 2026-12-24): the journey's current leg (see `kind`). For
  * a leg with a train it is the date that train runs under, which for
  * one running past midnight is the day it started. `serviceDate` is
  * the journey's first leg's date, which can be earlier. An earlier
@@ -1920,8 +1923,8 @@ export type JourneyLegKind = "train" | "untracked";
  * `GET /Journeys/{id}` detail (`routes::journeys::JourneyDetailResponse`),
  * mirroring `TrackedTrainListItem`'s own "list is lighter than detail"
  * split. This surfaces a single leg's fields directly, not a nested array
- * -- the "current leg" (the earliest leg that isn't already `completed`,
- * or the journey's LAST leg if every leg is `completed`). A genuine
+ * -- the "current leg" (`data::current_leg`: the earliest leg that isn't
+ * over, or the journey's LAST leg if every leg is). A genuine
  * multi-leg rollup (design doc §3's "worst status across legs" idiom) is a
  * later phase's job.
  */
@@ -2025,7 +2028,10 @@ trackingPhase: TrackingPhase | null, firstReportExpectedAt: string | null,
  * with no train picked, are over and have started. A train leg is over
  * once its train is `completed` or has reached the leg's destination
  * per `travel_order::train_arrived_sql`; an untracked leg once its
- * planned arrival has passed.
+ * planned arrival has passed. A leg the traveller has arrived on
+ * (`arrivedAtDestination` on `GET /Journeys/{id}`) has started and is
+ * over, and is not cancelled, whatever its train did next (since
+ * 2026-12-25).
  */
 trainLegCount: number, 
 /**
@@ -2047,7 +2053,8 @@ departsAt: string | null, cancelledLegCount: number, unmatchedLegCount: number, 
  * The delay at the journey's final arrival: the last train leg's
  * public delay at its own destination. A journey is on time or late
  * by this, not by an earlier leg. `None` when not known, when the
- * journey has no train leg, or when that train is cancelled.
+ * journey has no train leg, or when that train was cancelled before the
+ * traveller arrived on it (since 2026-12-25; before, whenever it was).
  */
 finalArrivalDelayMinutes: number | null, finalArrivalDelayProvisional: boolean, 
 /**
@@ -4840,9 +4847,12 @@ trackingPhase: TrackingPhase | null,
 firstReportExpectedAt: string | null, 
 /**
  * The summarised leg's kind: `train` or `untracked`. The row
- * summarises the journey's first train leg, else its first leg, so
- * `untracked` means the journey has no train legs. Additive
- * (2026-10-20).
+ * summarises the journey's current leg (since 2026-12-25; before, its
+ * first train leg, else its first leg): the earliest leg that isn't
+ * over, else the last. A walk or a Tube ride before the first train is
+ * left out, unlike on `GET /Journeys/mine`, so the row shows that train.
+ * `untracked` is one after a train, or in a journey with no train leg.
+ * Additive (2026-10-20).
  */
 kind: JourneyLegKind, 
 /**
@@ -4900,7 +4910,7 @@ arrivedAtDestination: boolean,
 arrivedAt: string | null, 
 /**
  * The service date of the leg the row summarises (additive,
- * 2026-12-24): the journey's first train leg, else its first leg. For
+ * 2026-12-24): the journey's current leg (see `kind`). For
  * a leg with a train it is the date that train runs under, which for
  * one running past midnight is the day it started. `serviceDate` is
  * the journey's first leg's date, which can be earlier. An earlier

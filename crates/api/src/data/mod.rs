@@ -12,6 +12,7 @@ pub mod corpus_comparison;
 pub mod corpus_crosswalk;
 pub mod crs_groups;
 pub mod crs_names;
+pub mod current_leg;
 pub mod custom_lines;
 pub mod day_overrides;
 pub mod db_health;
