@@ -1122,11 +1122,21 @@ mod tests {
         Duration::from_secs(hours * 3600)
     }
 
+    /// Held by each test that installs a snapshot: there is one per process, and
+    /// `cargo test` runs the tests in parallel.
+    fn installing() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ALONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// An installed snapshot past the max age is not current, so a graph
     /// built after the max age (before the prewarm refreshes the snapshot)
     /// reads Postgres instead of being cached as fresh from stale inputs.
     #[test]
     fn an_installed_snapshot_past_the_max_age_is_not_current() {
+        let _alone = installing();
         let marker = GraphMarker::default();
         let hour = Settings::with_max_age(hours(1));
         install(Installed {
@@ -1153,6 +1163,7 @@ mod tests {
     /// cache's 6 but inside the snapshot's default 24, 25 is not.
     #[test]
     fn the_snapshot_uses_its_own_max_age_not_the_graph_caches() {
+        let _alone = installing();
         assert_eq!(DEFAULT_MAX_AGE_SECS, 24 * 3600);
         let marker = GraphMarker::default();
         let default = Settings::with_max_age(Duration::from_secs(DEFAULT_MAX_AGE_SECS));
@@ -1311,6 +1322,7 @@ mod tests {
 
     #[test]
     fn the_rail_half_ages_from_when_it_was_read() {
+        let _alone = installing();
         let marker = GraphMarker::default();
         let settings = split_settings();
         let (mut snapshot, _) = railed(&marker, 30);
