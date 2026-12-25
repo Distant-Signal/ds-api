@@ -3,6 +3,22 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-25: the station board keeps room for upcoming trains (DS-1015)
+
+A change of meaning, no new fields. On `GET /public/stations/{crs}/board`, both
+boards:
+
+- Late trains (booked before now) take at most half of the rows asked for,
+  rounded up. Before, they came first and could fill the board. When there are
+  too few upcoming trains to fill the rest, late ones still do.
+- When not all of them fit, the late trains with the soonest `expected` are
+  kept, then "delayed, time unknown", then `overdue`, then cancelled ones and
+  ones with no live data. Rows are still in booked order.
+- With `limit=1` the row is a late train only when one has an `expected` time,
+  or when nothing is upcoming.
+- `hasMore` is also `true` when only late trains were left out, so the rows not
+  shown can be before the ones shown as well as after.
+
 ## 2026-12-25: a TfL status that never ends has no `toDate`
 
 No shape change. On a TfL line, a `validityPeriods` entry whose end TfL gives

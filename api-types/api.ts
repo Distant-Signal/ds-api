@@ -5079,9 +5079,10 @@ departures: Array<StationBoardDeparture>,
  */
 arrivals?: Array<StationBoardArrival>, 
 /**
- * More rows are still to come after the `limit` rows served, in the
- * window asked for (the board's rows after the last one shown). A
- * larger `limit` (at most 30) shows more of them; there is no cursor.
+ * More rows are on the board than the `limit` served, in the window
+ * asked for: upcoming ones after the last one shown, or late ones left
+ * out to make room for those. A larger `limit` (at most 30) shows more
+ * of them; there is no cursor.
  */
 hasMore: boolean, 
 /**
