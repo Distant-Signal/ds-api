@@ -1117,6 +1117,17 @@
               "null"
             ]
           },
+          "unconfirmedSkip": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LegSkipResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which of the leg's two stops only an early, unconfirmed report says\nthe train will not call at. Show it on the leg; it opens no break and\nsends nothing. Left out when neither, once confirmed (`legSkip` or a\nbreak then says so), and while the setting is off (the default)."
+          },
           "untrackedStatus": {
             "anyOf": [
               {

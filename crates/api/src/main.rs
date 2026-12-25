@@ -266,6 +266,10 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
         .env(data::recently_deleted::ENABLED_ENV, Some("false"))
         .env(api::auth::logout_everywhere::ENABLED_ENV, Some("false"))
         .env(data::station_board::ENABLED_ENV, Some("false"))
+        .env(
+            data::unconfirmed_skip::UNCONFIRMED_SKIP_ENABLED_ENV,
+            Some("false"),
+        )
         .env(api::numeric_ids::REJECT_NUMERIC_IDS_ENV, Some("false"))
         // `false` is `off`; the switch also takes `shadow` and `on` (DS-937).
         .env(data::trip_planning::STATION_GROUPS_ENV, Some("false"))
@@ -353,6 +357,11 @@ async fn server_main() -> anyhow::Result<()> {
     // API_TRIP_PLAN_TRANSIT_NETWORKS (default empty): an unknown network
     // fails startup. See `data::transit_planning`.
     data::transit_planning::check_switch_from_env()?;
+    tracing::info!(
+        enabled = data::unconfirmed_skip::init_from_env(),
+        "journey marks for stops only Darwin has cancelled ({})",
+        data::unconfirmed_skip::UNCONFIRMED_SKIP_ENABLED_ENV
+    );
     let recurrence = data::recurrence_pattern::init_from_env();
     tracing::info!(
         enabled = recurrence,
