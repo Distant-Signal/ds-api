@@ -636,6 +636,52 @@ async fn revisions_of(pool: &PgPool, journey: i64) -> (i64, Vec<(Option<String>,
     (count, booked)
 }
 
+/// A journey an older release made has no revision: a move writes revision 1
+/// from the moved legs, with nothing to undo.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_journey_with_no_revision_can_be_moved() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_journey(&router, &token).await;
+    let (status, preview) = call(
+        &router,
+        "GET",
+        &format!("/Journeys/{journey}/repeat?basis=current&date={DAY2}&time=08:20"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, preview["status"].as_str()),
+        (StatusCode::OK, Some("planned")),
+        "{preview}"
+    );
+    // Only now: the preview is planned from the revision.
+    sqlx::query("DELETE FROM journey_revisions WHERE journey_id = $1")
+        .bind(journey)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey}/move"),
+        &token,
+        Some(json!({"legs": request_legs(&preview["choice"])})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revisionNo"], 1, "{body}");
+    assert!(body["undoRevisionNo"].is_null(), "{body}");
+    let (revisions, booked) = revisions_of(&pool, journey).await;
+    assert_eq!(revisions, 1);
+    let dates: Vec<NaiveDate> = booked.into_iter().map(|(_, date)| date).collect();
+    assert_eq!(dates, [day(DAY2); 4]);
+}
+
 #[tokio::test]
 #[ignore = "requires a live database: DATABASE_URL"]
 #[expect(clippy::too_many_lines, reason = "one scenario: move, then move again")]

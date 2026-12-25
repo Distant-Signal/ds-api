@@ -568,7 +568,9 @@ async fn supersede(
 /// transaction after changing `journey_legs` (§4.3), with the journey row
 /// locked (it takes the lock itself if not):
 ///
-/// - no revision yet: writes revision 1, the booked plan;
+/// - no revision yet: writes revision 1, the booked plan. An edit calls
+///   [`ensure_booked`] before it changes a leg, so that this is only for a
+///   new journey and never the plan after the edit;
 /// - still planning ([`still_planning`]): refreshes revision 1;
 /// - otherwise: appends a `user_choice` revision, unless the plan is
 ///   unchanged since the latest one.

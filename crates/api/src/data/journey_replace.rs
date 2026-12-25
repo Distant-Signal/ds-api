@@ -245,6 +245,10 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
         return Ok(Replaced::AtCap);
     }
 
+    // A journey an older release made may have no revision: its plan is kept
+    // as revision 1 first, whose booked times also say whether it has started.
+    journey_revisions::ensure_booked(&mut tx, journey_id).await?;
+
     // Still being planned (no break, not started, not a missed train): this
     // is a planning edit and refreshes revision 1. Otherwise record the
     // plan as it stands first, so the revision this writes supersedes it. A
@@ -366,12 +370,11 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
         journeys::release_leg_subscription(&mut tx, user_id, old, move_to, true).await?;
     }
 
-    let previous_no: Option<(i32,)> =
-        sqlx::query_as("SELECT MAX(revision_no) FROM journey_revisions WHERE journey_id = $1")
+    let previous_no: i32 =
+        sqlx::query_scalar("SELECT MAX(revision_no) FROM journey_revisions WHERE journey_id = $1")
             .bind(journey_id)
-            .fetch_optional(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
-    let previous_no = previous_no.map(|(no,)| no);
     let (revision_id, revision_no) = if let Some(position) = trigger_position {
         let id = journey_revisions::append_revision(
             &mut tx,
@@ -415,7 +418,7 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
         revision_no,
         new_leg_public_ids: crate::data::public_id::lookup_all(&leg_public_ids, &new_leg_ids),
         new_leg_ids,
-        undo_revision_no: revision_id.and(previous_no),
+        undo_revision_no: revision_id.map(|_| previous_no),
     };
     if let Some((key, _)) = idempotency {
         let mut stored = serde_json::to_value(&response)?;

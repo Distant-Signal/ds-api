@@ -641,6 +641,87 @@ async fn accepting_a_suggestion_saves_the_users_pick_which_the_sweep_never_repla
     );
 }
 
+/// Takes a journey's revisions away, as for one an older release made.
+async fn delete_revisions(pool: &PgPool, journey: i64) {
+    sqlx::query("DELETE FROM journey_revisions WHERE journey_id = $1")
+        .bind(journey)
+        .execute(pool)
+        .await
+        .expect("delete revisions");
+}
+
+/// The trains of each revision, in order: `(revision_no, train UID)`.
+async fn revisions_of(pool: &PgPool, journey: i64) -> Vec<(i32, Option<String>)> {
+    sqlx::query_as(
+        "SELECT r.revision_no, l.train_uid FROM journey_revisions r \
+         JOIN journey_revision_legs l ON l.revision_id = r.id \
+         WHERE r.journey_id = $1 ORDER BY r.revision_no, l.position",
+    )
+    .bind(journey)
+    .fetch_all(pool)
+    .await
+    .expect("read revisions")
+}
+
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn auto_mode_commits_a_journey_with_no_revision() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, DATE).await;
+    seed_user(&pool).await;
+    let date = day(DATE);
+    let usual = ("RG0002", "08:12", "SW");
+    let journey = occurrence(&pool, "auto", "depart_after", "07:45", usual, date).await;
+    delete_revisions(&pool, journey).await;
+
+    let swept = run_sweep(&app(&pool), &config(), evening_before(date))
+        .await
+        .expect("sweep");
+    assert_eq!(swept.committed, 1, "{swept:?}");
+    assert_eq!(
+        revisions_of(&pool, journey).await,
+        [(1, Some("RG0002".to_string()))]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_suggestion_is_accepted_on_a_journey_with_no_revision() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, DATE).await;
+    let token = seed_user(&pool).await;
+    let date = day(DATE);
+    let evening = evening_before(date);
+    let _now = crate::routes::pin_london_now_for_tests(evening);
+    let usual = ("RG0002", "08:12", "SW");
+    let journey = occurrence(&pool, "manual", "depart_after", "07:45", usual, date).await;
+    run_sweep(&app(&pool), &config(), evening)
+        .await
+        .expect("sweep");
+    let router = router(pool.clone());
+    let uri = format!("/Journeys/{journey}");
+    let (_, detail) = call(&router, "GET", &uri, &token, None).await;
+    let planned_at = detail["regularPlan"]["plannedAt"].clone();
+    delete_revisions(&pool, journey).await;
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey}/regular-plan/accept"),
+        &token,
+        Some(serde_json::json!({"index": 1, "plannedAt": planned_at})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revisionNo"], 1, "{body}");
+    assert_eq!(
+        revisions_of(&pool, journey).await,
+        [(1, Some("RG0001".to_string()))]
+    );
+}
+
 /// The sweep's planning slot is its own: with the break sweep's slot and
 /// every user's held, it still plans.
 #[tokio::test]

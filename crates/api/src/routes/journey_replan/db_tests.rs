@@ -684,6 +684,98 @@ async fn choosing_another_train_before_travel_updates_the_booked_plan() {
     assert_eq!(date().to_string(), DATE);
 }
 
+/// A journey an older release made has no revision: choosing another train
+/// before travel writes revision 1.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_leg_of_a_journey_with_no_revision_can_be_replaced() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, leg_id) = create_journey(&router, &token).await;
+    exec(
+        &pool,
+        &format!("DELETE FROM journey_revisions WHERE journey_id = {journey_id}"),
+    )
+    .await;
+
+    let (status, replaced) = call(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey_id}/legs/{leg_id}/replace"),
+        Some(&token),
+        Some(replace_body("choice", "RP0003")),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["revisionNo"], 1, "{replaced}");
+    assert!(replaced["undoRevisionNo"].is_null(), "{replaced}");
+    let (_, history) = call(
+        &router,
+        "GET",
+        &format!("/Journeys/{journey_id}/revisions"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    let revisions = history["revisions"].as_array().expect("revisions");
+    assert_eq!(revisions.len(), 1, "{history}");
+    assert_eq!(revisions[0]["legs"][0]["trainUid"], "RP0003", "{history}");
+}
+
+/// The same journey once its train has left: it is no longer being planned,
+/// so its plan is kept as revision 1 and the new train is revision 2.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn replacing_a_leg_of_a_started_journey_with_no_revision_keeps_the_booked_plan() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, leg_id) = create_journey(&router, &token).await;
+    exec(
+        &pool,
+        &format!("DELETE FROM journey_revisions WHERE journey_id = {journey_id}"),
+    )
+    .await;
+
+    // RP0001 left at 10:00.
+    let _later = crate::routes::pin_london_now_for_tests(london_at(0, 10, 10));
+    let (status, replaced) = call(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey_id}/legs/{leg_id}/replace"),
+        Some(&token),
+        Some(replace_body("choice", "RP0003")),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["revisionNo"], 2, "{replaced}");
+    assert_eq!(replaced["undoRevisionNo"], 1, "{replaced}");
+    let (_, history) = call(
+        &router,
+        "GET",
+        &format!("/Journeys/{journey_id}/revisions"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    let revisions = history["revisions"].as_array().expect("revisions");
+    assert_eq!(revisions.len(), 2, "{history}");
+    assert_eq!(revisions[0]["legs"][0]["trainUid"], "RP0003", "{history}");
+    assert_eq!(revisions[1]["reason"], "booked", "{history}");
+    assert_eq!(revisions[1]["legs"][0]["trainUid"], "RP0001", "{history}");
+}
+
 /// Taking another train after "I missed this train" before the journey
 /// starts is still a missed train, not a planning edit: its own revision,
 /// with the booked train kept as missed and an Undo, and no break.

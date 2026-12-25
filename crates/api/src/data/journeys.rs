@@ -403,6 +403,8 @@ async fn set_booked_call(
 /// count. Before, both computed the same `leg_order` on the pool, and the
 /// loser hit `UNIQUE (journey_id, leg_order)` as a 500 (and the cap could
 /// be overshot). Callers must insert the leg on the same transaction.
+///
+/// A journey with no revision gets its first here, before the leg is added.
 async fn owned_next_leg_order(
     tx: &mut sqlx::PgConnection,
     journey_id: i64,
@@ -426,6 +428,7 @@ async fn owned_next_leg_order(
     if leg_count >= MAX_LEGS_PER_JOURNEY {
         return Ok(AddLegOutcome::AtCap);
     }
+    crate::data::journey_revisions::ensure_booked(&mut *tx, journey_id).await?;
     Ok(AddLegOutcome::Added(next_leg_order))
 }
 
@@ -480,17 +483,22 @@ async fn owned_leg_order_at(
 
 /// Locks journey `journey_id` (`FOR UPDATE`) if `user_id` owns it; a
 /// missing or someone else's journey locks nothing (the caller's own
-/// ownership check then reports it).
+/// ownership check then reports it). For a change to one of its legs, so a
+/// journey with no revision gets its first here, before that change.
 async fn lock_owned_journey(
     tx: &mut sqlx::PgConnection,
     journey_id: i64,
     user_id: &str,
 ) -> anyhow::Result<()> {
-    sqlx::query("SELECT id FROM journeys WHERE id = $1 AND user_id = $2 FOR UPDATE")
-        .bind(journey_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    let owned: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM journeys WHERE id = $1 AND user_id = $2 FOR UPDATE")
+            .bind(journey_id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if owned.is_some() {
+        crate::data::journey_revisions::ensure_booked(&mut *tx, journey_id).await?;
+    }
     Ok(())
 }
 
@@ -2828,6 +2836,7 @@ pub async fn delete_leg(
         )
         .await?;
     } else {
+        crate::data::journey_revisions::ensure_booked(&mut tx, journey_id).await?;
         sqlx::query("DELETE FROM journey_legs WHERE id = $1")
             .bind(leg_id)
             .execute(&mut *tx)
