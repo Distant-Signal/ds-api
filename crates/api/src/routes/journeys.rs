@@ -611,6 +611,19 @@ mod leg_candidate_json_tests {
         assert_eq!(json["legWorkingDestinationArrival"], "19:55");
     }
 
+    /// Booked to arrive at 23:59 and leave at 00:01, with a public arrival of
+    /// 00:00: the public time served is the next day's.
+    #[test]
+    fn a_public_arrival_rounded_up_to_midnight_is_the_next_day() {
+        let mut row = row();
+        row["leg_destination_arrival"] = json!("23:59:00");
+        row["leg_public_destination_arrival"] = json!("00:00:00");
+        let json =
+            serde_json::to_value(leg_candidate_json(&row, "YRK", "NCL", &HashMap::new())).unwrap();
+        assert_eq!(json["legDestinationArrival"], "00:00");
+        assert_eq!(json["legDestinationArrivalDayOffset"], 1);
+    }
+
     #[test]
     fn a_missing_leg_arrival_is_an_explicit_null_not_a_guess_from_the_terminus() {
         let mut row = row();

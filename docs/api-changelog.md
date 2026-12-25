@@ -3,6 +3,15 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-25: a candidate that waits over midnight arrives on its own day (DS-987)
+
+A fix, no new fields. On `GET /Journeys/{id}/legs/{legId}/candidates`,
+`legDestinationArrivalDayOffset` is now the arrival's day. A train that arrives
+at the leg's destination before midnight and leaves it after had the
+departure's day there, so its arrival read as a day late. A client that built
+`bookedArrival` from it had the pick refused with a `422`. Its `live` times and
+the terminus's `destinationArrivalDayOffset` are unchanged.
+
 ## 2026-12-25: a leg's stop with an unconfirmed cancellation
 
 `GET /Journeys/{id}` and the shared-journey read gain an optional
