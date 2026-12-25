@@ -1,0 +1,76 @@
+name: Compare api images
+
+# The answers of two api images to the same requests, at seven frozen moments
+# (scripts/compare-api-images.py). For a change that must not alter any
+# answer, such as the move from chrono to jiff.
+#
+# By hand, after such a change has merged and before its deploy request, which
+# links the run: `old` is main's image from just before the merge and `new` the
+# one from just after it, so that nothing else merged in between shows. The
+# digests are in the package's page and in each Containers run.
+#
+# On a pull request only when the comparison itself changes: it then compares
+# one image with itself, which must show no difference.
+
+on:
+  workflow_dispatch:
+    inputs:
+      old:
+        description: "The api image to compare with (ghcr.io/distant-signal/images/api:build...@sha256:...)."
+        type: string
+        required: true
+      new:
+        description: "The api image to check, by digest too. The same as `old` only tests the comparison."
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/compare-images.yml
+      - scripts/compare-api-images.py
+
+concurrency:
+  # A run started by hand never cancels, or waits for, another.
+  group: compare-images-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Same answers from both api images
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      # What a pull request compares with itself: any build of main whose
+      # answers have the statuses the script expects.
+      SAMPLE: ghcr.io/distant-signal/images/api:build.51658959141-1ea439e00a0ae0a3989577a44a80378d5d689dd7@sha256:471c4339884ffc1513f4a9143135ff1c0c016590985b2bb29820a99887cf4bd7
+      # Empty only on a pull request. The script refuses anything but an api
+      # image of ours by digest.
+      OLD: ${{ inputs.old }}
+      NEW: ${{ inputs.new }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout Distant-Signal/distant-signal (the e2e seed)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Distant-Signal/distant-signal
+          # Pinned: the requests name the seed's rows. Move it, and the
+          # requests if need be, when a newer seed is wanted.
+          ref: 5c97b601ab5dd3e880b8aeadecc720fe2fd7eefc
+          path: .distant-signal
+          sparse-checkout: frontend/e2e/fixtures
+          persist-credentials: false
+
+      - name: Compare
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
+            OLD="${SAMPLE}"
+            NEW="${SAMPLE}"
+          fi
+          python3 scripts/compare-api-images.py "${OLD}" "${NEW}" \
+            --seed .distant-signal/frontend/e2e/fixtures/seed.sql
