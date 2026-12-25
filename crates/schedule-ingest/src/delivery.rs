@@ -211,6 +211,11 @@ fn is_past_declared_size(err: &std::io::Error) -> bool {
             .contains("larger than its declared uncompressed size")
 }
 
+/// Whether `err` is a [`RejectedForNow`]: a restart checks the zip again.
+pub(crate) fn is_rejected_for_now(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<RejectedForNow>().is_some()
+}
+
 /// Whether `err` is a [`RejectedZip`] or [`RejectedForNow`] (permanent for
 /// these bytes) rather than an IO or transient failure worth retrying.
 pub(crate) fn is_rejected(err: &anyhow::Error) -> bool {
