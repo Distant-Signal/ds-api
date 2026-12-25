@@ -3,6 +3,18 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-25: a TfL status that never ends has no `toDate`
+
+No shape change. On a TfL line, a `validityPeriods` entry whose end TfL gives
+as a date in the year 9999 now has `toDate: null`, as an entry with no end
+already did. Before, that date was sent as it came. A start in that year is
+always sent as 9999-01-01T00:00:00Z.
+
+This comes with `poller-tfl`, not with an api build: Distant-Signal/ds-pollers
+build `build.51734030868-841a5a2f95570ecbf4804a3a5e0378cfeab28be4` or later
+(ds-pollers #52). TfL is not known to send such a date. DS-MCP: no change
+needed if it already reads `toDate: null` as no known end.
+
 ## 2026-12-24: a leg ends at one call on a train that calls twice (DS-987)
 
 A change of meaning, no new fields. On a train that calls twice at a leg's
