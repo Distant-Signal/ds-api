@@ -540,3 +540,76 @@ async fn the_backfill_writes_revision_one_once() {
     assert_eq!(revisions[0].actor, "system");
     assert_eq!(revisions[0].legs[0].booked_arrival, Some(london(11, 0)));
 }
+
+/// Every edit of a journey that has started and has no revision (an older
+/// release made it) keeps the plan it had as revision 1.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn an_edit_of_a_started_journey_with_no_revision_keeps_the_plan_it_had() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    let (one, two) = seed(&pool).await;
+    // Left long ago, so the journey has started.
+    let bus = |to: &str| journeys::UntrackedLeg {
+        transit_mode: "bus".to_string(),
+        origin_place: Some("Stop A".to_string()),
+        destination_place: Some(to.to_string()),
+        line_name: None,
+        planned_departure: "2026-01-05T09:00:00Z".parse().expect("time"),
+        planned_arrival: "2026-01-05T09:30:00Z".parse().expect("time"),
+        origin_stop_id: None,
+        destination_stop_id: None,
+        timetable: None,
+    };
+    for edit in ["change train", "add a leg", "edit a leg", "remove a leg"] {
+        let (journey_id, train_leg) = create(&pool, one).await;
+        let added =
+            journeys::add_untracked_leg_to_journey_at(&pool, journey_id, USER, &bus("B"), None)
+                .await
+                .expect("add the bus");
+        let journeys::AddLegOutcome::Added(bus_leg) = added else {
+            panic!("not added");
+        };
+        exec(
+            &pool,
+            &format!("DELETE FROM journey_revisions WHERE journey_id = {journey_id}"),
+        )
+        .await;
+
+        match edit {
+            "change train" => {
+                journeys::create_subscription_and_bind_leg(&pool, journey_id, train_leg, USER, two)
+                    .await
+                    .expect(edit)
+                    .expect("bound");
+            }
+            "add a leg" => {
+                journeys::add_untracked_leg_to_journey_at(&pool, journey_id, USER, &bus("C"), None)
+                    .await
+                    .expect(edit);
+            }
+            "edit a leg" => {
+                journeys::update_untracked_leg(&pool, journey_id, bus_leg, USER, &bus("C"))
+                    .await
+                    .expect(edit);
+            }
+            _ => {
+                let journey_gone = journeys::delete_leg(&pool, journey_id, bus_leg, USER)
+                    .await
+                    .expect(edit);
+                assert_eq!(journey_gone, Some(false));
+            }
+        }
+
+        let revisions = list_revisions(&pool, journey_id).await.expect("list");
+        assert_eq!(revisions.len(), 2, "{edit}: {revisions:?}");
+        let booked = &revisions[1];
+        assert_eq!((booked.revision_no, booked.reason.as_str()), (1, "booked"));
+        let plan: Vec<_> = booked
+            .legs
+            .iter()
+            .map(|leg| (leg.train_uid.as_deref(), leg.destination_place.as_deref()))
+            .collect();
+        assert_eq!(plan, [(Some("RV0001"), None), (None, Some("B"))], "{edit}");
+    }
+}

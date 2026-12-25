@@ -1,0 +1,5 @@
+# The DB test passes (scripts/db-tests.py) run with cargo-nextest.
+[profile.default]
+# Stop a test that hangs, and print its output, instead of holding a CI job for
+# hours. The slowest test takes a few seconds.
+slow-timeout = { period = "60s", terminate-after = 2 }
