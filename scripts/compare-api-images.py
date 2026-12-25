@@ -336,6 +336,49 @@ VALUES ('fixture-owner', 'compare', 'Compare', '{journeys:read}',
 -- The booked plan the api records when it makes a journey, which the seed's lacks.
 INSERT INTO journey_revisions (journey_id, revision_no, reason, actor)
 VALUES (900203, 1, 'booked', 'owner');
+-- A board of its own: trains that should have left (`at` is in minutes from now
+-- and `late` in minutes from `at`), and what is not a train. Around midnight
+-- some are the day before's.
+INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence)
+VALUES ('CMPLATE', 'ZLB', 'Lateborough', '00000', 0);
+CREATE TEMP TABLE late_board AS
+SELECT *, date_trunc('minute', (now() + at * interval '1 minute')
+                               AT TIME ZONE 'Europe/London') AS booked,
+       to_char((now() + (at + late) * interval '1 minute') AT TIME ZONE 'Europe/London',
+               'HH24:MI') AS forecast
+FROM (VALUES
+  ('CMPL01', -40, '1L01', 'train', 45, false, false),            -- late, still to go
+  ('CMPL02', -20, '1L02', 'train', 18, false, false),            -- late, overdue
+  ('CMPL03', -3, '1L03', 'train', 0, false, false),              -- on time, overdue
+  ('CMPL04', -50, '1L04', 'train', NULL, true, false),           -- late, time unknown
+  ('CMPL05', -30, '1L05', 'train', 35, false, true),             -- late, cancelled
+  ('CMPL06', 5, '0B00', 'replacement_bus', NULL, false, false),
+  ('CMPL07', 10, '0S00', 'ferry', NULL, false, false),
+  ('CMPL08', 15, '1L08', NULL, NULL, false, false),              -- mode not known
+  ('CMPL09', 20, '0B00', NULL, NULL, false, false)               -- a bus by headcode
+) AS t (uid, at, headcode, mode, late, unknown, cancelled);
+INSERT INTO schedule_destination_departures
+  (service_date, destination_crs, scheduled, train_uid, origin_crs, true_origin_crs,
+   day_offset, public_departure, operator_atoc, headcode)
+SELECT booked::date, 'ZBE', booked::time, uid, 'ZLB', 'ZLB', 0, booked::time, 'SW',
+       headcode
+FROM late_board;
+INSERT INTO schedule_calling_points_full
+  (service_date, uid, seq, tiploc, kind, booked_departure, public_departure, day_offset,
+   can_board, can_alight, platform)
+SELECT booked::date, uid, 1, 'CMPLATE', 'origin', booked::time, booked::time, 0, true,
+       false, '1'
+FROM late_board;
+INSERT INTO schedule_services (service_date, uid, mode, operator_atoc, stp)
+SELECT booked::date, uid, mode, 'SW', 'P' FROM late_board WHERE mode IS NOT NULL;
+INSERT INTO darwin_services (rid, uid, ssd, message_ts)
+SELECT booked::date || '-' || uid, uid, booked::date, now()
+FROM late_board WHERE at < 0;
+INSERT INTO darwin_calls
+  (rid, tiploc, wtd, ptd, ssd, is_cancelled, departure_et, departure_delayed)
+SELECT booked::date || '-' || uid, 'CMPLATE', to_char(booked, 'HH24:MI'),
+       to_char(booked, 'HH24:MI'), booked::date, cancelled, forecast, unknown
+FROM late_board WHERE at < 0;
 """
 
 
@@ -474,6 +517,8 @@ READS: Mapping[str, str] = {
     "/public/stations/ZBD/board?board=arrivals": "arrivals",
     # Over midnight.
     "/public/stations/ZBM/board": "departures",
+    # All nine of `late_board`: a board has eight rows unless asked for more.
+    "/public/stations/ZLB/board?limit=30": "departures.8",
     "/public/stations/KGX/sample-stats": "0",
     "/public/feeds/operators/CC": "<updated>",
     "/public/stations/ZRA/board?date={tomorrow}": "departures",
