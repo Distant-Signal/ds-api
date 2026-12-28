@@ -197,6 +197,10 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
             data::trip_planning_itinerary::DEFAULT_MAX_CHANGES_ENV,
             Some(&data::trip_planning_itinerary::DEFAULT_MAX_CHANGES.to_string()),
         )
+        .env(
+            data::trip_plan_slots::SLOTS_ENV,
+            Some(&data::trip_plan_slots::DEFAULT_SLOTS.to_string()),
+        )
         .env("TRIP_PLAN_GRAPH_CACHE_DATES", None)
         .env("TRIP_PLAN_GRAPH_CACHE_MAX_AGE_SECS", None)
         .env("TRIP_PLAN_GRAPH_PREWARM_INTERVAL_SECS", None)
@@ -644,6 +648,7 @@ async fn server_main() -> anyhow::Result<()> {
         api::usage_events::register();
         tokio::spawn(data::db_health::probe_loop(app.database.clone()));
     }
+    data::trip_plan_slots::start();
 
     // L4 (2026-09-26 review): api-layer Origin check on every
     // session-cookie-bearing mutation, so the no-body routes described in

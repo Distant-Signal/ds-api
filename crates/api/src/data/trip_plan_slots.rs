@@ -1,0 +1,234 @@
+//! How many trip plans run at once (`TRIP_PLAN_SLOTS`), and what they are.
+//!
+//! This is a per-process concurrency gate, NOT a per-IP rate limit
+//! (`crate::rate_limit`): it bounds how much of this box's CPU and memory
+//! planning can hold at any instant, and says nothing about how often any
+//! single caller may ask.
+//!
+//! A plain `tokio::sync::Semaphore` with `try_acquire`, rather than a tower
+//! layer: `tower::limit::ConcurrencyLimitLayer` QUEUES excess requests
+//! (unbounded, since axum awaits readiness through `oneshot`) instead of
+//! shedding them, which converts a CPU flood into a memory flood plus
+//! ever-growing latency. Shedding with a 503 is the honest behaviour for work
+//! this expensive: the caller learns immediately, and every other route --
+//! healthcheck included -- keeps its worker threads.
+//!
+//! **CPU.** A plan is one thread's work, so slots past the free cores make
+//! every plan slower instead of refusing some.
+//!
+//! **Memory.** A plan holds its date's graph until it ends, and with
+//! `acrossMidnight` the next date's too: about 44 MB each with Metrolink and
+//! `TfL`. Most plans share the cached ones (`routes::trips::GRAPH_CACHE`), so
+//! the worst case, every slot on two dates nobody else is on, is about 90 MB a
+//! slot. More slots don't mean more builds at once: the cache runs one at a
+//! time, unless it is off (`TRIP_PLAN_GRAPH_CACHE_DATES=0`), when every plan
+//! builds its own.
+
+use std::sync::LazyLock;
+
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+/// Plans at once: users' requests and the graph prewarm. The background
+/// sweeps have a slot each of their own.
+pub const SLOTS_ENV: &str = "TRIP_PLAN_SLOTS";
+/// Enough that ordinary interactive use never sees a 503 (a plan takes well
+/// under a second), small enough that the blocking pool keeps ample capacity
+/// for the PDF parser.
+pub const DEFAULT_SLOTS: usize = 4;
+/// More than any node here has cores for; a larger value is a mistake.
+const MAX_SLOTS: usize = 64;
+
+const SLOTS_METRIC: &str = "api_trip_plan_slots";
+const IN_USE_METRIC: &str = "api_trip_plan_slots_in_use";
+const BUSY_METRIC: &str = "api_trip_plan_busy_total";
+
+/// What a slot is for: the metrics' `mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// `/Trips/plan?results=fastest`.
+    Fastest,
+    /// `/Trips/plan?results=options`.
+    Options,
+    /// Another plan for a user's journey.
+    Journey,
+    /// The graph prewarm.
+    Prewarm,
+}
+
+impl Mode {
+    const ALL: [Self; 4] = [Self::Fastest, Self::Options, Self::Journey, Self::Prewarm];
+
+    /// The mode of a valid `?results=`.
+    pub fn of_results(results: &str) -> Self {
+        match results {
+            "options" => Self::Options,
+            _ => Self::Fastest,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Fastest => "fastest",
+            Self::Options => "options",
+            Self::Journey => "journey",
+            Self::Prewarm => "prewarm",
+        }
+    }
+}
+
+/// `raw` if it is a number from 1 to `most`, else `default` and a warning.
+fn slots(name: &str, raw: Option<&str>, default: usize, most: usize) -> usize {
+    let Some(raw) = raw else {
+        return default;
+    };
+    match raw.trim().parse() {
+        Ok(slots) if (1..=most).contains(&slots) => slots,
+        _ => {
+            tracing::warn!(
+                name,
+                raw,
+                default,
+                most,
+                "not a number of slots from 1 to the most allowed; using the default"
+            );
+            default
+        }
+    }
+}
+
+/// The slots in all.
+pub fn total() -> usize {
+    static TOTAL: LazyLock<usize> = LazyLock::new(|| {
+        let raw = std::env::var(SLOTS_ENV).ok();
+        slots(SLOTS_ENV, raw.as_deref(), DEFAULT_SLOTS, MAX_SLOTS)
+    });
+    *TOTAL
+}
+
+/// The slots themselves.
+pub fn pool() -> &'static Semaphore {
+    static POOL: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(total()));
+    &POOL
+}
+
+/// Counts a slot as in use until dropped.
+#[derive(Debug)]
+pub struct InUse(Mode);
+
+impl InUse {
+    pub fn new(mode: Mode) -> Self {
+        in_use(mode).increment(1.0);
+        Self(mode)
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        in_use(self.0).decrement(1.0);
+    }
+}
+
+fn in_use(mode: Mode) -> metrics::Gauge {
+    metrics::gauge!(ds_runtime::metrics::metric_name(IN_USE_METRIC), "mode" => mode.label())
+}
+
+fn busy(mode: Mode) -> metrics::Counter {
+    metrics::counter!(ds_runtime::metrics::metric_name(BUSY_METRIC), "mode" => mode.label())
+}
+
+/// A plan's slot, freed on drop: the permit it holds, of [`pool`] or of a
+/// background task's own semaphore.
+#[derive(Debug)]
+pub struct PlanSlot {
+    _permit: SemaphorePermit<'static>,
+    _in_use: Option<InUse>,
+}
+
+impl From<SemaphorePermit<'static>> for PlanSlot {
+    /// A background task's, which the metrics leave out.
+    fn from(permit: SemaphorePermit<'static>) -> Self {
+        Self {
+            _permit: permit,
+            _in_use: None,
+        }
+    }
+}
+
+/// One of [`pool`]'s slots for a user's request; `None`, and counted, when
+/// all are busy.
+pub fn try_take(mode: Mode) -> Option<PlanSlot> {
+    try_take_of(pool(), mode)
+}
+
+fn try_take_of(pool: &'static Semaphore, mode: Mode) -> Option<PlanSlot> {
+    let Ok(permit) = pool.try_acquire() else {
+        busy(mode).increment(1);
+        return None;
+    };
+    Some(PlanSlot {
+        _permit: permit,
+        _in_use: Some(InUse::new(mode)),
+    })
+}
+
+/// Logs the setting and registers the metrics, at 0. Call once the recorder
+/// is installed.
+pub fn start() {
+    tracing::info!(slots = total(), "trip plans at once ({SLOTS_ENV})");
+    #[expect(clippy::cast_precision_loss, reason = "at most 64")]
+    metrics::gauge!(ds_runtime::metrics::metric_name(SLOTS_METRIC)).set(total() as f64);
+    for mode in Mode::ALL {
+        in_use(mode).increment(0.0);
+        // The prewarm waits for its next turn instead: that isn't a refusal.
+        if mode != Mode::Prewarm {
+            busy(mode).increment(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_setting_out_of_range_falls_back_to_the_default() {
+        let total = |raw| slots(SLOTS_ENV, raw, DEFAULT_SLOTS, MAX_SLOTS);
+        assert_eq!(total(None), 4);
+        assert_eq!(total(Some("6")), 6);
+        assert_eq!(total(Some(" 1 ")), 1);
+        for bad in ["0", "", "-1", "six", "65", "99999999999999999999"] {
+            assert_eq!(total(Some(bad)), 4, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn slots_in_use_and_refusals_are_counted_by_mode() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let pool: &'static Semaphore = Box::leak(Box::new(Semaphore::new(2)));
+        metrics::with_local_recorder(&recorder, || {
+            let value = |name: &str, mode: &str| -> Option<String> {
+                let line = format!(
+                    "{}{{mode=\"{mode}\"}} ",
+                    ds_runtime::metrics::metric_name(name)
+                );
+                handle
+                    .render()
+                    .lines()
+                    .find_map(|l| l.strip_prefix(&line).map(str::to_string))
+            };
+            let first = try_take_of(pool, Mode::Options).expect("a free slot");
+            let second = try_take_of(pool, Mode::Fastest).expect("a free slot");
+            assert!(try_take_of(pool, Mode::Journey).is_none());
+            assert_eq!(value(IN_USE_METRIC, "options").as_deref(), Some("1"));
+            assert_eq!(value(IN_USE_METRIC, "fastest").as_deref(), Some("1"));
+            assert_eq!(value(BUSY_METRIC, "journey").as_deref(), Some("1"));
+            assert_eq!(value(IN_USE_METRIC, "journey"), None);
+            drop(first);
+            assert_eq!(value(IN_USE_METRIC, "options").as_deref(), Some("0"));
+            assert!(try_take_of(pool, Mode::Journey).is_some());
+            drop(second);
+            assert_eq!(pool.available_permits(), 2);
+        });
+    }
+}
