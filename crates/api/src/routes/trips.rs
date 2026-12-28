@@ -21,7 +21,7 @@ use crate::data::station_groups::{self, StationChoice};
 use crate::data::trip_planning_itinerary::LEGACY_DEFAULT_MAX_CHANGES;
 use crate::data::{
     operator_groups, planner_operators, planner_snapshot, tfl_access, transit_planning,
-    trip_plan_live, trip_planning, trip_planning_itinerary, tube_link_walks,
+    trip_plan_live, trip_plan_slots, trip_planning, trip_planning_itinerary, tube_link_walks,
 };
 
 /// Hard cap on `?waypoints=`, enforced before any database read (2026-09-25
@@ -119,28 +119,6 @@ static OPTIONS_SEARCH_SIZE_LIMIT: LazyLock<usize> = LazyLock::new(|| {
     env_or_default(OPTIONS_SEARCH_SIZE_ENV, DEFAULT_OPTIONS_SEARCH_SIZE)
         .clamp(MIN_OPTIONS_SEARCH_SIZE, MAX_OPTIONS_SEARCH_SIZE)
 });
-
-/// Global cap on trip plans being computed at once (2026-09-25 review, High
-/// 4c). This is a per-process concurrency gate, NOT a per-IP rate limit --
-/// stated plainly because the two are often conflated: it bounds how much of
-/// this box's CPU one endpoint can hold at any instant, and says nothing
-/// about how often any single caller may ask.
-///
-/// A plain `tokio::sync::Semaphore` with `try_acquire`, rather than a tower
-/// layer: `tower::limit::ConcurrencyLimitLayer` QUEUES excess requests
-/// (unbounded, since axum awaits readiness through `oneshot`) instead of
-/// shedding them, which converts a CPU flood into a memory flood plus
-/// ever-growing latency. The per-client limit is separate: `crate::rate_limit`
-/// keys this route on the frontend-set `X-Real-IP`. Shedding with a 503
-/// is the honest behaviour for work this expensive: the caller learns
-/// immediately, and every other route -- healthcheck included -- keeps its
-/// worker threads.
-///
-/// 4 permits: enough that ordinary interactive use never sees a 503 (a plan
-/// takes well under a second), small enough that the blocking pool retains
-/// ample capacity for the PDF parser and sqlx's own work.
-static PLAN_SLOTS: LazyLock<tokio::sync::Semaphore> =
-    LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
 /// How many service dates' graphs [`GRAPH_CACHE`] keeps; 0 disables it.
 /// `TRIP_PLAN_GRAPH_CACHE_DATES`, default 2. Each is about 27.5 MB for the
@@ -910,7 +888,7 @@ fn default_results() -> String {
 ///    unchanged, and `fastest` mode's single CSA scan doesn't depend on
 ///    `maxChanges`; with the live overlay, `options` re-plans at most once.)
 ///    Per-search memory is one label set per round and state.
-/// 3. [`PLAN_SLOTS`], held across the whole read-plus-compute body -- bounds
+/// 3. [`trip_plan_slots`], one held across the whole read-plus-compute body -- bounds
 ///    how many of these can be in flight at once, so the peak is a few
 ///    graphs' worth of memory and a few threads, not one per connection. The
 ///    permit is MOVED INTO the blocking task rather than held by this async
@@ -1119,15 +1097,7 @@ async fn plan_trip_request(
     // gave no `extraChangeMinutes` while the tight rules are on.
     let change_extra_minutes = change_extra_for_request(&app, headers, explicit_extra).await;
 
-    let Ok(permit) = PLAN_SLOTS.try_acquire() else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many trip plans are being computed right now; please retry in a moment"
-                .to_string(),
-        ));
-    };
-
-    let permit = Arc::new(permit);
+    let permit = request_slot(trip_plan_slots::Mode::of_results(&params.results))?;
     let marker = graph_marker(&app, &transit_networks).await?;
     let date = params.date;
     let Some(graph) = load_graph(&app, date, marker.clone()).await? else {
@@ -2941,9 +2911,9 @@ const GRAPH_PREWARM_IDLE: std::time::Duration = std::time::Duration::from_secs(1
 ///
 /// It stays inside the limits a request does: one build at a time (the
 /// cache's own build lock, shared with requests), and a build only while a
-/// planning slot is free ([`PLAN_SLOTS`], held for the build), so the
-/// memory bound of four concurrent plans is never exceeded and a busy
-/// process skips the tick instead of queueing. It never evicts a graph a
+/// planning slot is free ([`trip_plan_slots`], held for the build), so there
+/// are never more plans and builds than slots, however many those are, and a
+/// busy process skips the tick instead of queueing. It never evicts a graph a
 /// client used in the last 15 minutes (see
 /// [`trip_planning::GraphCache::prewarm_reason`]), and does nothing with
 /// the cache off (`TRIP_PLAN_GRAPH_CACHE_DATES=0`).
@@ -2963,8 +2933,14 @@ pub async fn prewarm_graphs(app: App, stop: impl Future<Output = ()> + Send) {
         loop {
             let today = super::london_today();
             let snapshot = planner_snapshot::enabled().then(planner_snapshot::Settings::from_env);
-            if let Err(err) =
-                prewarm_once(&GRAPH_CACHE, &app, today, &PLAN_SLOTS, snapshot.as_ref()).await
+            if let Err(err) = prewarm_once(
+                &GRAPH_CACHE,
+                &app,
+                today,
+                trip_plan_slots::pool(),
+                snapshot.as_ref(),
+            )
+            .await
             {
                 tracing::warn!(error = ?err, "trip-plan graph prewarm failed");
             }
@@ -3014,6 +2990,7 @@ async fn prewarm_once(
             tracing::debug!(%date, "every planning slot is busy; prewarm skipped");
             break;
         };
+        let _in_use = trip_plan_slots::InUse::new(trip_plan_slots::Mode::Prewarm);
         if let Some((_, trip_planning::CacheOutcome::Built(reason))) =
             load_graph_in(cache, app, date, marker.clone(), BuildTrigger::Prewarm).await?
         {
@@ -3235,7 +3212,20 @@ impl PlanRequest {
     }
 }
 
-type PlanPermit = Arc<tokio::sync::SemaphorePermit<'static>>;
+type PlanPermit = Arc<trip_plan_slots::PlanSlot>;
+
+/// A planning slot for a user's request, or its 503.
+fn request_slot(mode: trip_plan_slots::Mode) -> Result<PlanPermit, (StatusCode, String)> {
+    trip_plan_slots::try_take(mode)
+        .map(Arc::new)
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many trip plans are being computed right now; please retry in a moment"
+                    .to_string(),
+            )
+        })
+}
 
 /// One planning pass on the blocking pool, holding a clone of the permit.
 /// The outer `Err` is a 500 (the task panicked); the inner one a planning
@@ -3322,7 +3312,7 @@ fn shadow_station_groups(
         &crate::data::crs_groups::current(),
         settings,
         shadow::gate(),
-        &PLAN_SLOTS,
+        (trip_plan_slots::pool(), trip_plan_slots::total()),
     ));
 }
 
@@ -3333,8 +3323,8 @@ fn shadow_station_groups(
 /// `gate` bounds the comparisons at once. Its permit goes to the blocking
 /// closure of every search the task runs, so it is released only when the
 /// last of them returns, even after the comparison timed out. `slots` is the
-/// planner's slot pool (`PLAN_SLOTS`): only its free count is read, to skip
-/// while real requests are busy ([`shadow::MIN_FREE_PLAN_SLOTS`]); the
+/// planner's slot pool ([`trip_plan_slots`]) and its size: only its free count
+/// is read, to skip while real requests are busy ([`shadow::min_free_slots`]); the
 /// shadow takes no permit from it, so it can never make a real request
 /// fail. The task's result is the comparison, for the tests; it has been
 /// recorded by then.
@@ -3344,7 +3334,7 @@ fn start_station_groups_shadow(
     groups: &Arc<ds_store::station_groups::StationGroups>,
     settings: &crate::data::trip_plan_shadow::Settings,
     gate: &'static tokio::sync::Semaphore,
-    slots: &tokio::sync::Semaphore,
+    (slots, total): (&tokio::sync::Semaphore, usize),
 ) -> Result<
     tokio::task::JoinHandle<
         Result<crate::data::trip_plan_shadow::Comparison, crate::data::trip_plan_shadow::Outcome>,
@@ -3360,7 +3350,7 @@ fn start_station_groups_shadow(
     if crate::data::crs_groups::is_empty(groups) {
         return skip(shadow::SkipReason::NoGroups);
     }
-    if slots.available_permits() < shadow::MIN_FREE_PLAN_SLOTS {
+    if slots.available_permits() < shadow::min_free_slots(total) {
         return skip(shadow::SkipReason::Load);
     }
     let Ok(gate) = gate.try_acquire() else {
@@ -3369,7 +3359,7 @@ fn start_station_groups_shadow(
     let (graph, request, groups) = (graph.clone(), request.clone(), groups.clone());
     let timeout = settings.timeout;
     Ok(tokio::spawn(async move {
-        let permit: PlanPermit = Arc::new(gate);
+        let permit: PlanPermit = Arc::new(gate.into());
         // A copy of the graph's interchange data with the groups applied,
         // on the blocking pool (it is a few thousand entries, not free).
         let grouped = {
@@ -3665,13 +3655,13 @@ async fn plan_live(
 
 /// The break sweep's own planning slot (mid-journey changes spec
 /// 2026-10-22 §5.3): one search at a time, waited for rather than shed, so
-/// the sweep never takes a [`PLAN_SLOTS`] permit from a user's request.
+/// the sweep never takes a [`trip_plan_slots`] slot from a user's request.
 static SWEEP_PLAN_SLOTS: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(1));
 
 /// The regular journeys plan sweep's own planning slot (regular journeys
 /// spec 2026-11-06 §6.2): one search at a time, waited for, and separate
-/// from both [`PLAN_SLOTS`] and [`SWEEP_PLAN_SLOTS`], so the sweep never
+/// from both [`trip_plan_slots`] and [`SWEEP_PLAN_SLOTS`], so the sweep never
 /// takes a user's slot or the break sweep's.
 static REGULAR_PLAN_SLOTS: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(1));
@@ -3679,7 +3669,7 @@ static REGULAR_PLAN_SLOTS: LazyLock<tokio::sync::Semaphore> =
 /// Whose slot a journey re-plan holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplanSlot {
-    /// A user's request: one of [`PLAN_SLOTS`], a 503 when none is free.
+    /// A user's request: one of [`trip_plan_slots`], a 503 when none is free.
     Request,
     /// The break sweep: [`SWEEP_PLAN_SLOTS`], waited for.
     Sweep,
@@ -4012,7 +4002,11 @@ pub(crate) async fn hold_regular_sweep_slot() -> tokio::sync::SemaphorePermit<'s
 /// Holds every user's planning slot, for the same kind of test.
 #[cfg(test)]
 pub(crate) async fn hold_request_slots() -> tokio::sync::SemaphorePermit<'static> {
-    PLAN_SLOTS.acquire_many(4).await.expect("request slots")
+    let all = u32::try_from(trip_plan_slots::total()).expect("a few slots");
+    trip_plan_slots::pool()
+        .acquire_many(all)
+        .await
+        .expect("request slots")
 }
 
 /// Plans one of a journey's alternative searches exactly as
@@ -4026,27 +4020,26 @@ pub(crate) async fn plan_for_journey(
     slot: ReplanSlot,
 ) -> Result<Option<Vec<trip_planning_itinerary::PlannedItinerary>>, (StatusCode, String)> {
     let permit = match slot {
-        ReplanSlot::Request => PLAN_SLOTS.try_acquire().map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many trip plans are being computed right now; please retry in a moment"
-                    .to_string(),
-            )
-        })?,
-        ReplanSlot::Sweep => SWEEP_PLAN_SLOTS.acquire().await.map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the sweep's planning slot is closed".to_string(),
-            )
-        })?,
-        ReplanSlot::Regular => REGULAR_PLAN_SLOTS.acquire().await.map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the regular plan sweep's planning slot is closed".to_string(),
-            )
-        })?,
+        ReplanSlot::Request => request_slot(trip_plan_slots::Mode::Journey)?,
+        ReplanSlot::Sweep => {
+            let permit = SWEEP_PLAN_SLOTS.acquire().await.map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the sweep's planning slot is closed".to_string(),
+                )
+            })?;
+            Arc::new(permit.into())
+        }
+        ReplanSlot::Regular => {
+            let permit = REGULAR_PLAN_SLOTS.acquire().await.map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the regular plan sweep's planning slot is closed".to_string(),
+                )
+            })?;
+            Arc::new(permit.into())
+        }
     };
-    let permit = Arc::new(permit);
     let marker = graph_marker(app, &transit_planning::enabled_networks()).await?;
     let Some(graph) = load_graph(app, query.date, marker.clone()).await? else {
         return Ok(None);
@@ -9672,7 +9665,7 @@ mod station_groups_shadow_tests {
         request: &Arc<PlanRequest>,
     ) -> String {
         let slots = semaphore(1);
-        let permit: PlanPermit = Arc::new(slots.try_acquire().unwrap());
+        let permit: PlanPermit = Arc::new(slots.try_acquire().unwrap().into());
         let segments = run_plan(graph.clone(), request.clone(), None, permit)
             .await
             .unwrap()
@@ -9707,7 +9700,7 @@ mod station_groups_shadow_tests {
                 &held_groups(),
                 &Settings::default(),
                 semaphore(1),
-                semaphore(4),
+                (semaphore(4), 4),
             )
             .unwrap();
             handle.await.unwrap().unwrap();
@@ -9727,7 +9720,7 @@ mod station_groups_shadow_tests {
             &held_groups(),
             &Settings::default(),
             semaphore(1),
-            semaphore(4),
+            (semaphore(4), 4),
         )
         .unwrap();
         assert_eq!(handle.await.unwrap().unwrap_err(), Outcome::Error);
@@ -9739,8 +9732,15 @@ mod station_groups_shadow_tests {
         let start = |groups: &Arc<ds_store::station_groups::StationGroups>,
                      gate: &'static tokio::sync::Semaphore,
                      slots: &'static tokio::sync::Semaphore| {
-            start_station_groups_shadow(&graph, &request, groups, &Settings::default(), gate, slots)
-                .map(|_| ())
+            start_station_groups_shadow(
+                &graph,
+                &request,
+                groups,
+                &Settings::default(),
+                gate,
+                (slots, 4),
+            )
+            .map(|_| ())
         };
         // One comparison at a time: a second is skipped while one is held.
         let gate = semaphore(1);
@@ -9776,7 +9776,7 @@ mod station_groups_shadow_tests {
             &held_groups(),
             &Settings::default(),
             gate,
-            slots,
+            (slots, 4),
         )
         .unwrap();
         // Started, not finished: all four are free and can all be taken.
@@ -9807,7 +9807,7 @@ mod station_groups_shadow_tests {
             &held_groups(),
             &Settings::default(),
             gate,
-            semaphore(4),
+            (semaphore(4), 4),
         )
         .unwrap();
         assert!(!handle.is_finished());

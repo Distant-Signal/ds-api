@@ -49,10 +49,10 @@ Bounds:
 - Its own gate admits `..._CONCURRENCY` comparisons at once (default 1). The
   gate permit is held by each search's blocking closure, so it is released
   only when the search ends.
-- It takes no permit from the planner's slots (`PLAN_SLOTS`, which real
+- It takes no permit from the planner's slots (`TRIP_PLAN_SLOTS`, which real
   requests and re-plans need and answer 503 without). It only reads their
-  free count, without a lock, as a load heuristic: fewer than 3 of 4 free
-  skips as `load`. The read is approximate by design.
+  free count, without a lock, as a load heuristic: more than one
+  in use skips as `load`. The read is approximate by design.
 - The time limit is reporting only: a blocking search cannot be cancelled,
   so a search past the limit runs to completion, the comparison counts as
   `timeout`, and the gate stays taken until the search returns (a request

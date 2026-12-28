@@ -161,10 +161,13 @@ pub fn gate() -> &'static tokio::sync::Semaphore {
     &GATE
 }
 
-/// A comparison starts only while the planner's slots (`PLAN_SLOTS`, 4)
-/// have at least this many free. The shadow takes none of them; this is a
-/// load heuristic, read without a lock, so it is approximate by design.
-pub const MIN_FREE_PLAN_SLOTS: usize = 3;
+/// A comparison starts only while the planner's slots (`trip_plan_slots`) have
+/// at least this many free: all but one of `total`. The shadow takes none of
+/// them; this is a load heuristic, read without a lock, so it is approximate
+/// by design.
+pub fn min_free_slots(total: usize) -> usize {
+    total.saturating_sub(1).max(1)
+}
 
 /// Whether a request is sampled: `roll` is a uniform draw from `[0, 1)`.
 /// A sample of 0 never is, whatever the roll.
@@ -233,7 +236,7 @@ pub enum SkipReason {
     /// [`Settings::concurrency`] comparisons are already running (or a
     /// timed out one's search has not returned).
     Busy,
-    /// Fewer than [`MIN_FREE_PLAN_SLOTS`] planner slots are free: real
+    /// Fewer than [`min_free_slots`] planner slots are free: real
     /// requests are busy.
     Load,
 }
@@ -816,6 +819,11 @@ pub(crate) mod tests {
         let on_plan = plan(&on, from, to, bound);
         let comparison = compare(&off_plan, &on_plan, bound, &member_of(&on));
         (comparison, off_plan, on_plan)
+    }
+
+    #[test]
+    fn a_comparison_needs_all_but_one_slot_free() {
+        assert_eq!([1, 2, 4, 6].map(min_free_slots), [1, 1, 3, 5]);
     }
 
     #[test]

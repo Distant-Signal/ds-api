@@ -440,7 +440,7 @@ static TICKET_PARSER: LazyLock<TicketParser> = LazyLock::new(|| {
 
 /// Live parse children allowed at once (M13, 2026-09-26 review). Beyond
 /// this an upload is refused immediately with a 503, not queued -- same
-/// shedding posture as `routes::trips::PLAN_SLOTS`. 4 bounds the worst case
+/// shedding posture as `data::trip_plan_slots`. 4 bounds the worst case
 /// at 4 x `ChildLimits::address_space_bytes` (256 MiB) = 1 GiB of memory.
 /// Since the children are killed at [`TICKET_PARSE_TIMEOUT`], a flood of
 /// pathological uploads can hold every slot for at most that long.
