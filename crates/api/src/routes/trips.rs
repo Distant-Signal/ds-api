@@ -873,6 +873,7 @@ fn default_results() -> String {
 ///   (one pass over the day's connections, `trip_planner::direct`), the
 ///   stopping train a faster one overtakes too, merged in departure order
 ///   with the series' journeys that change ([`plan_trip_departures`]).
+///   `resumeFrom` is the bound of the next page ([`merge_departures`]).
 ///   With `via`, the series alone. Echoed as `direct`.
 /// - `extraChangeMinutes=0..30` (DS-798), with `JOURNEY_TIGHT_CONNECTIONS`
 ///   on: every change needs that much more than its minimum change time;
@@ -1208,24 +1209,27 @@ async fn plan_trip_request(
                 )
                 .await
             }
-            Some(count) => {
-                plan_trip_series(
-                    &app,
-                    &graph,
-                    &inputs,
-                    date,
-                    time,
-                    usize::from(count),
-                    &permit,
-                )
-                .await
-            }
+            Some(count) => plan_trip_series(
+                &app,
+                &graph,
+                &inputs,
+                date,
+                time,
+                usize::from(count),
+                &permit,
+            )
+            .await
+            .map(|(plan, end)| DatePlan {
+                resume_from: end.map(|end| end.next),
+                ..plan
+            }),
             None => plan_on_date(&app, &graph, &inputs, date, time, &permit).await,
         }
     };
     let (first, second) = tokio::try_join!(first_plan, second_plan)?;
     drop(permit);
     let request = first.request.clone();
+    let resume_from = first.resume_from;
     let transit_skipped: Vec<(String, transit_planning::SkipReason)> = first
         .transit_skipped
         .iter()
@@ -1377,6 +1381,7 @@ async fn plan_trip_request(
         results: params.results,
         count,
         direct: direct.then_some("all"),
+        resume_from: resume_from.and_then(resume_clock),
         applied_extra_change_minutes: (change_extra_minutes > 0).then_some(change_extra_minutes),
     };
     // DS-937: after the body is built, so nothing below can change it.
@@ -1464,6 +1469,13 @@ pub(crate) struct TripPlanResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<String>")]
     direct: Option<&'static str>,
+    /// Additive (2026-12-28, DS-1067), with `count` only: where to page on
+    /// from, the `departAfter` (or, for an arrive-by plan, the `arriveBy`)
+    /// of the next request. It can find a journey already listed again.
+    /// Absent when there is nothing more to find on the service date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    resume_from: Option<SegmentClock>,
     /// Additive (2026-11-29, DS-798): the extra minutes to change trains
     /// every change was planned with (`extraChangeMinutes`, or the signed-in
     /// caller's stored setting), only when more than 0. Absent with
@@ -1648,6 +1660,11 @@ struct DatePlan {
     /// The transit networks left out of this date's graph (empty unless
     /// planned with transit).
     transit_skipped: Vec<(String, transit_planning::SkipReason)>,
+    /// With `count`: the bound to page on from, `None` when the list is all
+    /// there is ([`plan_trip_series`], [`merge_departures`]).
+    resume_from: Option<u32>,
+    /// The live trains the first search ran on, for [`StopsBeforeWalk`].
+    overlay: Option<Arc<trip_planner::ConnectionOverlay>>,
 }
 
 /// TRIPS-1: `date`'s graph from the per-date cache, keyed on the latest
@@ -2128,12 +2145,16 @@ async fn plan_on_date(
         .map_err(internal_error("attach trip leg details"))?;
     crate::data::tfl_stops::attach_transfer_stops(&app.database, &mut segments).await;
     crate::data::tfl_stops::attach_transfer_lines(&mut segments);
+    // Before the access legs are dressed: that clears the stop's code, which
+    // finds when the ride from it runs.
+    trip_planning_itinerary::leave_just_in_time(
+        &mut segments,
+        request.interchange(graph),
+        date,
+        request.change_extra_minutes(),
+    );
     if let Some(access) = &inputs.access {
-        access.finish_legs(
-            &mut segments,
-            request.interchange(graph),
-            matches!(time, trip_planning_itinerary::TimeBound::DepartAfter(_)),
-        );
+        access.finish_legs(&mut segments);
     }
     crate::data::tfl_stops::merge_transfer_rides(&app.database, &mut segments).await;
     // After the merge, so a ride through a station walks at its two ends.
@@ -2159,6 +2180,8 @@ async fn plan_on_date(
         segments,
         live,
         transit_skipped,
+        resume_from: None,
+        overlay: first_overlay,
     })
 }
 
@@ -2170,6 +2193,11 @@ pub(crate) const MAX_COUNT: u8 = 8;
 /// arrive-by train, say), so a series always ends.
 const MAX_SERIES_EXTRA_SEARCHES: usize = 2;
 
+/// The most searches a `count` series steps past a walk or a Tube ride with,
+/// besides those: an hour's worth ([`WALK_STEP_MINUTES`]). Each is short, as
+/// it ends once the walk would have arrived.
+const MAX_SERIES_WALK_STEPS: usize = 12;
+
 /// A `count` series starts no search after this long, and answers with
 /// the trains found so far. Each search is one Connection Scan from its
 /// own time: eight cost about 0.57x (leave after) and 0.88x (arrive by)
@@ -2179,6 +2207,20 @@ const MAX_SERIES_EXTRA_SEARCHES: usize = 2;
 /// today, the live overlay's trains, as a separate request would; this
 /// only bounds a slow database.
 const SERIES_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[cfg(test)]
+thread_local! {
+    static SERIES_BUDGET_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a series begun at `started` may start no more searches.
+fn series_budget_spent(started: std::time::Instant) -> bool {
+    #[cfg(test)]
+    if SERIES_BUDGET_SPENT.with(std::cell::Cell::get) {
+        return true;
+    }
+    started.elapsed() >= SERIES_BUDGET
+}
 
 /// `?count=`: absent or empty is `None` (one search, as before);
 /// otherwise a whole number from 1 to [`MAX_COUNT`], with
@@ -2246,52 +2288,87 @@ fn is_direct(itinerary: &trip_planning_itinerary::PlannedItinerary) -> bool {
     )
 }
 
+/// Where a `count` series stopped with more perhaps to find.
+#[derive(Debug, Clone, Copy)]
+struct SeriesEnd {
+    /// The bound the next search would have had ([`step_clock`]).
+    next: u32,
+    /// The last journey's departure: arriving by, none after it is missing.
+    departure_min: u32,
+}
+
 /// The first `count` (leave after) or last `count` (arrive by) of `trains`
 /// (every direct train, in departure order) and `series` (the `count`
 /// series) merged, in departure order: the direct trains, and the series'
-/// journeys that change or walk. A list that came back full is complete
-/// only up to its last journey (arrive by: from its first), so nothing
-/// past that is kept, and paging carries on from the last one shown.
+/// journeys that change or walk. With it, the bound to page on from, `None`
+/// when the list is all there is.
+///
+/// A direct list that came back full is complete only up to its last journey
+/// (arrive by: from its first), and a series only as far as it got (`end`),
+/// so nothing past that is kept. A direct train the next page couldn't find
+/// is: arriving by, one that arrives after the bound it would search.
 fn merge_departures(
     trains: Vec<trip_planning_itinerary::PlannedItinerary>,
     series: Vec<trip_planning_itinerary::PlannedItinerary>,
     count: usize,
-    arrive_by: bool,
-) -> Vec<trip_planning_itinerary::PlannedItinerary> {
-    let edge = |list: &[trip_planning_itinerary::PlannedItinerary]| -> Option<u32> {
-        if list.len() < count {
-            return None;
+    time: trip_planning_itinerary::TimeBound,
+    end: Option<SeriesEnd>,
+) -> (Vec<trip_planning_itinerary::PlannedItinerary>, Option<u32>) {
+    use trip_planning_itinerary::{PlannedItinerary, TimeBound};
+    let full = trains.len() >= count;
+    // Each list's own edge, as the bound its next page would search.
+    let mut bounds: Vec<u32> = end.map(|end| end.next).into_iter().collect();
+    let within: Box<dyn Fn(&PlannedItinerary) -> bool> = match time {
+        TimeBound::DepartAfter(_) => {
+            let edge = trains.last().filter(|_| full).map(|it| it.departure_min);
+            bounds.extend(edge.map(|edge| edge + 1));
+            Box::new(move |it| {
+                edge.is_none_or(|edge| it.departure_min <= edge)
+                    && end.is_none_or(|end| it.departure_min < end.next)
+            })
         }
-        if arrive_by {
-            list.first().map(|itinerary| itinerary.departure_min)
-        } else {
-            list.last().map(|itinerary| itinerary.departure_min)
+        TimeBound::ArriveBy(_) => {
+            let first = trains.first().filter(|_| full);
+            bounds.extend(first.and_then(|it| it.arrival_min.checked_sub(1)));
+            let edge = first.map(|it| it.departure_min);
+            Box::new(move |it| {
+                edge.is_none_or(|edge| it.departure_min >= edge)
+                    && end.is_none_or(|end| {
+                        it.departure_min >= end.departure_min || it.arrival_min > end.next
+                    })
+            })
         }
     };
-    let edges: Vec<u32> = [edge(&trains), edge(&series)]
-        .into_iter()
-        .flatten()
-        .collect();
     let mut merged = trains;
     merged.extend(series.into_iter().filter(|itinerary| !is_direct(itinerary)));
-    merged.retain(|itinerary| {
-        edges.iter().all(|&edge| {
-            if arrive_by {
-                itinerary.departure_min >= edge
-            } else {
-                itinerary.departure_min <= edge
-            }
-        })
-    });
     merged.sort_by_key(|itinerary| (itinerary.departure_min, itinerary.arrival_min));
     merged.dedup_by(|a, b| same_journey(a, b));
-    if arrive_by {
-        let skip = merged.len().saturating_sub(count);
-        merged.drain(..skip);
-    } else {
-        merged.truncate(count);
-    }
-    merged
+    let (mut kept, mut dropped): (Vec<_>, Vec<_>) = merged.into_iter().partition(|it| within(it));
+    let extra = kept.len().saturating_sub(count);
+    // The next page has to find every journey left out, and move on.
+    let resume_from = match time {
+        TimeBound::DepartAfter(from) => {
+            dropped.extend(kept.drain(kept.len() - extra..));
+            bounds.extend(dropped.iter().map(|it| it.departure_min));
+            bounds.into_iter().min().map(|next| next.max(from + 1))
+        }
+        TimeBound::ArriveBy(by) => {
+            // One arriving in the very minute asked for is listed now: the
+            // next page has to look before it.
+            let (now, mut later): (Vec<_>, Vec<_>) =
+                kept.into_iter().partition(|it| it.arrival_min == by);
+            dropped.extend(later.drain(..extra.min(later.len())));
+            kept = now;
+            kept.extend(later);
+            kept.sort_by_key(|it| (it.departure_min, it.arrival_min));
+            bounds.extend(dropped.iter().map(|it| it.arrival_min));
+            bounds
+                .into_iter()
+                .max()
+                .and_then(|next| by.checked_sub(1).map(|before| next.min(before)))
+        }
+    };
+    (kept, resume_from)
 }
 
 /// `?direct=all` (DS-398): every direct train from the time asked, in
@@ -2311,8 +2388,9 @@ async fn plan_trip_departures(
     count: usize,
     permit: &PlanPermit,
 ) -> Result<DatePlan, (StatusCode, String)> {
-    let mut plan = plan_trip_series(app, graph, inputs, date, time, count, permit).await?;
+    let (mut plan, end) = plan_trip_series(app, graph, inputs, date, time, count, permit).await?;
     if !inputs.vias.is_empty() {
+        plan.resume_from = end.map(|end| end.next);
         return Ok(plan);
     }
     let direct_inputs = DateInputs {
@@ -2329,12 +2407,8 @@ async fn plan_trip_departures(
         .unwrap_or_default();
     if let Some(segment) = plan.segments.first_mut() {
         let series = std::mem::take(&mut segment.itineraries);
-        segment.itineraries = merge_departures(
-            trains,
-            series,
-            count,
-            matches!(time, trip_planning_itinerary::TimeBound::ArriveBy(_)),
-        );
+        (segment.itineraries, plan.resume_from) =
+            merge_departures(trains, series, count, time, end);
         if !segment.itineraries.is_empty() {
             segment.no_result_reason = None;
         }
@@ -2342,46 +2416,78 @@ async fn plan_trip_departures(
     Ok(plan)
 }
 
+/// How far to step on from a journey that is only a walk or a Tube ride. It
+/// can start any time, so it comes back until a train beats it. A train
+/// stepped over would save less than this on it.
+const WALK_STEP_MINUTES: u32 = 5;
+
+/// Whether a planned journey has no train, only a walk or a Tube ride.
+fn is_only_a_walk(itinerary: &trip_planning_itinerary::PlannedItinerary) -> bool {
+    !itinerary.legs.is_empty()
+        && !itinerary
+            .legs
+            .iter()
+            .any(|leg| matches!(leg, trip_planning_itinerary::PlannedLeg::Train { .. }))
+}
+
 /// The bound of the search after the one at `bound` found `found`: a
 /// minute after it left (leave after), or a minute before it arrived
-/// (arrive by). Always strictly later, or earlier, than `bound`, so a
-/// series moves on even when a live time is outside it. `None` when an
-/// arrive-by series reaches the start of the day.
+/// (arrive by); [`WALK_STEP_MINUTES`] when it is only a walk. Always strictly
+/// later, or earlier, than `bound`, so a series moves on even when a live
+/// time is outside it. `None` when an arrive-by series reaches the start of
+/// the day.
 pub(crate) fn step_clock(
     bound: trip_planning_itinerary::TimeBound,
     found: &trip_planning_itinerary::PlannedItinerary,
 ) -> Option<trip_planning_itinerary::TimeBound> {
     use trip_planning_itinerary::TimeBound;
+    let step = if is_only_a_walk(found) {
+        WALK_STEP_MINUTES
+    } else {
+        1
+    };
     match bound {
         TimeBound::DepartAfter(from) => Some(TimeBound::DepartAfter(
-            found.departure_min.max(from).saturating_add(1),
+            found.departure_min.max(from).saturating_add(step),
         )),
         TimeBound::ArriveBy(by) => found
             .arrival_min
             .min(by)
-            .checked_sub(1)
+            .checked_sub(step)
             .map(TimeBound::ArriveBy),
     }
 }
 
 /// Whether two itineraries are the same journey: the same departure,
-/// arrival and trains.
+/// arrival and trains. The same walk is, whenever it starts.
 pub(crate) fn same_journey(
     a: &trip_planning_itinerary::PlannedItinerary,
     b: &trip_planning_itinerary::PlannedItinerary,
 ) -> bool {
-    let trains = |itinerary: &trip_planning_itinerary::PlannedItinerary| -> Vec<String> {
+    use trip_planning_itinerary::{PlannedItinerary, PlannedLeg};
+    let trains = |itinerary: &PlannedItinerary| -> Vec<String> {
         itinerary
             .legs
             .iter()
             .filter_map(|leg| match leg {
-                trip_planning_itinerary::PlannedLeg::Train { train_uid, .. } => {
-                    Some(train_uid.clone())
-                }
-                trip_planning_itinerary::PlannedLeg::Transfer { .. } => None,
+                PlannedLeg::Train { train_uid, .. } => Some(train_uid.clone()),
+                PlannedLeg::Transfer { .. } => None,
             })
             .collect()
     };
+    let walks = |itinerary: &PlannedItinerary| -> Vec<(String, i32)> {
+        itinerary
+            .legs
+            .iter()
+            .filter_map(|leg| match leg {
+                PlannedLeg::Transfer { mode, minutes, .. } => Some((mode.clone(), *minutes)),
+                PlannedLeg::Train { .. } => None,
+            })
+            .collect()
+    };
+    if is_only_a_walk(a) && is_only_a_walk(b) {
+        return walks(a) == walks(b);
+    }
     a.departure_min == b.departure_min && a.arrival_min == b.arrival_min && trains(a) == trains(b)
 }
 
@@ -2390,8 +2496,16 @@ pub(crate) fn same_journey(
 /// found, all under `permit` (one slot, one rate-limit step). The first
 /// plan's segment carries every train found, in departure order; its
 /// `departAfter`/`arriveBy` and `noResultReason` stay the first search's.
-/// Stops early when a search finds nothing, at the start of the day, or
-/// after [`SERIES_BUDGET`].
+/// Stops early when a search finds nothing, at the start of the day, when no
+/// train is left to beat a walk ([`StopsBeforeWalk`]), or after
+/// [`SERIES_BUDGET`]. When it stopped with more perhaps to find (it
+/// has `count`, the budget, too many repeats, or a walk nothing beat for an
+/// hour), also returns where: it says nothing of what lies past that.
+///
+/// A walk that fills the list is still stepped past, so that a short page
+/// gets as far as a long one. The train that beats it is the next page's.
+/// After a search that finds nothing, the next page starts when a ride the
+/// journey needs starts to run again ([`next_ride_start`]).
 async fn plan_trip_series(
     app: &App,
     graph: &Arc<trip_planning::PlanningGraph>,
@@ -2400,7 +2514,7 @@ async fn plan_trip_series(
     time: trip_planning_itinerary::TimeBound,
     count: usize,
     permit: &PlanPermit,
-) -> Result<DatePlan, (StatusCode, String)> {
+) -> Result<(DatePlan, Option<SeriesEnd>), (StatusCode, String)> {
     let started = std::time::Instant::now();
     let mut plan = plan_on_date(app, graph, inputs, date, time, permit).await?;
     let mut found: Vec<trip_planning_itinerary::PlannedItinerary> = plan
@@ -2414,14 +2528,32 @@ async fn plan_trip_series(
     let mut last = found.first().cloned();
     let mut bound = time;
     let mut searches = 1;
-    while found.len() < count
+    // No journey is left to find: a short list is all there is.
+    let mut complete = last.is_none();
+    let mut nothing_found = last.is_none();
+    let mut walk_steps = 0;
+    // Read once, on the first walk.
+    let mut near: Option<Arc<StopsBeforeWalk>> = None;
+    // A journey there was no room for: the next page starts with it.
+    let mut left_over = false;
+    while (found.len() < count || last.as_ref().is_some_and(is_only_a_walk))
         && searches < count + MAX_SERIES_EXTRA_SEARCHES
-        && started.elapsed() < SERIES_BUDGET
+        && walk_steps < MAX_SERIES_WALK_STEPS
+        && !series_budget_spent(started)
     {
         let Some(next) = last.as_ref().and_then(|last| step_clock(bound, last)) else {
+            complete = true;
             break;
         };
-        searches += 1;
+        if let Some(walk) = last.as_ref().filter(|last| is_only_a_walk(last)) {
+            if !a_train_can_beat(graph, &plan, walk, next, &mut near, permit).await? {
+                complete = true;
+                break;
+            }
+            walk_steps += 1;
+        } else {
+            searches += 1;
+        }
         bound = next;
         let more = plan_on_date(app, graph, inputs, date, next, permit).await?;
         plan.live = combine_live(plan.live.take(), more.live);
@@ -2431,18 +2563,324 @@ async fn plan_trip_series(
             .next()
             .and_then(|segment| segment.itineraries.into_iter().next())
         else {
+            complete = true;
+            nothing_found = true;
             break;
         };
         if !found.iter().any(|seen| same_journey(seen, &itinerary)) {
+            if found.len() == count {
+                left_over = true;
+                break;
+            }
             found.push(itinerary.clone());
         }
         last = Some(itinerary);
     }
+    let stopped_at = match &last {
+        Some(_) if left_over => Some(bound),
+        Some(last) if !complete => match step_clock(bound, last) {
+            Some(next)
+                if is_only_a_walk(last)
+                    && !a_train_can_beat(graph, &plan, last, next, &mut near, permit).await? =>
+            {
+                None
+            }
+            next => next,
+        },
+        _ if nothing_found => next_ride_start(graph, &plan, bound, permit).await?,
+        _ => None,
+    };
+    let end = stopped_at.map(|next| {
+        use trip_planning_itinerary::TimeBound;
+        let (TimeBound::DepartAfter(next) | TimeBound::ArriveBy(next)) = next;
+        SeriesEnd {
+            next,
+            departure_min: last.as_ref().map_or(next, |last| last.departure_min),
+        }
+    });
     found.sort_by_key(|itinerary| (itinerary.departure_min, itinerary.arrival_min));
     if let Some(segment) = plan.segments.first_mut() {
         segment.itineraries = found;
     }
-    Ok(plan)
+    Ok((plan, end))
+}
+
+/// Whether a train may be left to beat `walk` for a search from `bound`
+/// ([`StopsBeforeWalk`], kept in `near`). Runs on the blocking pool, holding
+/// a clone of the permit.
+async fn a_train_can_beat(
+    graph: &Arc<trip_planning::PlanningGraph>,
+    plan: &DatePlan,
+    walk: &trip_planning_itinerary::PlannedItinerary,
+    bound: trip_planning_itinerary::TimeBound,
+    near: &mut Option<Arc<StopsBeforeWalk>>,
+    permit: &PlanPermit,
+) -> Result<bool, (StatusCode, String)> {
+    let found = walk.arrival_min.saturating_sub(walk.departure_min);
+    let live = matches!(plan.live, Some(Ok(_)));
+    let (graph, request) = (graph.clone(), plan.request.clone());
+    let (overlay, known) = (plan.overlay.clone(), near.clone());
+    let permit = permit.clone();
+    let (stops, left) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let stops = known.unwrap_or_else(|| Arc::new(StopsBeforeWalk::of(&graph, &request, found)));
+        let left = stops.a_train_is_left(&graph.connections, overlay.as_deref(), live, bound);
+        (stops, left)
+    })
+    .await
+    .map_err(|join_err| plan_task_failed(&join_err))?;
+    *near = Some(stops);
+    Ok(left)
+}
+
+/// Where to look on from after a leave-after search from `bound` that found
+/// nothing: when a ride that isn't running then next starts
+/// ([`next_link_start`]), if a train is left to take it to. A search takes
+/// only the rides that run when it gets to them. Runs on the blocking pool,
+/// holding a clone of the permit.
+async fn next_ride_start(
+    graph: &Arc<trip_planning::PlanningGraph>,
+    plan: &DatePlan,
+    bound: trip_planning_itinerary::TimeBound,
+    permit: &PlanPermit,
+) -> Result<Option<trip_planning_itinerary::TimeBound>, (StatusCode, String)> {
+    use trip_planning_itinerary::TimeBound;
+    let TimeBound::DepartAfter(from) = bound else {
+        return Ok(None);
+    };
+    let live = matches!(plan.live, Some(Ok(_)));
+    let (graph, request) = (graph.clone(), plan.request.clone());
+    let overlay = plan.overlay.clone();
+    let permit = permit.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let interchange = request.interchange(&graph);
+        let restrictions = request.restrictions.as_deref();
+        let next = TimeBound::DepartAfter(next_link_start(
+            interchange,
+            restrictions,
+            &request.origin,
+            request.date,
+            from,
+        )?);
+        StopsBeforeWalk::new(
+            interchange,
+            restrictions,
+            (request.origin.as_str(), request.destination.as_str()),
+            request.date,
+            None,
+        )
+        .a_train_is_left(&graph.connections, overlay.as_deref(), live, next)
+        .then_some(next)
+    })
+    .await
+    .map_err(|join_err| plan_task_failed(&join_err))
+}
+
+/// How late a train can run on top of what the first search knew of it. That
+/// is TRUST's last delay; a train read by itself can turn out later.
+const LATE_TRAIN_MINUTES: u32 = 120;
+
+/// The stops where a train could be boarded that beats a journey which is
+/// only a walk or a Tube ride: every one reached from the origin sooner than
+/// that journey ever takes.
+struct StopsBeforeWalk {
+    /// `None` when the origin's stops aren't known.
+    stops: Option<std::collections::HashSet<schedule_query::StopCode>>,
+}
+
+impl StopsBeforeWalk {
+    /// For `request`, whose search found a walk of `found` minutes.
+    fn of(graph: &trip_planning::PlanningGraph, request: &PlanRequest, found: u32) -> Self {
+        // A walk around an avoided station, or by a via, can be longer than
+        // the shortest one.
+        let longer = !request.avoid.is_empty() || !request.vias.is_empty();
+        Self::new(
+            request.interchange(graph),
+            request.restrictions.as_deref(),
+            (request.origin.as_str(), request.destination.as_str()),
+            request.date,
+            (!longer).then_some(found),
+        )
+    }
+
+    /// `found`: the walk's minutes when it was found, `None` to count every
+    /// stop that can be reached at all.
+    fn new(
+        interchange: &schedule_query::InterchangeData,
+        restrictions: Option<&trip_planner::Restrictions>,
+        (origin, destination): (&str, &str),
+        date: NaiveDate,
+        found: Option<u32>,
+    ) -> Self {
+        if !interchange.crs_to_tiplocs.contains_key(origin) {
+            return Self { stops: None };
+        }
+        // The walk can take longer at another time of day, or not run at all.
+        // Then no stop is too far.
+        let within = found.and_then(|found| {
+            let longest = reached_from(interchange, origin, None, |links| {
+                longest_minutes(links, restrictions, date)
+            });
+            longest.get(destination).map(|&minutes| minutes.max(found))
+        });
+        let stops = reached_from(interchange, origin, within, shortest_minutes)
+            .keys()
+            .filter_map(|crs| interchange.crs_to_tiplocs.get(*crs))
+            .flatten()
+            .map(|tiploc| schedule_query::StopCode::new(tiploc).normalized())
+            .collect();
+        Self { stops: Some(stops) }
+    }
+
+    /// Whether a train may be left there for a search from `bound`: one that
+    /// leaves from then on, or before it for arrive by. `live` allows for
+    /// [`LATE_TRAIN_MINUTES`].
+    ///
+    /// Any train counts, wherever it goes, so this can say there is one when
+    /// none beats the walk. It misses only a train that is later still.
+    fn a_train_is_left(
+        &self,
+        connections: &[schedule_query::Connection],
+        overlay: Option<&trip_planner::ConnectionOverlay>,
+        live: bool,
+        bound: trip_planning_itinerary::TimeBound,
+    ) -> bool {
+        use trip_planning_itinerary::TimeBound;
+        let Some(stops) = &self.stops else {
+            return true;
+        };
+        let late = if live { LATE_TRAIN_MINUTES } else { 0 };
+        let (from, before) = match bound {
+            TimeBound::DepartAfter(from) => (from.saturating_sub(late), u32::MAX),
+            TimeBound::ArriveBy(by) => (0, by),
+        };
+        trip_planner::overlay::connections_from(connections, overlay, from)
+            .take_while(|connection| connection.departure_min < before)
+            .any(|connection| {
+                connection.can_board && stops.contains(&connection.from_tiploc.normalized())
+            })
+    }
+}
+
+/// Every station reached from `origin` on fixed links in under `within`
+/// minutes (`None`: at all), with its shortest time. `minutes` gives the time
+/// for the links to one station, `None` when they can't be used. Reaching a
+/// station reaches its whole group ([`schedule_query::station_member_crs`]).
+fn reached_from<'a>(
+    interchange: &'a schedule_query::InterchangeData,
+    origin: &'a str,
+    within: Option<u32>,
+    minutes: impl Fn(&[&'a schedule_query::FixedLink]) -> Option<u32>,
+) -> std::collections::HashMap<&'a str, u32> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap};
+    let mut reached: HashMap<&str, u32> = HashMap::new();
+    let mut queue = BinaryHeap::from([Reverse((0, origin))]);
+    while let Some(Reverse((at, crs))) = queue.pop() {
+        if reached.contains_key(crs) {
+            continue;
+        }
+        for member in schedule_query::station_member_crs(interchange, crs) {
+            reached.entry(member).or_insert(at);
+        }
+        // In order of the station they go to.
+        let links = schedule_query::links_in_lookup_order(interchange, crs);
+        for to_one in links.chunk_by(|a, b| a.to_crs == b.to_crs) {
+            let Some(there) = minutes(to_one).map(|minutes| at + minutes) else {
+                continue;
+            };
+            if within.is_none_or(|within| there < within) {
+                queue.push(Reverse((there, to_one[0].to_crs.as_str())));
+            }
+        }
+    }
+    reached
+}
+
+/// The fewest minutes the way between two stations ever takes on `links`.
+fn shortest_minutes(links: &[&schedule_query::FixedLink]) -> Option<u32> {
+    links
+        .iter()
+        .map(|link| link.minutes.max(0).unsigned_abs())
+        .min()
+}
+
+/// A link's `HHMM` as minutes after midnight.
+fn link_clock(hhmm: &str) -> Option<u32> {
+    let hours: u32 = hhmm.get(..2)?.parse().ok()?;
+    Some(hours * 60 + hhmm.get(2..)?.parse::<u32>().ok()?)
+}
+
+/// Whether `link` runs at `at` (minutes into the service `date`) and
+/// `restrictions` allow it.
+fn link_runs(
+    link: &schedule_query::FixedLink,
+    restrictions: Option<&trip_planner::Restrictions>,
+    date: NaiveDate,
+    at: u32,
+) -> bool {
+    schedule_query::LinkWindow::new(date, at).applies(link)
+        && restrictions.map_or(!link.is_stand_in(), |rules| rules.allows_link(link))
+}
+
+/// The first time after `from`, on the service `date` or the day after, that
+/// a way on from `origin` on fixed links starts to run after a time when it
+/// didn't.
+fn next_link_start(
+    interchange: &schedule_query::InterchangeData,
+    restrictions: Option<&trip_planner::Restrictions>,
+    origin: &str,
+    date: NaiveDate,
+    from: u32,
+) -> Option<u32> {
+    let mut next: Option<u32> = None;
+    for crs in reached_from(interchange, origin, None, shortest_minutes).keys() {
+        let links = schedule_query::links_in_lookup_order(interchange, crs);
+        for to_one in links.chunk_by(|a, b| a.to_crs == b.to_crs) {
+            let runs = |at: u32| {
+                to_one
+                    .iter()
+                    .any(|link| link_runs(link, restrictions, date, at))
+            };
+            let start = to_one
+                .iter()
+                .filter_map(|link| link_clock(&link.valid_from))
+                .flat_map(|start| [start, start + 1440])
+                .filter(|&at| at > from && runs(at) && !runs(at - 1))
+                .min();
+            next = next.into_iter().chain(start).min();
+        }
+    }
+    next
+}
+
+/// The most minutes the way between two stations takes at any time of the
+/// service date and the day after, on the quickest of `links` that runs and
+/// `restrictions` allow. `None` when at some time none does.
+fn longest_minutes(
+    links: &[&schedule_query::FixedLink],
+    restrictions: Option<&trip_planner::Restrictions>,
+    date: NaiveDate,
+) -> Option<u32> {
+    // The answer only changes where a link's hours start or have ended.
+    let mut changes = vec![0];
+    for link in links {
+        changes.push(link_clock(&link.valid_from)?);
+        changes.push(link_clock(&link.valid_to)? + 1);
+    }
+    let mut longest = 0;
+    for day in 0..2 {
+        for at in changes.iter().filter(|at| **at < 1440) {
+            let quickest = links
+                .iter()
+                .filter(|link| link_runs(link, restrictions, date, day * 1440 + at))
+                .map(|link| link.minutes.max(0).unsigned_abs())
+                .min()?;
+            longest = longest.max(quickest);
+        }
+    }
+    Some(longest)
 }
 
 /// The interchange data a request plans on before any `TfL` access links:
@@ -2836,13 +3274,16 @@ async fn run_plan(
         })
     })
     .await
-    .map_err(|join_err| {
-        tracing::error!(error = ?join_err, "trip planning task panicked or was cancelled");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "failed to plan trip".to_string(),
-        )
-    })
+    .map_err(|join_err| plan_task_failed(&join_err))
+}
+
+/// The 500 for a task on the blocking pool that panicked.
+fn plan_task_failed(join_err: &tokio::task::JoinError) -> (StatusCode, String) {
+    tracing::error!(error = ?join_err, "trip planning task panicked or was cancelled");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "failed to plan trip".to_string(),
+    )
 }
 
 /// `TRIP_PLAN_STATION_GROUPS=shadow` (DS-937, [`trip_plan_shadow`]): for a
@@ -4264,6 +4705,12 @@ pub(crate) struct SegmentClock {
     day_offset: u32,
 }
 
+/// `resumeFrom`: `None` past what `dayOffset` can ask for ([`parse_day_offset`]).
+/// No service date has trains that late.
+fn resume_clock(minutes: u32) -> Option<SegmentClock> {
+    (minutes < 2 * 1440).then(|| segment_clock(minutes))
+}
+
 /// Validates `?live=`: absent or empty means `true`; otherwise `true` or
 /// `false` (any case). Anything else is a 400, before any database read.
 fn parse_live(raw: Option<&str>) -> Result<bool, (StatusCode, String)> {
@@ -4548,48 +4995,239 @@ mod tests {
         );
     }
 
+    /// Whether [`StopsBeforeWalk`] still has a train for the walk AAA to
+    /// BBB, found at 14 minutes. `links`: from, to, minutes, first and last
+    /// `HHMM`; one train, from `stop` at `departs`. `GG1` and `GG2` are one
+    /// station, `GGG`.
+    fn a_train_is_left(
+        links: &[(&str, &str, i32, &str, &str)],
+        (stop, departs): (&str, u32),
+        live: bool,
+        bound: trip_planning_itinerary::TimeBound,
+    ) -> bool {
+        use std::collections::HashMap;
+        let stations = [
+            ("AAA", "A"),
+            ("BBB", "B"),
+            ("DDD", "D"),
+            ("GG1", "G1"),
+            ("GG2", "G2"),
+        ];
+        let mut interchange = schedule_query::InterchangeData {
+            station_of_crs: ["GG1", "GG2"]
+                .map(|crs| (crs.to_string(), "GGG".to_string()))
+                .into(),
+            modal_change: schedule_query::ModalChangeBuffer::default(),
+            change_time_by_tiploc: HashMap::new(),
+            tiploc_to_crs: stations
+                .map(|(crs, tiploc)| (tiploc.to_string(), crs.to_string()))
+                .into(),
+            crs_to_tiplocs: stations
+                .map(|(crs, tiploc)| (crs.to_string(), vec![tiploc.to_string()]))
+                .into(),
+            fixed_links_from_crs: HashMap::new(),
+        };
+        for (from, to, minutes, first, last) in links {
+            interchange
+                .fixed_links_from_crs
+                .entry((*from).to_string())
+                .or_default()
+                .push(schedule_query::FixedLink {
+                    mode: "WALK".to_string(),
+                    to_crs: (*to).to_string(),
+                    minutes: *minutes,
+                    valid_from: (*first).to_string(),
+                    valid_to: (*last).to_string(),
+                    days_mask: "1111111".to_string(),
+                    operator: schedule_query::OperatorId::UNKNOWN,
+                    only_without: schedule_query::OperatorId::UNKNOWN,
+                });
+        }
+        let train = schedule_query::Connection {
+            operator: schedule_query::OperatorId::UNKNOWN,
+            uid: "U1".into(),
+            from_tiploc: stop.into(),
+            to_tiploc: "Z".into(),
+            departure_min: departs,
+            arrival_min: departs + 10,
+            working_departure_min: departs,
+            working_arrival_min: departs + 10,
+            can_board: true,
+            can_alight: true,
+        };
+        StopsBeforeWalk::new(
+            &interchange,
+            None,
+            ("AAA", "BBB"),
+            NaiveDate::from_ymd_opt(2026, 9, 23).unwrap(),
+            Some(14),
+        )
+        .a_train_is_left(&[train], None, live, bound)
+    }
+
+    /// A walk of 14 minutes at any time.
+    const ALL_DAY: (&str, &str, i32, &str, &str) = ("AAA", "BBB", 14, "0000", "2359");
+
+    #[test]
+    fn a_late_last_train_keeps_a_walks_pages_going() {
+        use trip_planning_itinerary::TimeBound::{ArriveBy, DepartAfter};
+        // The 23:40, asked about from 23:41: it can still be late, by up to
+        // two hours. On the timetable it has gone.
+        let last = ("A", 1420);
+        assert!(a_train_is_left(&[ALL_DAY], last, true, DepartAfter(1421)));
+        assert!(a_train_is_left(&[ALL_DAY], last, true, DepartAfter(1540)));
+        assert!(!a_train_is_left(&[ALL_DAY], last, true, DepartAfter(1541)));
+        assert!(a_train_is_left(&[ALL_DAY], last, false, DepartAfter(1420)));
+        assert!(!a_train_is_left(&[ALL_DAY], last, false, DepartAfter(1421)));
+        // Arrive by: any that leaves before.
+        assert!(a_train_is_left(&[ALL_DAY], last, false, ArriveBy(1421)));
+        assert!(!a_train_is_left(&[ALL_DAY], last, true, ArriveBy(1420)));
+    }
+
+    #[test]
+    fn a_walk_that_slows_or_stops_later_counts_stations_further_away() {
+        use trip_planning_itinerary::TimeBound::DepartAfter;
+        let left = |links: &[(&str, &str, i32, &str, &str)]| {
+            a_train_is_left(links, ("D", 21 * 60), false, DepartAfter(18 * 60))
+        };
+        let near = ("AAA", "DDD", 15, "0000", "2359");
+        let far = ("AAA", "DDD", 40, "0000", "2359");
+        // 14 minutes all day: a train 15 minutes away can't beat it.
+        assert!(!left(&[ALL_DAY, near]));
+        // 19 from 19:01: it can. One 40 minutes away can't.
+        let slows = [
+            ("AAA", "BBB", 14, "0000", "1900"),
+            ("AAA", "BBB", 19, "1901", "2359"),
+        ];
+        assert!(left(&[slows[0], slows[1], near]));
+        assert!(!left(&[slows[0], slows[1], far]));
+        // It stops at 22:00: then any train may be the way there.
+        assert!(left(&[("AAA", "BBB", 14, "0500", "2200"), far]));
+    }
+
+    #[test]
+    fn a_walk_to_one_station_of_a_group_reaches_the_others_trains() {
+        use trip_planning_itinerary::TimeBound::DepartAfter;
+        let links = [ALL_DAY, ("AAA", "GG1", 5, "0000", "2359")];
+        for stop in ["G1", "G2"] {
+            assert!(
+                a_train_is_left(&links, (stop, 1200), false, DepartAfter(1080)),
+                "{stop}"
+            );
+        }
+        // A TIPLOC padded in the timetable is the same stop.
+        assert!(a_train_is_left(
+            &links,
+            ("A  ", 1200),
+            false,
+            DepartAfter(1080)
+        ));
+    }
+
+    #[test]
+    fn a_page_resumes_only_from_a_time_the_api_takes() {
+        let clock = |minutes| {
+            resume_clock(minutes)
+                .map(|clock| (clock.time.format("%H:%M").to_string(), clock.day_offset))
+        };
+        assert_eq!(clock(481), Some(("08:01".to_string(), 0)));
+        assert_eq!(clock(1445), Some(("00:05".to_string(), 1)));
+        assert_eq!(clock(2879), Some(("23:59".to_string(), 1)));
+        // `dayOffset=2` is refused.
+        assert_eq!(clock(2880), None);
+        assert!(parse_day_offset(Some("1"), true).is_ok());
+        assert!(parse_day_offset(Some("2"), true).is_err());
+    }
+
     #[test]
     fn departures_merge_as_far_as_both_lists_are_complete() {
-        let times = |list: &[trip_planning_itinerary::PlannedItinerary]| -> Vec<(u32, u32)> {
-            list.iter()
+        use trip_planning_itinerary::{PlannedItinerary, TimeBound};
+        let merge = |trains: Vec<PlannedItinerary>, series, count, time, end| {
+            let (kept, resume_from) = merge_departures(trains, series, count, time, end);
+            let times: Vec<(u32, u32)> = kept
+                .iter()
                 .map(|i| (i.departure_min, i.arrival_min))
-                .collect()
+                .collect();
+            (times, resume_from)
         };
+        let end = |next: u32, departure_min: u32| {
+            Some(SeriesEnd {
+                next,
+                departure_min,
+            })
+        };
+        let (after, by) = (TimeBound::DepartAfter(470), TimeBound::ArriveBy(600));
         // Direct trains 08:00, 08:05 (a stopper) and 08:30; the series'
         // connections (no train legs here) at 08:10 and 09:00.
         let trains = || vec![timed(480, 510), timed(485, 560), timed(510, 540)];
         let series = || vec![timed(490, 530), timed(540, 585)];
+        // Both have all there is: nothing to page on to.
         assert_eq!(
-            times(&merge_departures(trains(), series(), 5, false)),
-            [(480, 510), (485, 560), (490, 530), (510, 540), (540, 585)]
+            merge(trains(), series(), 5, after, None),
+            (
+                vec![(480, 510), (485, 560), (490, 530), (510, 540), (540, 585)],
+                None
+            )
         );
-        // Three: the direct list is full to 08:30, so the 09:00 waits for
-        // Later.
+        // Three: the 08:30 and 09:00 wait for Later.
         assert_eq!(
-            times(&merge_departures(trains(), series(), 3, false)),
-            [(480, 510), (485, 560), (490, 530)]
+            merge(trains(), series(), 3, after, None),
+            (vec![(480, 510), (485, 560), (490, 530)], Some(510))
         );
         // A full series stops the merge at its last journey too.
         assert_eq!(
-            times(&merge_departures(trains(), series(), 2, false)),
-            [(480, 510), (485, 560)]
+            merge(trains(), series(), 2, after, end(541, 540)),
+            (vec![(480, 510), (485, 560)], Some(490))
         );
-        // Arrive by: the last ones, as far back as both are complete.
+        // Two leaving at once, one over the count: the next page starts at
+        // that minute. At the minute asked for, it has to move on.
+        let pair = || vec![timed(480, 510), timed(480, 520)];
         assert_eq!(
-            times(&merge_departures(trains(), series(), 2, true)),
-            [(510, 540), (540, 585)]
+            merge(pair(), Vec::new(), 1, after, None),
+            (vec![(480, 510)], Some(480))
+        );
+        assert_eq!(
+            merge(pair(), Vec::new(), 1, TimeBound::DepartAfter(480), None),
+            (vec![(480, 510)], Some(481))
+        );
+        // Arrive by: the last ones. The stopper left out arrives at 09:20,
+        // after the 08:30, so the next page has to look from there.
+        assert_eq!(
+            merge(trains(), series(), 2, by, None),
+            (vec![(510, 540), (540, 585)], Some(560))
+        );
+        // From there it is listed, though the 08:30 leaves later.
+        assert_eq!(
+            merge(trains(), Vec::new(), 1, TimeBound::ArriveBy(560), None),
+            (vec![(485, 560)], Some(540))
         );
         // The same journey from both lists is listed once.
         assert_eq!(
-            times(&merge_departures(
-                vec![timed(480, 510)],
-                vec![timed(480, 510)],
-                5,
-                false
-            )),
-            [(480, 510)]
+            merge(vec![timed(480, 510)], vec![timed(480, 510)], 5, after, None),
+            (vec![(480, 510)], None)
         );
-        assert_eq!(merge_departures(Vec::new(), Vec::new(), 5, false).len(), 0);
+        assert_eq!(
+            merge(Vec::new(), Vec::new(), 5, after, None),
+            (Vec::new(), None)
+        );
+
+        // A series cut short at the 08:10 found nothing past it, so the
+        // 08:30 waits for Later.
+        assert_eq!(
+            merge(trains(), vec![timed(490, 530)], 5, after, end(491, 490)),
+            (vec![(480, 510), (485, 560), (490, 530)], Some(491))
+        );
+        // Arrive by, cut at the 09:00: none earlier.
+        assert_eq!(
+            merge(trains(), vec![timed(540, 585)], 5, by, end(584, 540)),
+            (vec![(540, 585)], Some(584))
+        );
+        // Cut at the 08:30, by 08:59 next: too early for the stopper, so it
+        // is listed now.
+        assert_eq!(
+            merge(trains(), vec![timed(510, 540)], 5, by, end(539, 510)),
+            (vec![(485, 560), (510, 540)], Some(539))
+        );
     }
 
     #[test]
@@ -4623,6 +5261,40 @@ mod tests {
         );
         // The start of the day ends an arrive-by series.
         assert_eq!(step_clock(TimeBound::ArriveBy(30), &timed(0, 0)), None);
+        // Only a walk, which can start any time: five minutes on.
+        let walk = |departure_min: u32| {
+            let mut walk = timed(departure_min, departure_min + 20);
+            walk.legs = vec![trip_planning_itinerary::PlannedLeg::Transfer {
+                mode: "WALK".to_string(),
+                origin_crs: Some("AAA".to_string()),
+                destination_crs: Some("BBB".to_string()),
+                minutes: 20,
+                line: None,
+                origin_stop: None,
+                destination_stop: None,
+                access: None,
+                transit_walk: None,
+                station_walks: None,
+                operator: None,
+                estimated_walk: false,
+            }];
+            walk
+        };
+        assert_eq!(
+            step_clock(TimeBound::DepartAfter(480), &walk(480)),
+            Some(TimeBound::DepartAfter(485))
+        );
+        assert_eq!(
+            step_clock(TimeBound::ArriveBy(500), &walk(480)),
+            Some(TimeBound::ArriveBy(495))
+        );
+        // It is one journey whenever it starts.
+        assert!(same_journey(&walk(480), &walk(485)));
+        let mut longer = walk(480);
+        if let trip_planning_itinerary::PlannedLeg::Transfer { minutes, .. } = &mut longer.legs[0] {
+            *minutes = 25;
+        }
+        assert!(!same_journey(&walk(480), &longer));
     }
 
     /// Every build reason and trigger is registered at 0, and each phase of
@@ -5424,6 +6096,7 @@ mod db_tests {
     mod change_extra;
     mod count_series;
     mod direct_series;
+    mod leading_walk;
     mod live_darwin;
     mod live_in_search;
     mod operator_filter;

@@ -2690,6 +2690,74 @@ async fn alternatives_can_be_searched_from_another_station() {
     }
 }
 
+/// Where the way back starts with a walk (10 minutes from ZRW to ZRC, 5 to
+/// change), every train is offered once, setting off in time for it.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn alternatives_after_a_walk_each_leave_in_time_for_their_train() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let unlink = "DELETE FROM fixed_links WHERE from_crs = 'ZRW'";
+    let _walk = FixtureCleanup::new(
+        &pool,
+        vec![
+            unlink.to_string(),
+            "DELETE FROM tiploc_crs WHERE tiploc = 'RPTSTW'".to_string(),
+        ],
+    )
+    .await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    exec(
+        &pool,
+        "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+         VALUES ('RPTSTW', 'ZRW', 'Replan W', 'RPW', 1)",
+    )
+    .await;
+    exec(
+        &pool,
+        "INSERT INTO fixed_links (mode, from_crs, to_crs, minutes, valid_from, valid_to, \
+             days_mask, source_sequence) \
+         VALUES ('WALK', 'ZRW', 'ZRC', 10, '0000', '2359', '1111111', 1)",
+    )
+    .await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, leg_id) = create_journey(&router, &token).await;
+    let (status, found) = call(
+        &router,
+        "GET",
+        &format!("/Journeys/{journey_id}/legs/{leg_id}/alternatives?cause=missed&from=ZRW"),
+        Some(&token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let offered: Vec<(&str, chrono::DateTime<chrono::Utc>)> = found["suggestions"]
+        .as_array()
+        .expect("suggestions")
+        .iter()
+        .map(|suggestion| {
+            let train = suggestion["legs"]
+                .as_array()
+                .expect("legs")
+                .iter()
+                .find_map(|leg| leg["trainUid"].as_str())
+                .unwrap_or_else(|| panic!("a train in {suggestion}"));
+            (train, instant_of(&suggestion["departure"]))
+        })
+        .collect();
+    for (uid, hour, minute) in [("RP0002", 10, 15), ("RP0003", 10, 45)] {
+        let times: Vec<_> = offered
+            .iter()
+            .filter(|(train, _)| *train == uid)
+            .map(|(_, departure)| *departure)
+            .collect();
+        assert_eq!(times, [london_at(0, hour, minute)], "{uid} in {found}");
+    }
+}
+
 /// The set says what the leg's train has done (DS-534): not left, left but
 /// not arrived, arrived. Facts only: all three still answer 200 for a miss.
 #[tokio::test]

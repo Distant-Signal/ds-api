@@ -116,13 +116,13 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::NaiveDate;
 use common::tfl_stops::TflStopLine;
-use schedule_query::{ChangeTime, InterchangeData, minimum_change_time};
+use schedule_query::InterchangeData;
 use serde::Serialize;
 use sqlx::PgPool;
 use trip_planner::{AccessEnd, AccessLink};
 
 use crate::data::tfl_stops::{self, TflStopSummary};
-use crate::data::trip_planning_itinerary::{PlannedItinerary, PlannedLeg, SegmentResult};
+use crate::data::trip_planning_itinerary::{PlannedLeg, SegmentResult};
 
 /// 4.5 km/h.
 pub const WALK_METRES_PER_MINUTE: f64 = 75.0;
@@ -2183,17 +2183,8 @@ impl AccessEnds {
     /// replaces on these legs): the stop end's code (a stop id, not a CRS)
     /// becomes `originCrs`/`destinationCrs` `null` with the stop as
     /// `originStop`/`destinationStop`; a ride names its line and the stop at
-    /// the station's end; each carries `access`. With `depart_after`, an
-    /// itinerary that starts with an access leg leaves as late as still
-    /// makes its first train (the search starts the leg at the requested
-    /// time), its first train's departure less the legs before it and the
-    /// minimum change time there.
-    pub fn finish_legs(
-        &self,
-        segments: &mut [SegmentResult],
-        interchange: &InterchangeData,
-        depart_after: bool,
-    ) {
+    /// the station's end; each carries `access`.
+    pub fn finish_legs(&self, segments: &mut [SegmentResult]) {
         let last = segments.len().saturating_sub(1);
         for (index, segment) in segments.iter_mut().enumerate() {
             let origin = self.origin.as_ref().filter(|_| index == 0);
@@ -2204,9 +2195,6 @@ impl AccessEnds {
             for itinerary in &mut segment.itineraries {
                 for leg in &mut itinerary.legs {
                     self.finish_leg(leg, origin, destination);
-                }
-                if depart_after && origin.is_some() {
-                    leave_just_in_time(itinerary, interchange);
                 }
             }
         }
@@ -2278,52 +2266,6 @@ impl AccessEnds {
             board_stop: candidate.board_stop.clone(),
             alight_stop: candidate.alight_stop.clone(),
         }));
-    }
-}
-
-/// See [`AccessEnds::finish_legs`].
-fn leave_just_in_time(itinerary: &mut PlannedItinerary, interchange: &InterchangeData) {
-    let starts_with_access = matches!(
-        itinerary.legs.first(),
-        Some(PlannedLeg::Transfer { access: Some(access), .. })
-            if access.end == AccessLegEnd::Origin
-    );
-    if !starts_with_access {
-        return;
-    }
-    let Some(train) = itinerary
-        .legs
-        .iter()
-        .position(|leg| matches!(leg, PlannedLeg::Train { .. }))
-    else {
-        return;
-    };
-    let before: u32 = itinerary.legs[..train]
-        .iter()
-        .map(|leg| match leg {
-            PlannedLeg::Transfer { minutes, .. } => (*minutes).max(0).unsigned_abs(),
-            PlannedLeg::Train { .. } => 0,
-        })
-        .sum();
-    let PlannedLeg::Train {
-        departure_min,
-        from_tiploc,
-        train_uid,
-        ..
-    } = &itinerary.legs[train]
-    else {
-        return;
-    };
-    let change = match minimum_change_time(interchange, from_tiploc) {
-        ChangeTime::Finite(minutes) => minutes,
-        ChangeTime::NoInterchange => 0,
-    } + interchange.modal_change.extra_for(train_uid);
-    let latest = departure_min.saturating_sub(before + change);
-    if latest > itinerary.departure_min {
-        itinerary.total_duration_minutes = itinerary
-            .total_duration_minutes
-            .saturating_sub(latest - itinerary.departure_min);
-        itinerary.departure_min = latest;
     }
 }
 

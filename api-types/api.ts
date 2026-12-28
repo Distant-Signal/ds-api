@@ -7208,6 +7208,13 @@ count?: number,
  */
 direct?: string, 
 /**
+ * Additive (2026-12-28, DS-1067), with `count` only: where to page on
+ * from, the `departAfter` (or, for an arrive-by plan, the `arriveBy`)
+ * of the next request. It can find a journey already listed again.
+ * Absent when there is nothing more to find on the service date.
+ */
+resumeFrom?: SegmentClock, 
+/**
  * Additive (2026-11-29, DS-798): the extra minutes to change trains
  * every change was planned with (`extraChangeMinutes`, or the signed-in
  * caller's stored setting), only when more than 0. Absent with

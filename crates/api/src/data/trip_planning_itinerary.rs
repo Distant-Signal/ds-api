@@ -2489,6 +2489,175 @@ pub fn waypoint_ready_min(
     }
 }
 
+/// When a journey can set off and still make its first train
+/// ([`latest_start`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LatestStart {
+    /// It has no train: a walk can start any time.
+    Anytime,
+    /// The latest start of each segment up to the one with the first train,
+    /// so the first is the journey's own.
+    By(Vec<u32>),
+    /// No start makes it: the way to the train doesn't run early enough.
+    Never,
+}
+
+/// The latest a traveller can set off on journey `journey` and still make its
+/// first train: its departure or, when transfers come before it, that less
+/// their minutes and the change time where it is boarded (the rule every
+/// search applies to a boarding after a walk; `extra` is the traveller's own
+/// extra change minutes, DS-798). A segment that is only a walk to a waypoint
+/// also leaves time to change there. Each transfer must still run, in the
+/// same minutes, when it starts ([`latest_walk_start`]).
+pub fn latest_start(
+    segments: &[SegmentResult],
+    journey: usize,
+    interchange: &InterchangeData,
+    date: NaiveDate,
+    extra: u32,
+) -> LatestStart {
+    let journeys: Option<Vec<&PlannedItinerary>> = segments
+        .iter()
+        .map(|segment| segment.itineraries.get(journey))
+        .collect();
+    let Some(journeys) = journeys else {
+        return LatestStart::Anytime;
+    };
+    let is_train = |leg: &PlannedLeg| matches!(leg, PlannedLeg::Train { .. });
+    let Some(first) = journeys.iter().position(|it| it.legs.iter().any(is_train)) else {
+        return LatestStart::Anytime;
+    };
+    let mut starts = Vec::new();
+    // When the segment after the one looked at sets off, and from where.
+    let mut next: Option<(u32, Option<&str>)> = None;
+    for itinerary in journeys[..=first].iter().rev() {
+        let walks = itinerary
+            .legs
+            .iter()
+            .position(is_train)
+            .unwrap_or(itinerary.legs.len());
+        let there_by = match (next, itinerary.legs.get(walks)) {
+            (Some((start, tiploc)), _) => {
+                start.checked_sub(waypoint_change_minutes(interchange, tiploc, extra))
+            }
+            (
+                None,
+                Some(PlannedLeg::Train {
+                    departure_min,
+                    from_tiploc,
+                    train_uid,
+                    ..
+                }),
+            ) if walks > 0 => {
+                let change = match schedule_query::minimum_change_time(interchange, from_tiploc) {
+                    schedule_query::ChangeTime::Finite(minutes) => minutes,
+                    schedule_query::ChangeTime::NoInterchange => 0,
+                } + interchange.modal_change.extra_for(train_uid)
+                    + extra;
+                departure_min.checked_sub(change)
+            }
+            (None, Some(PlannedLeg::Train { departure_min, .. })) => Some(*departure_min),
+            (None, _) => None,
+        };
+        let Some(start) = there_by
+            .and_then(|by| latest_walk_start(&itinerary.legs[..walks], by, interchange, date))
+        else {
+            return LatestStart::Never;
+        };
+        starts.push(start);
+        next = Some((start, itinerary.departure_tiploc.as_deref()));
+    }
+    starts.reverse();
+    LatestStart::By(starts)
+}
+
+/// The latest start of `walks`, transfers taken one after the other, that
+/// ends by `there_by` with each running when it starts, in the minutes
+/// planned: a link has hours, and can take longer at other times of day.
+/// `None` when no start in the day before does. A transfer that is no fixed
+/// link has no hours known, so it is taken to run.
+fn latest_walk_start(
+    walks: &[PlannedLeg],
+    there_by: u32,
+    interchange: &InterchangeData,
+    date: NaiveDate,
+) -> Option<u32> {
+    let mut total = 0;
+    let mut links = Vec::new();
+    for leg in walks {
+        let PlannedLeg::Transfer {
+            mode,
+            origin_crs,
+            destination_crs,
+            minutes,
+            ..
+        } = leg
+        else {
+            continue;
+        };
+        let mut rows = origin_crs.as_deref().map_or_else(Vec::new, |from| {
+            schedule_query::links_in_lookup_order(interchange, from)
+        });
+        rows.retain(|link| {
+            link.mode == *mode
+                && link.minutes == *minutes
+                && Some(&link.to_crs) == destination_crs.as_ref()
+        });
+        if !rows.is_empty() {
+            links.push((total, rows));
+        }
+        total += (*minutes).max(0).unsigned_abs();
+    }
+    let last = there_by.checked_sub(total)?;
+    (last.saturating_sub(1440)..=last).rev().find(|start| {
+        links.iter().all(|(after, rows)| {
+            let window = schedule_query::LinkWindow::new(date, start + after);
+            rows.iter().any(|link| window.applies(link))
+        })
+    })
+}
+
+/// Every journey that starts with a transfer sets off as late as still makes
+/// its first train ([`latest_start`]), at the departure its leg shows. Run
+/// after the live overlay, which can move that train either way.
+///
+/// A depart-after search starts the transfer at the time asked, so without
+/// this the journey seems to leave then: it looks longer than it is, and a
+/// next search a minute after it left finds the same train again. An
+/// arrive-by search starts it for the departure it knew: too late, once the
+/// train turns out to be less late than that. A journey no start makes keeps
+/// its own ([`LatestStart::Never`]; the overlay marks it infeasible).
+pub fn leave_just_in_time(
+    segments: &mut [SegmentResult],
+    interchange: &InterchangeData,
+    date: NaiveDate,
+    extra: u32,
+) {
+    let journeys = segments.first().map_or(0, |first| first.itineraries.len());
+    let mut moved = false;
+    for journey in 0..journeys {
+        let LatestStart::By(starts) = latest_start(segments, journey, interchange, date, extra)
+        else {
+            continue;
+        };
+        let first_train = starts.len() - 1;
+        for (index, start) in starts.into_iter().enumerate() {
+            let itinerary = &mut segments[index].itineraries[journey];
+            // Only a walk: all of it moves. Otherwise the train stays.
+            if index < first_train {
+                itinerary.arrival_min = start + itinerary.total_duration_minutes;
+                moved = true;
+            }
+            itinerary.departure_min = start;
+            itinerary.total_duration_minutes = itinerary.arrival_min.saturating_sub(start);
+        }
+    }
+    // A later segment's `departAfter` follows the arrival before it.
+    if moved && segments[0].depart_after_min.is_some() {
+        set_waypoint_ready_mins(segments, interchange, extra);
+    }
+}
+
 /// A joint plan's (each segment's itineraries aligned journey by journey,
 /// as [`plan_trip`] returns them) `depart_after_min` for every segment
 /// after the first: the earliest any journey can leave that waypoint
@@ -3367,6 +3536,176 @@ mod tests {
 
     fn date() -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 9, 23).unwrap()
+    }
+
+    /// From AAA by the Tube `links` (`from`, `to`, minutes, first and last
+    /// `HHMM`) and the train BBB to CCC at `departs`, 5 minutes to change:
+    /// what [`latest_start`] says, and the plan after [`leave_just_in_time`].
+    /// The train is planned at `departs` and then found to leave at `left`.
+    fn set_off(
+        links: &[(&str, &str, i32, &str, &str)],
+        waypoints: &[&str],
+        time: TimeBound,
+        departs: u32,
+        left: u32,
+    ) -> (LatestStart, Vec<SegmentResult>) {
+        let mut interchange = interchange_with_change_times(
+            &[("AAA", "A"), ("BBB", "B"), ("CCC", "C"), ("DDD", "D")],
+            &[("A", 5), ("B", 5), ("C", 5), ("D", 5)],
+        );
+        for (from, to, minutes, first, last) in links {
+            interchange
+                .fixed_links_from_crs
+                .entry((*from).to_string())
+                .or_default()
+                .push(schedule_query::FixedLink {
+                    mode: "TUBE".to_string(),
+                    to_crs: (*to).to_string(),
+                    minutes: *minutes,
+                    valid_from: (*first).to_string(),
+                    valid_to: (*last).to_string(),
+                    days_mask: "1111111".to_string(),
+                    operator: schedule_query::OperatorId::UNKNOWN,
+                    only_without: schedule_query::OperatorId::UNKNOWN,
+                });
+        }
+        let connections = vec![conn("U1", "B", "C", departs, departs + 30)];
+        let waypoints: Vec<String> = waypoints.iter().map(ToString::to_string).collect();
+        let mut segments = plan_trip(&TripPlanInput {
+            search: SegmentSearch {
+                prefer: None,
+                connections: &connections,
+                interchange: &interchange,
+                date: date(),
+                results: "fastest",
+                max_changes: 4,
+                overlay: None,
+                restrictions: None,
+                alternatives: false,
+            },
+            passes: None,
+            avoid: &AvoidLists::default(),
+            origin_crs: "AAA",
+            waypoints: &waypoints,
+            waypoint_codes: None,
+            destination_crs: "CCC",
+            vias: &[],
+            via_search: None,
+            time,
+        })
+        .unwrap();
+        for leg in segments
+            .iter_mut()
+            .flat_map(|segment| &mut segment.itineraries[0].legs)
+        {
+            if let PlannedLeg::Train { departure_min, .. } = leg {
+                *departure_min = left;
+            }
+        }
+        let latest = latest_start(&segments, 0, &interchange, date(), 0);
+        leave_just_in_time(&mut segments, &interchange, date(), 0);
+        (latest, segments)
+    }
+
+    #[test]
+    fn a_leading_transfer_starts_while_it_still_runs_in_the_same_minutes() {
+        let depart = TimeBound::DepartAfter;
+        let at = |hour: u32, minute: u32| hour * 60 + minute;
+        let starts = |links: &[(&str, &str, i32, &str, &str)], time, departs, left| {
+            let (latest, segments) = set_off(links, &[], time, departs, left);
+            let itinerary = &segments[0].itineraries[0];
+            assert_eq!(
+                itinerary.total_duration_minutes,
+                itinerary.arrival_min - itinerary.departure_min
+            );
+            (latest, itinerary.departure_min)
+        };
+        let by = |start: u32| (LatestStart::By(vec![start]), start);
+
+        // 14 minutes until 19:00, 19 from 19:01: for the 19:22, not 19:03.
+        let slower = [
+            ("AAA", "BBB", 14, "0000", "1900"),
+            ("AAA", "BBB", 19, "1901", "2359"),
+        ];
+        let train = at(19, 22);
+        assert_eq!(
+            starts(&slower, depart(at(18, 0)), train, train),
+            by(at(19, 0))
+        );
+        // Earlier in the day the hours change nothing.
+        let train = at(18, 22);
+        assert_eq!(
+            starts(&slower, depart(at(17, 0)), train, train),
+            by(at(18, 3))
+        );
+        // Searched by arrival, on a train then found to leave later.
+        assert_eq!(
+            starts(
+                &slower,
+                TimeBound::ArriveBy(at(20, 30)),
+                at(18, 50),
+                at(19, 22)
+            ),
+            by(at(19, 0))
+        );
+
+        // The last is at 23:59: for the 00:30, not 00:15.
+        let evening = [("AAA", "BBB", 10, "0500", "2359")];
+        let train = at(24, 30);
+        assert_eq!(
+            starts(&evening, depart(at(23, 50)), train, train),
+            by(at(23, 59))
+        );
+        // One that runs all night can start after midnight.
+        let all_night = [("AAA", "BBB", 10, "0000", "2359")];
+        assert_eq!(
+            starts(&all_night, depart(at(23, 50)), train, train),
+            by(at(24, 15))
+        );
+
+        // Two links, each by its own start: the second's last is at 22:00.
+        let two = [
+            ("AAA", "DDD", 10, "0000", "2359"),
+            ("DDD", "BBB", 10, "0500", "2200"),
+        ];
+        let train = at(23, 0);
+        assert_eq!(
+            starts(&two, depart(at(21, 0)), train, train),
+            by(at(21, 50))
+        );
+
+        // The first Tube is at 05:30, and the 06:00 left at 05:40.
+        let first = [("AAA", "BBB", 10, "0530", "2359")];
+        assert_eq!(
+            starts(&first, depart(at(5, 30)), at(6, 0), at(5, 40)),
+            (LatestStart::Never, at(5, 30))
+        );
+    }
+
+    #[test]
+    fn a_walk_to_a_waypoint_starts_in_time_for_the_train_after_it() {
+        let (latest, segments) = set_off(
+            &[("AAA", "BBB", 10, "0000", "2359")],
+            &["BBB"],
+            TimeBound::DepartAfter(420),
+            480,
+            480,
+        );
+        // 5 minutes to change at BBB, then the 08:00.
+        assert_eq!(latest, LatestStart::By(vec![465, 480]));
+        let times: Vec<(u32, u32, u32)> = segments
+            .iter()
+            .map(|segment| {
+                let itinerary = &segment.itineraries[0];
+                (
+                    itinerary.departure_min,
+                    itinerary.arrival_min,
+                    itinerary.total_duration_minutes,
+                )
+            })
+            .collect();
+        assert_eq!(times, [(465, 475, 10), (480, 510, 30)]);
+        assert_eq!(segments[1].depart_after_min, Some(480));
     }
 
     #[test]
