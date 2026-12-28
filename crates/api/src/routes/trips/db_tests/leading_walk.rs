@@ -328,6 +328,61 @@ async fn paging_past_an_all_day_walk_ends_with_the_trains() {
     cleanup(&pool).await;
 }
 
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn departures_leave_just_in_time_and_list_a_ride_with_no_train_once() {
+    let pool = connect().await;
+    seed(&pool).await;
+    let router = test_router(test_app(pool.clone()));
+    let _on = set_departures_for_tests(true);
+    let ask = async |ends: &str, query: &str| {
+        let (status, body) = get(
+            router.clone(),
+            format!("/Trips/plan?{ends}&date={DATE}&results=departures&{query}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        body
+    };
+    let departures = |body: &Value| -> Vec<String> {
+        body["journeys"]
+            .as_array()
+            .expect("journeys")
+            .iter()
+            .map(|journey| journey["departure"]["time"].as_str().expect("time")[..5].to_string())
+            .collect()
+    };
+
+    // The Tube and the change, then the 08:00 and the 09:00.
+    let body = ask("origin=ZUX&destination=ZUW", "departAfter=07:00").await;
+    assert_eq!(departures(&body), ["07:45", "08:45"], "{body:?}");
+    assert!(body.get("resumeFrom").is_none(), "{body:?}");
+    let first = ask("origin=ZUX&destination=ZUW", "departAfter=07:00&count=1").await;
+    assert_eq!(departures(&first), ["07:45"]);
+    assert_eq!(first["resumeFrom"]["time"], "07:46:00");
+
+    // The Tube on its own does not hide the train that later beats it, nor
+    // take its place. No other could, so that is the last page.
+    let body = ask("origin=ZUY&destination=ZUX", "departAfter=07:00&count=1").await;
+    assert_eq!(departures(&body), ["07:00", "07:20"], "{body:?}");
+    assert!(body.get("resumeFrom").is_none(), "{body:?}");
+    assert!(body.get("searchCutShort").is_none(), "{body:?}");
+
+    // Arriving by a time: the Tube as late as it can be, after the trains.
+    let body = ask("origin=ZUY&destination=ZUX", "arriveBy=07:40").await;
+    assert_eq!(departures(&body), ["07:20", "07:30"], "{body:?}");
+    assert_eq!(
+        body["segments"][0]["itineraries"][0]["legs"][0]["trainUid"],
+        "TLWK07"
+    );
+    // Even when the Tube has to leave before the train that beats it.
+    let body = ask("origin=ZUY&destination=ZUX", "arriveBy=07:26").await;
+    assert_eq!(departures(&body), ["07:20", "07:14"], "{body:?}");
+
+    cleanup(&pool).await;
+}
+
 /// From ZUX the Tube is the only way, and here it stops from 00:30 to 05:30.
 /// A search in between finds nothing, but the day isn't over: paging goes on
 /// from when it starts again, and ends after the last train.
@@ -371,4 +426,193 @@ async fn paging_goes_on_when_the_only_ride_starts_again() {
             (vec![], Value::Null),
         ]
     );
+}
+
+/// Nobody can set off at 05:00, but the Tube opens before the trains leave.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn departures_wait_for_the_only_ride_to_start() {
+    let pool = connect().await;
+    seed(&pool).await;
+    exec(
+        &pool,
+        "UPDATE fixed_links SET valid_from = '0730' WHERE from_crs = 'ZUX'",
+    )
+    .await;
+    let router = test_router(test_app(pool.clone()));
+    let _on = set_departures_for_tests(true);
+    let (status, body) = get(
+        router,
+        format!(
+            "/Trips/plan?origin=ZUX&destination=ZUW&date={DATE}&results=departures\
+             &departAfter=05:00"
+        ),
+    )
+    .await;
+    cleanup(&pool).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let expected = [("07:45", "TLWK08"), ("08:45", "TLWK09")];
+    assert_eq!(
+        journeys(&body),
+        expected.map(|(time, uid)| (time.to_string(), uid.to_string())),
+        "{body:?}"
+    );
+}
+
+/// The ride the first train gets to too early is waited for, and does not hide
+/// the train that gets there once it runs.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn departures_wait_for_a_ride_on_the_way_to_start() {
+    let pool = connect().await;
+    seed(&pool).await;
+    // ZUY to ZUW by the 08:00 or the 09:00, then the Tube to ZUX from 09:15.
+    exec(
+        &pool,
+        "UPDATE fixed_links SET to_crs = 'ZUW', valid_from = '0915' WHERE from_crs = 'ZUX'",
+    )
+    .await;
+    let router = test_router(test_app(pool.clone()));
+    let _on = set_departures_for_tests(true);
+    let mut pages = Vec::new();
+    for query in [
+        "departAfter=07:30&results=departures",
+        "departAfter=07:30&results=departures&count=1",
+        "arriveBy=09:45&results=departures",
+        "arriveBy=09:39&results=departures",
+        // Every other plan takes the ride at once or not at all.
+        "departAfter=07:30&results=options",
+    ] {
+        let (status, body) = get(
+            router.clone(),
+            format!("/Trips/plan?origin=ZUY&destination=ZUX&date={DATE}&{query}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body:?}");
+        let clock = |end: &Value| end["time"].as_str().expect("a time")[..5].to_string();
+        let times: Vec<String> = body["journeys"]
+            .as_array()
+            .expect("journeys")
+            .iter()
+            .map(|journey| {
+                format!(
+                    "{}-{}",
+                    clock(&journey["departure"]),
+                    clock(&journey["arrival"])
+                )
+            })
+            .collect();
+        pages.push(times.join(" "));
+    }
+    cleanup(&pool).await;
+    assert_eq!(
+        pages,
+        [
+            "08:00-09:25 09:00-09:40",
+            "08:00-09:25",
+            "07:20-07:25 08:00-09:25 09:00-09:40",
+            "07:20-07:25 08:00-09:25",
+            "",
+        ]
+    );
+}
+
+/// A page covers four hours and the first train after them.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn departures_cover_four_hours_a_page() {
+    let pool = connect().await;
+    seed(&pool).await;
+    let router = test_router(test_app(pool.clone()));
+    let _on = set_departures_for_tests(true);
+    let mut pages = Vec::new();
+    for time in [
+        "departAfter=04:30",
+        "departAfter=08:31",
+        "departAfter=03:00",
+        "arriveBy=13:00",
+        "arriveBy=08:59",
+        "arriveBy=20:00",
+    ] {
+        let (status, body) = get(
+            router.clone(),
+            format!("/Trips/plan?origin=ZUX&destination=ZUW&date={DATE}&results=departures&{time}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{time}: {body:?}");
+        assert!(body.get("searchCutShort").is_none(), "{time}: {body:?}");
+        let trains: Vec<String> = journeys(&body).into_iter().map(|(_, uid)| uid).collect();
+        pages.push((trains.join(" "), body["resumeFrom"]["time"].clone()));
+    }
+    cleanup(&pool).await;
+    let expected = [
+        ("TLWK08 TLWK09", Value::from("08:46:00")),
+        ("TLWK09", Value::Null),
+        ("TLWK08", Value::from("07:46:00")),
+        ("TLWK08 TLWK09", Value::from("08:29:00")),
+        ("TLWK08", Value::Null),
+        ("TLWK09", Value::from("09:29:00")),
+    ];
+    assert_eq!(pages, expected.map(|(uid, next)| (uid.to_string(), next)));
+}
+
+/// The Tube last runs at 22:00. A page that runs out of time before it knows
+/// when a train beats it goes on from the next minute, not past the 22:02.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn departures_out_of_time_beside_a_ride_skip_nothing() {
+    let pool = connect().await;
+    seed(&pool).await;
+    exec(
+        &pool,
+        "UPDATE fixed_links SET minutes = 40, valid_to = '2200' WHERE from_crs = 'ZUX'",
+    )
+    .await;
+    for (uid, from, dep, to, arr) in [
+        ("TLWK22", "TLWKA", "22:02", "TLWKC", "22:10"),
+        ("TLWK23", "TLWKC", "22:20", "TLWKB", "22:45"),
+    ] {
+        exec(
+            &pool,
+            &format!(
+                "INSERT INTO schedule_calling_points_full \
+                     (service_date, uid, seq, tiploc, kind, booked_departure, public_departure, \
+                      booked_arrival, public_arrival, day_offset, can_board, can_alight) VALUES \
+                 ('{DATE}', '{uid}', 1, '{from}', 'origin', '{dep}', '{dep}', NULL, NULL, 0, TRUE, TRUE), \
+                 ('{DATE}', '{uid}', 2, '{to}', 'terminate', NULL, NULL, '{arr}', '{arr}', 0, TRUE, TRUE)"
+            ),
+        )
+        .await;
+    }
+    let router = test_router(test_app(pool.clone()));
+    let _spent = set_departures_budget_for_tests(std::time::Duration::ZERO);
+    let (mut from, mut resumed, mut trains) = ("21:58".to_string(), Vec::new(), Vec::new());
+    for _ in 0..8 {
+        let (status, body) = get(
+            router.clone(),
+            format!(
+                "/Trips/plan?origin=ZUX&destination=ZUY&date={DATE}&results=departures\
+                 &departAfter={from}"
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        for itinerary in body["segments"][0]["itineraries"].as_array().unwrap() {
+            for leg in itinerary["legs"].as_array().unwrap() {
+                trains.extend(leg["trainUid"].as_str().map(String::from));
+            }
+        }
+        let Some(next) = body["resumeFrom"]["time"].as_str() else {
+            break;
+        };
+        from = next[..5].to_string();
+        resumed.push(from.clone());
+    }
+    cleanup(&pool).await;
+    assert_eq!(resumed.first().map(String::as_str), Some("21:59"));
+    assert_eq!(trains, ["TLWK22", "TLWK23"], "{resumed:?}");
 }

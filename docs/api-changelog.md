@@ -40,6 +40,109 @@ the same answer.
 - The calendar event of a journey with no train ends when its last leg does.
   Before, it had an end only with a single leg.
 
+## 2026-12-28: the next few departures in one plan (DS-1068)
+
+`GET /Trips/plan` takes `results=departures`, for a list of departures instead
+of one journey. **Off unless `TRIP_PLAN_DEPARTURES` is true**, and then refused
+with the same `400` as before. Nothing changes for any other request.
+
+It serves the next `count` sensible departures (1 to 8, 5 unless asked) after
+`departAfter`, or the last ones that arrive by `arriveBy`, in departure order.
+It works with waypoints, `via`, the avoid lists, `operator`, `avoidOperator`,
+`acrossMidnight`, `live` and a TfL stop at either end. `maxChanges` is a hard
+limit with the default of `results=options`, and the same limit on waypoints
+and vias applies. `direct` and `preferOperator` are `400`s.
+
+- A journey is left out when another leaves no earlier, arrives no later and
+  has no more changes, or when one already listed with as many changes leaves up
+  to 5 minutes before it and arrives no later. A direct train is never left out
+  for either, so a stopping train that a faster one overtakes is listed.
+- A walk or a Tube ride that isn't running yet is waited for, first or on the
+  way, as a train is. A transfer can then start later than the leg before it
+  ends. It has no times of its own, so take when it ends from the next leg or
+  from the journey's `arrival`, not from its `minutes`. Every other kind of plan
+  still takes such a ride at once or not at all, so it can find nothing where
+  this finds a journey.
+- A walk or a Tube ride with no train can start at any time, so each page it
+  is found for lists it once, as near the time asked for as it can be: first
+  (`arriveBy`: last). A quicker train later on is still listed. The walk is not
+  one of the `count`, so drop it from every page but the first.
+- `count` is echoed. More are served when several leave (`arriveBy`: arrive) in
+  the same minute as the last, so that a page never splits them.
+- Up to two other routes come after the departures, in the same aligned lists.
+  Their `labels` hold `{"kind": "alternative", "viaCrs": ...}`; every other
+  journey's `labels` are `[]`. They are on top of `count` and not in departure
+  order. `alternatives=false` turns them off: use it for every page but the
+  first.
+- A page covers four hours of the day (`TRIP_PLAN_DEPARTURES_PAGE_MINUTES`, 240
+  unless set) from `departAfter`, or up to `arriveBy`, so it can have fewer than
+  `count`. It then lists the first departure after them too (arrive by: the last
+  one before), if the search has already found it, and `resumeFrom` goes on from
+  past that. It isn't listed when it leaves (`arriveBy`: arrives) in the same
+  minute as others and they would make more than `count`, nor with a TfL stop at
+  an end: the next page has it. With no departure in the four hours, the page
+  goes on to the first one after and ends there. A walk or a Tube ride with no
+  train is not a departure here. However few there are, a page with a
+  `resumeFrom` is not the last, and one without it is: nothing is left within
+  the two days it can ask about. The page after a `resumeFrom` can still turn
+  out to be empty. An empty page with no `resumeFrom` is the end. With
+  `acrossMidnight` a page can be empty and have one, when what one date has left
+  is worse than a later train of the other's: go on from it.
+- `resumeFrom` means what it does with `count` (below): the `departAfter`
+  (`arriveBy` for an arrive-by plan) and `dayOffset` of the next page, absent
+  when nothing more is left. There is also none when the next page would start
+  two days or more after `date`: ask again with a later `date`. Use it rather
+  than a time worked out from the journeys: the search can know of a later
+  departure with others still to be found before it. With `acrossMidnight`, keep
+  that while `resumeFrom.dayOffset` is 1 and drop it otherwise.
+- For the first page the other way, ask as for `results=options`: `arriveBy` a
+  minute before the earliest arrival, or `departAfter` a minute after the last
+  departure, of the journeys not labelled `alternative` that take a train. That
+  page has a `resumeFrom` of its own.
+- **Paging can still miss a journey**, in these cases:
+  - Where a walk or a Tube ride goes the whole way, a train that would save less
+    than 5 minutes on it. With a waypoint or a `via` it can be one that saves
+    more, in the minutes when the ride stops running or starts to take longer.
+  - Paging back, one that left before the first page's time and arrives after the
+    first of its journeys does, if it has fewer changes than that or is a direct
+    train that was overtaken: it is on neither page. Asking from an earlier
+    `departAfter` lists it.
+  - With a waypoint or a `via`, a direct train that is overtaken.
+  - With `acrossMidnight`, one that leaves up to 5 minutes after another and
+    arrives no sooner, if it has more changes.
+  - With a TfL stop at an end and a ride that goes the whole way, one more than
+    two hours from the time asked for, when no train is found in those two
+    hours. The ride is judged on the waits at the time asked for, so one that
+    only a longer wait would make worth taking can leave before the train the
+    page goes on to. With no such train, the page has the ride alone. It has a
+    `resumeFrom` and `searchCutShort` if a train could beat the ride with 15
+    minutes more to wait, and neither if none could. With a waypoint or a
+    `via` too, nothing tells when a train could beat the ride: the page goes
+    no further than the two hours, and has both fields while trains still run.
+  - One whose live times change between two requests.
+- `searchCutShort` is `true` when the search stopped at a limit before it had
+  `count`, and absent otherwise. It is absent when the page's four hours are
+  over, as that is a whole page. The limits are a time budget for the whole
+  request (`TRIP_PLAN_DEPARTURES_BUDGET_MS`, 2,000 unless set), a number of
+  searches, and, with a TfL stop at an end, two hours from the time asked for
+  once it has a train: the waits for its trains are worked out for that long. So
+  with a TfL stop it only means that there is more to come, not that the search
+  ran out of time. What it found is served, which can be nothing. `resumeFrom`
+  goes on from there.
+- A journey that no longer works on live times is planned again once, as with
+  `results=options`, but only if as much of the budget is left as the first plan
+  took, and never for a shorter page. Otherwise it stays on the page with
+  `liveFeasible: false`.
+- Only `TRIP_PLAN_DEPARTURES_SLOTS` (2 unless set) of the `TRIP_PLAN_SLOTS` plans
+  that run at once can be of this kind. When they are busy the answer is the
+  same `503` as when every slot is, while other plans still run.
+- With it on, the `400` for an unknown `results` names `departures` too.
+- Live times move between two requests, so drop a journey on trains already
+  shown.
+
+One request counts once against the rate limit, and reads live data once for
+all its journeys.
+
 ## 2026-12-28: a later search moves on past the last journey (DS-1067)
 
 Fixes to `GET /Trips/plan`, and one new field, `resumeFrom`. Asking again from a minute after the

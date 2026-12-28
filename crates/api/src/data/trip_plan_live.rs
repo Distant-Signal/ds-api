@@ -33,7 +33,9 @@ use trip_planner::ConnectionOverlay;
 
 use crate::data::journey::{JourneyStop, JourneyStopsRequest, StopStatus};
 use crate::data::trip_plan_darwin::{DarwinFill, StopDarwin};
-use crate::data::trip_planning_itinerary::{LatestStart, PlannedLeg, SegmentResult, latest_start};
+use crate::data::trip_planning_itinerary::{
+    LatestStart, PlannedLeg, SegmentResult, latest_start, transfer_end, waits_for_links,
+};
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -105,9 +107,10 @@ pub const ORIGIN_LOOKBACK_MINUTES: u32 = 60;
 pub const ORIGIN_LOOKBACK_TRAINS: usize = 20;
 
 impl LiveConfig {
-    /// The re-plan budget for a `results` mode (`"fastest"` or `"options"`).
+    /// The re-plan budget for a `results` mode: `"departures"` runs several
+    /// `"options"` searches a pass, so has its budget.
     pub fn max_replans_for(&self, results: &str) -> u32 {
-        if results == "options" {
+        if matches!(results, "options" | "departures") {
             self.max_replans_options
         } else {
             self.max_replans
@@ -1450,6 +1453,14 @@ fn change_minutes(interchange: &InterchangeData, tiploc: &str) -> u32 {
     reason = "the value is clamped to >= 0 first, and minute values fit easily; long but linear; splitting it would scatter its shared state across helpers"
 )]
 pub fn annotate(segments: &mut [SegmentResult], ctx: &LiveContext<'_>) {
+    let waits = waits_for_links(segments);
+    let after = |leg: &PlannedLeg, arrival: u32| match leg {
+        PlannedLeg::Transfer { .. } if waits => {
+            transfer_end(leg, arrival, ctx.interchange, ctx.date)
+        }
+        PlannedLeg::Transfer { minutes, .. } => arrival + (*minutes).max(0) as u32,
+        PlannedLeg::Train { .. } => arrival,
+    };
     for segment in segments.iter_mut() {
         for itinerary in &mut segment.itineraries {
             let mut feasible = true;
@@ -1459,10 +1470,8 @@ pub fn annotate(segments: &mut [SegmentResult], ctx: &LiveContext<'_>) {
             let mut previous_uid: Option<String> = None;
             for leg in &mut itinerary.legs {
                 match leg {
-                    PlannedLeg::Transfer { minutes, .. } => {
-                        if let Some(arrival) = previous_arrival.as_mut() {
-                            *arrival += (*minutes).max(0) as u32;
-                        }
+                    PlannedLeg::Transfer { .. } => {
+                        previous_arrival = previous_arrival.map(|arrival| after(leg, arrival));
                     }
                     PlannedLeg::Train {
                         train_uid,
@@ -1648,10 +1657,8 @@ pub fn annotate(segments: &mut [SegmentResult], ctx: &LiveContext<'_>) {
             let mut last_arrival = None;
             for leg in &itinerary.legs {
                 match leg {
-                    PlannedLeg::Transfer { minutes, .. } => {
-                        if let Some(arrival) = last_arrival.as_mut() {
-                            *arrival += (*minutes).max(0) as u32;
-                        }
+                    PlannedLeg::Transfer { .. } => {
+                        last_arrival = last_arrival.map(|arrival| after(leg, arrival));
                     }
                     PlannedLeg::Train { arrival_min, .. } => last_arrival = Some(*arrival_min),
                 }
@@ -2617,6 +2624,7 @@ mod tests {
         let annotated = |delay: i32| {
             let mut segments = plan_trip(&TripPlanInput {
                 search: SegmentSearch {
+                    series: None,
                     prefer: None,
                     connections: &connections,
                     interchange: &interchange,
@@ -2700,6 +2708,7 @@ mod tests {
         let annotated = |delay: Option<i32>, horizon_minutes: i64| {
             let mut segments = plan_trip(&TripPlanInput {
                 search: SegmentSearch {
+                    series: None,
                     prefer: None,
                     connections: &connections,
                     interchange: &interchange,
@@ -2990,6 +2999,7 @@ mod tests {
         let mut segments = crate::data::trip_planning_itinerary::plan_trip(
             &crate::data::trip_planning_itinerary::TripPlanInput {
                 search: crate::data::trip_planning_itinerary::SegmentSearch {
+                    series: None,
                     prefer: None,
                     connections: &connections,
                     interchange: &interchange,
@@ -3058,6 +3068,83 @@ mod tests {
         assert_eq!(itinerary.live_feasible, Some(true));
     }
 
+    /// U1 gets to B at 08:10, or 08:24 as it is late. The Tube on starts at
+    /// 09:00 whatever the train does: `results=departures` waits for it.
+    #[test]
+    fn a_late_train_still_waits_for_the_ride_after_it_to_start() {
+        use crate::data::trip_planning_itinerary::{
+            AvoidLists, SegmentSearch, SeriesSearch, TimeBound, TripPlanInput, plan_trip,
+        };
+        let connections = vec![conn("U1", "A", "B", 480, 490)];
+        let mut interchange = InterchangeData::default();
+        for (crs, tiploc) in [("AAA", "A"), ("BBB", "B"), ("CCC", "C")] {
+            interchange
+                .tiploc_to_crs
+                .insert(tiploc.to_string(), crs.to_string());
+            interchange
+                .crs_to_tiplocs
+                .insert(crs.to_string(), vec![tiploc.to_string()]);
+        }
+        interchange.fixed_links_from_crs.insert(
+            "BBB".to_string(),
+            vec![schedule_query::FixedLink {
+                mode: "TUBE".to_string(),
+                to_crs: "CCC".to_string(),
+                minutes: 10,
+                valid_from: "0900".to_string(),
+                valid_to: "2300".to_string(),
+                days_mask: "1111111".to_string(),
+                operator: schedule_query::OperatorId::UNKNOWN,
+                only_without: schedule_query::OperatorId::UNKNOWN,
+            }],
+        );
+        let mut segments = plan_trip(&TripPlanInput {
+            search: SegmentSearch {
+                series: Some(SeriesSearch::default()),
+                prefer: None,
+                connections: &connections,
+                interchange: &interchange,
+                date: date(),
+                results: "options",
+                max_changes: 2,
+                overlay: None,
+                restrictions: None,
+                alternatives: false,
+            },
+            passes: None,
+            avoid: &AvoidLists::default(),
+            origin_crs: "AAA",
+            waypoints: &[],
+            waypoint_codes: None,
+            destination_crs: "CCC",
+            vias: &[],
+            via_search: None,
+            time: TimeBound::DepartAfter(470),
+        })
+        .unwrap();
+        assert_eq!(segments[0].itineraries[0].arrival_min, 550);
+        let mut stops = vec![stop("A", None, Some(480)), stop("B", Some(490), None)];
+        stops[0].board = Some(board("x", Some(14), false));
+        annotate(
+            &mut segments,
+            &LiveContext {
+                date: date(),
+                now: utc(470),
+                config: &LiveConfig::default(),
+                interchange: &interchange,
+                chains: &chains_for(&connections, &HashSet::from(["U1".to_string()])),
+                lives: &HashMap::from([("U1".to_string(), profile(&stops, None, &[]))]),
+                snapshot: None,
+                overlaid: &HashSet::new(),
+                overlaid_read: &HashSet::new(),
+                change_extra_minutes: 0,
+            },
+        );
+        let itinerary = &segments[0].itineraries[0];
+        assert_eq!((itinerary.departure_min, itinerary.arrival_min), (494, 550));
+        assert_eq!(itinerary.live_feasible, Some(true));
+    }
+
     // -----------------------------------------------------------------------
     // DS-141: a change that relies on a late onward train
     // -----------------------------------------------------------------------
@@ -3107,6 +3194,7 @@ mod tests {
         let mut segments = crate::data::trip_planning_itinerary::plan_trip(
             &crate::data::trip_planning_itinerary::TripPlanInput {
                 search: crate::data::trip_planning_itinerary::SegmentSearch {
+                    series: None,
                     prefer: None,
                     connections: &connections,
                     interchange: &interchange,

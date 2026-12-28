@@ -568,6 +568,7 @@ mod tests {
             depart_after_min: None,
             arrive_by_min: None,
             no_result_reason: None,
+            reached: None,
         }]
     }
 

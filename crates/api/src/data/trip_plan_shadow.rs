@@ -777,6 +777,7 @@ pub(crate) mod tests {
         let avoid = AvoidLists::default();
         plan_trip(&TripPlanInput {
             search: SegmentSearch {
+                series: None,
                 connections: &connections,
                 interchange: data,
                 date: date(),

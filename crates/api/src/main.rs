@@ -201,9 +201,19 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
             data::trip_plan_slots::SLOTS_ENV,
             Some(&data::trip_plan_slots::DEFAULT_SLOTS.to_string()),
         )
+        .env(data::trip_plan_slots::DEPARTURES_SLOTS_ENV, None)
         .env("TRIP_PLAN_GRAPH_CACHE_DATES", None)
         .env("TRIP_PLAN_GRAPH_CACHE_MAX_AGE_SECS", None)
         .env("TRIP_PLAN_GRAPH_PREWARM_INTERVAL_SECS", None)
+        .env(data::trip_plan_departures::ENABLED_ENV, Some("false"))
+        .env(
+            data::trip_plan_departures::BUDGET_ENV,
+            Some(&data::trip_plan_departures::DEFAULT_BUDGET_MS.to_string()),
+        )
+        .env(
+            data::trip_plan_departures::PAGE_MINUTES_ENV,
+            Some(&data::trip_plan_departures::DEFAULT_PAGE_MINUTES.to_string()),
+        )
         .env("TRIP_PLAN_LIVE_ENABLED", Some(&live.enabled.to_string()))
         .env(
             "TRIP_PLAN_LIVE_MAX_REPLANS",
@@ -649,6 +659,7 @@ async fn server_main() -> anyhow::Result<()> {
         tokio::spawn(data::db_health::probe_loop(app.database.clone()));
     }
     data::trip_plan_slots::start();
+    data::trip_plan_departures::start();
 
     // L4 (2026-09-26 review): api-layer Origin check on every
     // session-cookie-bearing mutation, so the no-body routes described in

@@ -916,6 +916,7 @@ mod tests {
             depart_after_min: None,
             arrive_by_min: None,
             no_result_reason: None,
+            reached: None,
         }
     }
 
@@ -1363,6 +1364,7 @@ mod db_tests {
             depart_after_min: None,
             arrive_by_min: None,
             no_result_reason: None,
+            reached: None,
         }];
         attach_transfer_stops(&pool, &mut segments).await;
         let legs = serde_json::to_value(&segments[0].itineraries[0].legs).unwrap();
@@ -1532,6 +1534,7 @@ mod db_tests {
             depart_after_min: None,
             arrive_by_min: None,
             no_result_reason: None,
+            reached: None,
         };
         let mut segments = vec![
             itinerary(vec![

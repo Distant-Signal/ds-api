@@ -21,7 +21,8 @@ use crate::data::station_groups::{self, StationChoice};
 use crate::data::trip_planning_itinerary::LEGACY_DEFAULT_MAX_CHANGES;
 use crate::data::{
     operator_groups, planner_operators, planner_snapshot, tfl_access, transit_planning,
-    trip_plan_live, trip_plan_slots, trip_planning, trip_planning_itinerary, tube_link_walks,
+    trip_plan_departures, trip_plan_live, trip_plan_slots, trip_planning, trip_planning_itinerary,
+    tube_link_walks,
 };
 
 /// Hard cap on `?waypoints=`, enforced before any database read (2026-09-25
@@ -595,6 +596,70 @@ async fn parse_operator_filter(
 static LIVE_CONFIG: LazyLock<trip_plan_live::LiveConfig> =
     LazyLock::new(trip_plan_live::LiveConfig::from_env);
 
+/// Whether `results=departures` is on ([`trip_plan_departures::ENABLED_ENV`]).
+static DEPARTURES_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| trip_plan_live::env_bool(trip_plan_departures::ENABLED_ENV, false));
+
+/// A departures request's budget ([`trip_plan_departures::BUDGET_ENV`]).
+static DEPARTURES_BUDGET: LazyLock<std::time::Duration> = LazyLock::new(|| {
+    std::time::Duration::from_millis(env_or_default(
+        trip_plan_departures::BUDGET_ENV,
+        trip_plan_departures::DEFAULT_BUDGET_MS,
+    ))
+});
+
+/// [`DEPARTURES_ENABLED`], or a test's [`set_departures_for_tests`].
+fn departures_enabled() -> bool {
+    #[cfg(test)]
+    if let Some((enabled, _)) = DEPARTURES_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    *DEPARTURES_ENABLED
+}
+
+/// [`DEPARTURES_BUDGET`], or a test's.
+fn departures_budget() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some((_, budget)) = DEPARTURES_OVERRIDE.with(std::cell::Cell::get) {
+        return budget;
+    }
+    *DEPARTURES_BUDGET
+}
+
+#[cfg(test)]
+thread_local! {
+    static DEPARTURES_OVERRIDE: std::cell::Cell<Option<(bool, std::time::Duration)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Switches `results=departures` on the current thread until the returned
+/// guard is dropped (as [`set_in_search_for_tests`]). The budget is out of a
+/// slow test database's way.
+#[cfg(test)]
+#[must_use = "the override is lifted as soon as the guard is dropped"]
+fn set_departures_for_tests(enabled: bool) -> DeparturesOverride {
+    let budget = std::time::Duration::from_secs(60);
+    DEPARTURES_OVERRIDE.with(|cell| cell.set(Some((enabled, budget))));
+    DeparturesOverride(())
+}
+
+/// `results=departures` on, with `budget`.
+#[cfg(test)]
+#[must_use = "the override is lifted as soon as the guard is dropped"]
+fn set_departures_budget_for_tests(budget: std::time::Duration) -> DeparturesOverride {
+    DEPARTURES_OVERRIDE.with(|cell| cell.set(Some((true, budget))));
+    DeparturesOverride(())
+}
+
+#[cfg(test)]
+struct DeparturesOverride(());
+
+#[cfg(test)]
+impl Drop for DeparturesOverride {
+    fn drop(&mut self) {
+        DEPARTURES_OVERRIDE.with(|cell| cell.set(None));
+    }
+}
+
 /// [`LIVE_CONFIG`], with a test's [`set_in_search_for_tests`] applied.
 fn live_config() -> std::borrow::Cow<'static, trip_plan_live::LiveConfig> {
     #[cfg(test)]
@@ -711,7 +776,7 @@ fn default_results() -> String {
 
 /// `GET /Trips/plan?origin=&destination=&date=[&waypoints=][&via=]
 /// [&departAfter=|&arriveBy=][&dayOffset=0|1][&acrossMidnight=true][&avoid=][&avoidStop=][&avoidChange=]
-/// [&results=fastest|options][&alternatives=true|false][&maxChanges=0..12][&live=true|false]
+/// [&results=fastest|options|departures][&alternatives=true|false][&maxChanges=0..12][&live=true|false]
 /// [&count=1..8][&direct=all][&extraChangeMinutes=0..30]`.
 ///
 /// - `dayOffset=1` (2026-10-19): the `departAfter`/`arriveBy` time is on
@@ -817,6 +882,18 @@ fn default_results() -> String {
 ///   `leavesLatest`; `fewestChanges`;
 ///   `alternative` with `viaCrs`), on `journeys[j]` and each segment's
 ///   `itineraries[j]`.
+/// - `results=departures` (2026-12-27, DS-1068), only with
+///   `TRIP_PLAN_DEPARTURES` on: the next `count` sensible departures (5
+///   unless asked; `arriveBy`: the last that arrive in time) in departure
+///   order, by repeating the `options` search past each one it finds
+///   (`data::trip_plan_departures`; `trip_planner::departures` has the
+///   rules). An overtaken train is listed when direct, not when it needs a
+///   change. Up to two alternative routes follow, labelled `alternative`.
+///   `resumeFrom` is the bound of the next page, as with `count`.
+///   One permit, one live pass and one rate-limit step for the lot; a
+///   search over its time budget serves what it has with
+///   `searchCutShort`. The `maxChanges` default and search-size
+///   guard are those of `options`. `direct` and `preferOperator` are 400s.
 /// - `maxChanges`: integer `0..=`[`trip_planning_itinerary::MAX_CHANGES_LIMIT`]
 ///   (12 since 2026-10-24, 6 from 2026-10-06, 4 before); absent/empty =>
 ///   the configured default (`TRIP_PLAN_DEFAULT_MAX_CHANGES`; code default
@@ -946,10 +1023,16 @@ async fn plan_trip_request(
     headers: &axum::http::HeaderMap,
     params: TripPlanParams,
 ) -> Result<Json<TripPlanResponse>, (StatusCode, String)> {
-    if params.results != "fastest" && params.results != "options" {
+    let departures = params.results == "departures" && departures_enabled();
+    if params.results != "fastest" && params.results != "options" && !departures {
         return Err((
             StatusCode::BAD_REQUEST,
-            "results must be 'fastest' or 'options'".to_string(),
+            if departures_enabled() {
+                "results must be 'fastest', 'options' or 'departures'"
+            } else {
+                "results must be 'fastest' or 'options'"
+            }
+            .to_string(),
         ));
     }
 
@@ -970,7 +1053,22 @@ async fn plan_trip_request(
         waypoints.len(),
         across_midnight,
     )?;
+    if departures
+        && params
+            .direct
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "direct can't be used with results=departures, which lists direct trains itself"
+                .to_string(),
+        ));
+    }
     let direct = parse_direct(params.direct.as_deref(), count.is_some())?;
+    // `results=departures` always has a count, and plans it in one pass.
+    let count = count.or_else(|| departures.then_some(trip_plan_departures::DEFAULT_COUNT));
+    let departures_wanted = count.filter(|_| departures).map(usize::from);
     let explicit_extra = parse_extra_change_minutes(params.extra_change_minutes.as_deref())?;
     // A CRS, or a bus stop's or ferry terminal's `tiploc:` code.
     let mut origin = common::location_naming::normalize_location_code(&params.origin);
@@ -1121,6 +1219,24 @@ async fn plan_trip_request(
         }
         None => None,
     };
+    // The waits at a `TfL` stop are worked out for one stretch of the day.
+    let waits_hold = (access.is_some() && ride_time.clock != tfl_access::RideClock::AnyTime)
+        .then_some(tfl_access::WAIT_WINDOW_MINUTES.unsigned_abs());
+    let page = departures_wanted.map(|count| {
+        Arc::new(trip_plan_departures::Page::new(
+            count,
+            departures_budget(),
+            trip_plan_departures::Asked {
+                date,
+                time,
+                minutes: trip_plan_departures::page_minutes(),
+                waits_hold,
+                two_dates: across_midnight,
+            },
+        ))
+    });
+    // Until the response is built, or the client goes away.
+    let _cancel = page.clone().map(trip_plan_departures::CancelOnDrop);
     let inputs = DateInputs {
         origin,
         destination,
@@ -1138,6 +1254,7 @@ async fn plan_trip_request(
         access: access.clone(),
         transit,
         change_extra_minutes,
+        departures: page.clone(),
     };
     // `acrossMidnight` (2026-10-20): the next service date's trains too,
     // from the same clock time, merged in (`data::trip_plan_overnight`).
@@ -1166,7 +1283,7 @@ async fn plan_trip_request(
     // `count` (DS-398): that many `fastest` searches in a row, under the
     // same permit (never with `acrossMidnight`, [`parse_count`]).
     let first_plan = async {
-        match count {
+        match count.filter(|_| !departures) {
             Some(count) if direct => {
                 plan_trip_departures(
                     &app,
@@ -1199,7 +1316,7 @@ async fn plan_trip_request(
     let (first, second) = tokio::try_join!(first_plan, second_plan)?;
     drop(permit);
     let request = first.request.clone();
-    let resume_from = first.resume_from;
+    let mut resume_from = first.resume_from;
     let transit_skipped: Vec<(String, transit_planning::SkipReason)> = first
         .transit_skipped
         .iter()
@@ -1208,17 +1325,51 @@ async fn plan_trip_request(
         .collect();
     let (mut segments, live_outcome, service_dates) = match (second, next_date) {
         (Some(second), Some(next)) => (
-            crate::data::trip_plan_overnight::merge_across_midnight(
-                first.segments,
-                second.segments,
-                time,
-                &params.results,
-            ),
+            match &page {
+                Some(page) => crate::data::trip_plan_overnight::merge_departures_across_midnight(
+                    first.segments,
+                    second.segments,
+                    page,
+                ),
+                None => crate::data::trip_plan_overnight::merge_across_midnight(
+                    first.segments,
+                    second.segments,
+                    time,
+                    &params.results,
+                ),
+            },
             combine_live(first.live, second.live),
             vec![date, next],
         ),
-        _ => (first.segments, first.live, vec![date]),
+        _ => (
+            match page.as_ref().filter(|_| across_midnight) {
+                // Planned to be merged, so it is, with nothing.
+                Some(page) => crate::data::trip_plan_overnight::merge_departures_across_midnight(
+                    first.segments,
+                    Vec::new(),
+                    page,
+                ),
+                None => first.segments,
+            },
+            first.live,
+            vec![date],
+        ),
     };
+    let mut search_cut_short = false;
+    if departures {
+        trip_plan_departures::arrange(&mut segments, time);
+        trip_planning_itinerary::label_alternatives(&mut segments);
+        let reached = trip_plan_departures::reached(&segments);
+        resume_from = reached.next;
+        search_cut_short = reached.cut_short;
+    }
+    if let Some(page) = &page {
+        let replans = match &live_outcome {
+            Some(Ok(summary)) => summary.replans,
+            _ => 0,
+        };
+        page.record(search_cut_short, replans);
+    }
     if params.results == "options" {
         trip_planning_itinerary::label_options(
             &mut segments,
@@ -1291,7 +1442,7 @@ async fn plan_trip_request(
         total_duration_minutes: journey.arrival_min - journey.departure_min,
         exceeds_recommended_changes: journey.exceeds_recommended_changes,
         live_feasible: journey.live_feasible,
-        labels: (params.results == "options").then_some(journey.labels),
+        labels: (departures || params.results == "options").then_some(journey.labels),
         via_satisfied_by: (!request.vias.is_empty()).then_some(journey.via_satisfied_by),
         waypoint_satisfied_by: waypoint_stops.get(j).cloned(),
     })
@@ -1352,6 +1503,7 @@ async fn plan_trip_request(
         count,
         direct: direct.then_some("all"),
         resume_from: resume_from.and_then(resume_clock),
+        search_cut_short: search_cut_short.then_some(true),
         applied_extra_change_minutes: (change_extra_minutes > 0).then_some(change_extra_minutes),
     };
     // DS-937: after the body is built, so nothing below can change it.
@@ -1369,7 +1521,7 @@ async fn plan_trip_request(
 #[derive(Debug, serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TripPlanResponse {
-    /// `fastest` or `options`, as asked.
+    /// `fastest`, `options` or `departures`, as asked.
     #[ts(as = "crate::ts_values::TripPlanResults")]
     results: String,
     max_changes: u32,
@@ -1431,7 +1583,9 @@ pub(crate) struct TripPlanResponse {
     transit_notices: Option<Vec<transit_planning::TransitPlanNotice>>,
     /// Additive (2026-11-07, DS-398), with `count` only: the count asked
     /// for. The segment has at most this many itineraries, in departure
-    /// order; fewer when fewer trains run.
+    /// order; fewer when fewer trains run. Always with `results=departures`
+    /// (5 unless asked), where a walk, trains sharing the last one's minute
+    /// and the `alternative` journeys come on top.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     count: Option<u8>,
@@ -1439,13 +1593,21 @@ pub(crate) struct TripPlanResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<String>")]
     direct: Option<&'static str>,
-    /// Additive (2026-12-28, DS-1067), with `count` only: where to page on
+    /// Additive (2026-12-28, DS-1067), with `count` or
+    /// `results=departures` only: where to page on
     /// from, the `departAfter` (or, for an arrive-by plan, the `arriveBy`)
     /// of the next request. It can find a journey already listed again.
     /// Absent when there is nothing more to find on the service date.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     resume_from: Option<SegmentClock>,
+    /// Additive (2026-12-28, DS-1068), with `results=departures` only, and
+    /// only when true: the search reached a limit before it had `count`
+    /// departures. `resumeFrom` goes on from there. Not for a page that ends
+    /// with its share of the day: that has a `resumeFrom` alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    search_cut_short: Option<bool>,
     /// Additive (2026-11-29, DS-798): the extra minutes to change trains
     /// every change was planned with (`extraChangeMinutes`, or the signed-in
     /// caller's stored setting), only when more than 0. Absent with
@@ -1501,7 +1663,9 @@ pub(crate) struct TripPlanJourney {
     live_feasible: Option<bool>,
     /// Additive (2026-10-30, DS-196), `results=options` only: what this
     /// option is (`fastest` or `leavesLatest`, `fewestChanges`,
-    /// `alternative` with its `viaCrs`).
+    /// `alternative` with its `viaCrs`). With `results=departures` only
+    /// `alternative` is given: those journeys are other routes, listed after
+    /// the departures and not part of their order or of `resumeFrom`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     labels: Option<Vec<trip_planning_itinerary::OptionLabel>>,
@@ -1601,6 +1765,8 @@ struct DateInputs {
     /// [`change_extra_for_request`]); 0 for none, and for a journey's own
     /// alternatives (`plan_for_journey`), which apply it themselves.
     change_extra_minutes: u32,
+    /// `results=departures`, shared by both dates and every pass.
+    departures: Option<Arc<trip_plan_departures::Page>>,
 }
 
 impl DateInputs {
@@ -1616,6 +1782,7 @@ impl DateInputs {
             && !self.transit
             && self.operator_rule.is_none()
             && self.prefer.is_none()
+            && self.departures.is_none()
     }
 }
 
@@ -2032,6 +2199,7 @@ async fn plan_on_date(
         alternatives: inputs.alternatives,
         max_changes: inputs.max_changes,
         prefer: inputs.prefer.clone(),
+        departures: inputs.departures.clone(),
     });
     // The live overlay: requested, switched on, and a service date with
     // trains running now. `Ok(now)` when it applies.
@@ -2195,7 +2363,8 @@ fn series_budget_spent(started: std::time::Instant) -> bool {
 /// `?count=`: absent or empty is `None` (one search, as before);
 /// otherwise a whole number from 1 to [`MAX_COUNT`], with
 /// `results=fastest`, `departAfter` or `arriveBy` (`has_time`), no
-/// waypoints and no `acrossMidnight`. Checked before any database read.
+/// waypoints and no `acrossMidnight`; or with `results=departures` on any
+/// request. Checked before any database read.
 fn parse_count(
     raw: Option<&str>,
     results: &str,
@@ -2217,6 +2386,9 @@ fn parse_count(
             "count must be a whole number from 1 to {MAX_COUNT}, not '{raw}'"
         ));
     };
+    if results == "departures" {
+        return Ok(Some(count));
+    }
     if results != "fastest" {
         return bad("count needs results=fastest".to_string());
     }
@@ -3169,6 +3341,8 @@ struct PlanRequest {
     max_changes: u32,
     /// `?preferOperator=`'s extra option, see [`DateInputs`].
     prefer: Option<Arc<trip_planning_itinerary::Prefer>>,
+    /// `results=departures` ([`trip_plan_departures`]).
+    departures: Option<Arc<trip_plan_departures::Page>>,
 }
 
 impl PlanRequest {
@@ -3208,6 +3382,7 @@ impl PlanRequest {
             alternatives: self.alternatives,
             max_changes: self.max_changes,
             prefer: self.prefer.clone(),
+            departures: self.departures.clone(),
         }
     }
 }
@@ -3240,8 +3415,9 @@ async fn run_plan(
         // Held until the search itself finishes, not until this handler's
         // future does -- see bound 3 in `get_trip_plan`'s doc comment.
         let _permit = permit;
-        trip_planning_itinerary::plan_trip(&trip_planning_itinerary::TripPlanInput {
+        let input = trip_planning_itinerary::TripPlanInput {
             search: trip_planning_itinerary::SegmentSearch {
+                series: None,
                 prefer: request.prefer.as_deref(),
                 connections: &graph.connections,
                 interchange: request.interchange(&graph),
@@ -3261,7 +3437,11 @@ async fn run_plan(
             vias: &request.vias,
             via_search: request.via_search.as_deref(),
             time: request.time,
-        })
+        };
+        match &request.departures {
+            Some(page) => trip_plan_departures::plan_departures(&input, page),
+            None => trip_planning_itinerary::plan_trip(&input),
+        }
     })
     .await
     .map_err(|join_err| plan_task_failed(&join_err))
@@ -3536,7 +3716,12 @@ async fn plan_live(
         .await?;
         chains.extend(new_chains);
         lives.extend(fetched);
-        if replans >= config.max_replans_for(&request.results) {
+        // Nor with no time left to find as much again.
+        let out_of_time = request
+            .departures
+            .as_ref()
+            .is_some_and(|page| !page.time_for_another());
+        if out_of_time || replans >= config.max_replans_for(&request.results) {
             break;
         }
         let (next, next_withdrawn) = trip_plan_live::combined_overlay(snapshot, &chains, &lives);
@@ -3581,24 +3766,30 @@ async fn plan_live(
         }
         // Thousands of trains with a snapshot: indexed once, so the searches
         // test a bit per connection instead of hashing its UID.
-        overlay = if snapshot.is_some() {
+        let next = if snapshot.is_some() {
             let graph = graph.clone();
             Arc::new(tokio::task::spawn_blocking(move || next.indexed(&graph.connections)).await?)
         } else {
             Arc::new(next)
         };
-        overlay_read = lives.keys().cloned().collect();
-        withdrawn = next_withdrawn;
-        segments = run_plan(
+        let again = run_plan(
             graph.clone(),
             request.clone(),
-            Some(overlay.clone()),
+            Some(next.clone()),
             permit.clone(),
         )
         .await
         .map_err(|(_, msg)| anyhow::anyhow!(msg))?
         .map_err(|msg| anyhow::anyhow!(msg))?;
         replans += 1;
+        // What was found first, with the journeys that no longer work marked.
+        if request.departures.is_some() && trip_plan_departures::worse(&again, &probe) {
+            break;
+        }
+        segments = again;
+        overlay = next;
+        overlay_read = lives.keys().cloned().collect();
+        withdrawn = next_withdrawn;
     }
 
     trip_plan_live::annotate(
@@ -4066,6 +4257,7 @@ pub(crate) async fn plan_for_journey(
         transit: false,
         // The alternatives carry the owner's extra in their ready time.
         change_extra_minutes: 0,
+        departures: None,
     };
     // Past midnight on `query.date`'s clock (`across_midnight`): the next
     // date's trains too, from the same moment, planned concurrently under
@@ -4503,7 +4695,7 @@ fn check_options_search_size(
     max_changes: u32,
     limit: usize,
 ) -> Result<(), (StatusCode, String)> {
-    if results != "options" {
+    if !matches!(results, "options" | "departures") {
         return Ok(());
     }
     let rounds = trip_planning_itinerary::max_rounds(max_changes) as usize;
@@ -4514,7 +4706,7 @@ fn check_options_search_size(
     Err((
         StatusCode::BAD_REQUEST,
         format!(
-            "results=options with {waypoints} waypoints, {vias} vias and maxChanges={max_changes} \
+            "results={results} with {waypoints} waypoints, {vias} vias and maxChanges={max_changes} \
              is too large a search ((waypoints + 1) * (2 * vias + 1) * (maxChanges + 2) = {size}, \
              at most {limit}); use fewer waypoints or vias, a lower \
              maxChanges, or results=fastest"
@@ -4632,7 +4824,7 @@ fn default_max_changes_for(
     vias: usize,
     limit: usize,
 ) -> u32 {
-    let top = if results == "options" {
+    let top = if matches!(results, "options" | "departures") {
         configured
     } else {
         configured.min(trip_planning_itinerary::RECOMMENDED_CHANGES)
@@ -6088,6 +6280,7 @@ mod tests {
 mod db_tests {
     mod change_extra;
     mod count_series;
+    mod departures;
     mod direct_series;
     mod leading_walk;
     mod live_darwin;
@@ -9653,6 +9846,7 @@ mod station_groups_shadow_tests {
             alternatives: false,
             max_changes: 4,
             prefer: None,
+            departures: None,
         })
     }
 
@@ -9835,6 +10029,7 @@ mod station_groups_shadow_tests {
                 access: None,
                 transit: false,
                 change_extra_minutes: 0,
+                departures: None,
             };
             tweak(&mut inputs);
             inputs.shadow_comparable()
@@ -9844,5 +10039,16 @@ mod station_groups_shadow_tests {
         assert!(!inputs(|i| i.waypoints.push("RDG".to_string())));
         assert!(!inputs(|i| i.vias.push("RDG".to_string())));
         assert!(!inputs(|i| i.transit = true));
+        assert!(!inputs(|i| {
+            let asked = trip_plan_departures::Asked {
+                date: NaiveDate::from_ymd_opt(2099, 6, 26).expect("a date"),
+                time: trip_planning_itinerary::TimeBound::DepartAfter(480),
+                minutes: 240,
+                waits_hold: None,
+                two_dates: false,
+            };
+            let page = trip_plan_departures::Page::new(5, std::time::Duration::ZERO, asked);
+            i.departures = Some(Arc::new(page));
+        }));
     }
 }

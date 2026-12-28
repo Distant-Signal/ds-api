@@ -524,6 +524,22 @@ async fn an_option_found_cancelled_after_the_last_replan_is_marked_and_not_the_f
     assert_eq!(direct["liveFeasible"], true, "{direct:?}");
     assert!(has_fastest(direct), "{direct:?}");
 
+    // `results=departures` plans again too, but not once out of time.
+    for (budget, replans) in [(60, 1), (0, 0)] {
+        let _on = set_departures_budget_for_tests(std::time::Duration::from_secs(budget));
+        let body = plan_results(&pool, ["ZRA", "ZRC"], "departures").await;
+        assert_eq!(body["live"]["replans"], replans, "{body:?}");
+        let itineraries = body["segments"][0]["itineraries"]
+            .as_array()
+            .expect("itineraries");
+        assert!(
+            itineraries
+                .iter()
+                .any(|i| i["legs"][0]["trainUid"] == "TDWR0" && i["liveFeasible"] == true),
+            "{body:?}"
+        );
+    }
+
     let fastest = plan(&pool, ["ZRA", "ZRC"]).await;
     assert_eq!(train_uids(&fastest, 0), ["TDWR0"], "{fastest:?}");
     assert_live_feasible(&fastest);

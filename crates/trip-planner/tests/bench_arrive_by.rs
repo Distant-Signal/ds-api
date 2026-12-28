@@ -2243,8 +2243,8 @@ fn bench_departures_cpu() {
                         count: 5,
                         max_searches: 12,
                         deadline: None,
-                        link_times: &plan.link_times(direction),
                         until: None,
+                        walk_holds: None,
                     })
                     .journeys
                     .len()

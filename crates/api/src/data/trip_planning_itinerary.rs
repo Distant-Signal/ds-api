@@ -752,6 +752,7 @@ pub fn plan_segment_from_min(
     overlay: Option<&trip_planner::ConnectionOverlay>,
 ) -> Result<(Vec<PlannedItinerary>, bool), String> {
     SegmentSearch {
+        series: None,
         prefer: None,
         connections,
         interchange,
@@ -815,6 +816,38 @@ pub struct SegmentSearch<'a> {
     /// `?preferOperator=` (2026-10-31), `options` only: add the best route
     /// on only these operators, labelled ([`Prefer`]).
     pub prefer: Option<&'a Prefer>,
+    /// One of the searches of `results=departures`; `None` for any other.
+    pub series: Option<SeriesSearch>,
+}
+
+/// What a search of a series (`trip_planner::departures`) does differently:
+/// `options` stops looking at `limit` and waits for a link that isn't running
+/// (`trip_planner::raptor_search_waiting`); `direct` has no
+/// [`DIRECT_TRAINS_LIMIT`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SeriesSearch {
+    /// Trains that leave from then on (arrive by: before then) are of no use.
+    pub limit: Option<u32>,
+}
+
+/// The latest departures with at most 1, 2, ... `rounds` trains, as
+/// `trip_planner::latest_departures_by_trips` or a series' own.
+fn latest_departures(
+    search: &SegmentSearch<'_>,
+    options: &ArriveByOptions<'_>,
+) -> Vec<Option<u32>> {
+    let rounds = max_rounds(search.max_changes);
+    let (overlay, restrictions) = (search.overlay, search.restrictions);
+    match search.series {
+        None => trip_planner::latest_departures_by_trips(options, overlay, restrictions, rounds),
+        Some(series) => trip_planner::latest_departures_by_trips_from(
+            options,
+            series.limit.unwrap_or(0),
+            overlay,
+            restrictions,
+            rounds,
+        ),
+    }
 }
 
 /// A request's "prefer these operators" (planner operator filtering spec
@@ -931,7 +964,11 @@ impl SegmentSearch<'_> {
                             trip_planner::DirectBound::ArriveBy(minutes)
                         }
                     },
-                    DIRECT_TRAINS_LIMIT,
+                    if self.series.is_some() {
+                        usize::MAX
+                    } else {
+                        DIRECT_TRAINS_LIMIT
+                    },
                     self.overlay,
                     self.restrictions,
                 );
@@ -974,9 +1011,14 @@ impl SegmentSearch<'_> {
                 Ok((vec![itinerary], false))
             }
             ("options", TimeBound::DepartAfter(departure_min)) => {
-                let all: Vec<RaptorJourney> = trip_planner::raptor_search_restricted(
+                let raptor = if self.series.is_some() {
+                    trip_planner::raptor_search_waiting
+                } else {
+                    trip_planner::raptor_search_restricted
+                };
+                let all: Vec<RaptorJourney> = raptor(
                     trip_planner::RaptorOptions {
-                        connections: self.connections,
+                        connections: self.connections_to_search(),
                         interchange: self.interchange,
                         from_tiplocs,
                         to_tiplocs,
@@ -1027,12 +1069,7 @@ impl SegmentSearch<'_> {
             }
             ("options", TimeBound::ArriveBy(arrive_by_min)) => {
                 let options = self.arrive_by_options(from_tiplocs, to_tiplocs, arrive_by_min);
-                let latest = trip_planner::latest_departures_by_trips(
-                    &options,
-                    self.overlay,
-                    self.restrictions,
-                    max_rounds(self.max_changes),
-                );
+                let latest = latest_departures(self, &options);
                 // `latest[k - 1]` is the latest departure with at most `k`
                 // trains; within the cap is `k <= max_changes + 1`.
                 let (within, beyond) = latest.split_at((self.max_changes + 1) as usize);
@@ -1041,15 +1078,16 @@ impl SegmentSearch<'_> {
                     .iter()
                     .flatten()
                     .any(|t| best_within_cap.is_none_or(|best| t > best));
-                let journeys: Vec<RaptorJourney> = trip_planner::raptor_arrive_by_from_latest(
-                    &options,
-                    self.overlay,
-                    self.restrictions,
-                    within,
-                )
-                .into_iter()
-                .filter(|j| j.changes <= self.max_changes)
-                .collect();
+                let build = if self.series.is_some() {
+                    trip_planner::raptor_arrive_by_waiting
+                } else {
+                    trip_planner::raptor_arrive_by_from_latest
+                };
+                let journeys: Vec<RaptorJourney> =
+                    build(&options, self.overlay, self.restrictions, within)
+                        .into_iter()
+                        .filter(|j| j.changes <= self.max_changes)
+                        .collect();
                 let (choices, preferred) = self.diversify(
                     journeys,
                     from_tiplocs,
@@ -1069,6 +1107,20 @@ impl SegmentSearch<'_> {
             (results, _) => Err(format!(
                 "results must be 'fastest' or 'options', not '{results}'"
             )),
+        }
+    }
+
+    /// The day's trains, up to a leave-after series' limit
+    /// ([`SeriesSearch::limit`]).
+    fn connections_to_search(&self) -> &[schedule_query::Connection] {
+        match self.series.and_then(|series| series.limit) {
+            None => self.connections,
+            Some(limit) => {
+                let end = self
+                    .connections
+                    .partition_point(|c| c.departure_min < limit);
+                &self.connections[..end]
+            }
         }
     }
 
@@ -1373,6 +1425,20 @@ pub struct SegmentResult {
     pub arrive_by_min: Option<u32>,
     /// Set only when `itineraries` is empty -- see [`NoResultReason`].
     pub no_result_reason: Option<NoResultReason>,
+    /// `results=departures` only, on the first segment: where its searches
+    /// stopped (`data::trip_plan_departures`). Set, it also says that they
+    /// waited for links ([`waits_for_links`]).
+    pub reached: Option<Reached>,
+}
+
+/// Where a `results=departures` plan's searches stopped: see
+/// `trip_planner::Departures`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reached {
+    /// Minutes from service-day midnight to search on from, `None` when
+    /// nothing is left.
+    pub next: Option<u32>,
+    pub cut_short: bool,
 }
 
 /// Change time used when chaining a waypoint whose own minimum change time
@@ -1515,6 +1581,7 @@ pub fn plan_via_waypoints_with_overlay(
 ) -> Result<Vec<SegmentResult>, String> {
     plan_chained(&TripPlanInput {
         search: SegmentSearch {
+            series: None,
             prefer: None,
             connections,
             interchange,
@@ -1840,7 +1907,11 @@ impl TripPlanInput<'_> {
     }
 
     /// [`resolve_segment_tiplocs`], for ends that may be OR choices.
-    fn segment_tiplocs(&self, from: &str, to: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    pub(super) fn segment_tiplocs(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
         Ok((self.stop_tiplocs(from)?, self.stop_tiplocs(to)?))
     }
 }
@@ -2191,8 +2262,16 @@ fn plan_trip_joint(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, Stri
                 false,
             ),
             ("options", TimeBound::DepartAfter(start)) => {
-                let all =
-                    trip_planner::raptor_staged(&staged, start, rounds, overlay, restrictions);
+                let searched = trip_planner::StagedOptions {
+                    connections: search.connections_to_search(),
+                    ..staged
+                };
+                let raptor = if search.series.is_some() {
+                    trip_planner::raptor_staged_waiting
+                } else {
+                    trip_planner::raptor_staged
+                };
+                let all = raptor(&searched, start, rounds, overlay, restrictions);
                 let best_within_cap = all
                     .iter()
                     .filter(|j| j.changes <= search.max_changes)
@@ -2210,28 +2289,23 @@ fn plan_trip_joint(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, Stri
                 )
             }
             ("options", TimeBound::ArriveBy(_)) => {
-                let latest = trip_planner::latest_departures_by_trips(
-                    &options,
-                    overlay,
-                    restrictions,
-                    rounds,
-                );
+                let latest = latest_departures(search, &options);
                 let (within, beyond) = latest.split_at((search.max_changes + 1) as usize);
                 let best_within_cap = within.iter().flatten().max();
                 let capped = beyond
                     .iter()
                     .flatten()
                     .any(|t| best_within_cap.is_none_or(|best| t > best));
+                let build = if search.series.is_some() {
+                    trip_planner::staged_raptor_arrive_by_waiting
+                } else {
+                    trip_planner::staged_raptor_arrive_by_from_latest
+                };
                 (
-                    trip_planner::staged_raptor_arrive_by_from_latest(
-                        &options,
-                        overlay,
-                        restrictions,
-                        within,
-                    )
-                    .into_iter()
-                    .filter(|j| j.changes <= search.max_changes)
-                    .collect(),
+                    build(&options, overlay, restrictions, within)
+                        .into_iter()
+                        .filter(|j| j.changes <= search.max_changes)
+                        .collect(),
                     capped,
                 )
             }
@@ -2281,6 +2355,7 @@ fn plan_trip_joint(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, Stri
             depart_after_min: None,
             arrive_by_min: None,
             no_result_reason: None,
+            reached: search.series.map(|_| Reached::default()),
         })
         .collect();
     for (index, choice) in journeys.iter().enumerate() {
@@ -2339,18 +2414,7 @@ fn plan_trip_joint(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, Stri
         }
         TimeBound::ArriveBy(deadline) => {
             segments[last - 1].arrive_by_min = Some(deadline);
-            for index in 0..segments.len() - 1 {
-                let latest = (0..journeys.len())
-                    .map(|j| {
-                        let (previous, next) = (
-                            &segments[index].itineraries[j],
-                            &segments[index + 1].itineraries[j],
-                        );
-                        waypoint_deadline_min(previous, next, interchange, extra)
-                    })
-                    .max();
-                segments[index].arrive_by_min = latest;
-            }
+            set_waypoint_deadline_mins(&mut segments, interchange, extra);
         }
     }
 
@@ -2508,7 +2572,8 @@ pub enum LatestStart {
 /// search applies to a boarding after a walk; `extra` is the traveller's own
 /// extra change minutes, DS-798). A segment that is only a walk to a waypoint
 /// also leaves time to change there. Each transfer must still run, in the
-/// same minutes, when it starts ([`latest_walk_start`]).
+/// same minutes, when it starts ([`latest_walk_start`]); one that isn't yet is
+/// waited for if the searches did ([`waits_for_links`]).
 pub fn latest_start(
     segments: &[SegmentResult],
     journey: usize,
@@ -2527,6 +2592,7 @@ pub fn latest_start(
     let Some(first) = journeys.iter().position(|it| it.legs.iter().any(is_train)) else {
         return LatestStart::Anytime;
     };
+    let waits = waits_for_links(segments);
     let mut starts = Vec::new();
     // When the segment after the one looked at sets off, and from where.
     let mut next: Option<(u32, Option<&str>)> = None;
@@ -2559,9 +2625,14 @@ pub fn latest_start(
             (None, Some(PlannedLeg::Train { departure_min, .. })) => Some(*departure_min),
             (None, _) => None,
         };
-        let Some(start) = there_by
-            .and_then(|by| latest_walk_start(&itinerary.legs[..walks], by, interchange, date))
-        else {
+        let walks = &itinerary.legs[..walks];
+        let Some(start) = there_by.and_then(|by| {
+            if waits {
+                latest_waiting_start(walks, by, interchange, date)
+            } else {
+                latest_walk_start(walks, by, interchange, date)
+            }
+        }) else {
             return LatestStart::Never;
         };
         starts.push(start);
@@ -2585,28 +2656,13 @@ fn latest_walk_start(
     let mut total = 0;
     let mut links = Vec::new();
     for leg in walks {
-        let PlannedLeg::Transfer {
-            mode,
-            origin_crs,
-            destination_crs,
-            minutes,
-            ..
-        } = leg
-        else {
+        let Some((rows, minutes)) = transfer_links(leg, interchange) else {
             continue;
         };
-        let mut rows = origin_crs.as_deref().map_or_else(Vec::new, |from| {
-            schedule_query::links_in_lookup_order(interchange, from)
-        });
-        rows.retain(|link| {
-            link.mode == *mode
-                && link.minutes == *minutes
-                && Some(&link.to_crs) == destination_crs.as_ref()
-        });
         if !rows.is_empty() {
             links.push((total, rows));
         }
-        total += (*minutes).max(0).unsigned_abs();
+        total += minutes;
     }
     let last = there_by.checked_sub(total)?;
     (last.saturating_sub(1440)..=last).rev().find(|start| {
@@ -2615,6 +2671,95 @@ fn latest_walk_start(
             rows.iter().any(|link| window.applies(link))
         })
     })
+}
+
+/// The fixed links a transfer leg can be, and its minutes. `None` for a train.
+fn transfer_links<'a>(
+    leg: &PlannedLeg,
+    interchange: &'a InterchangeData,
+) -> Option<(Vec<&'a schedule_query::FixedLink>, u32)> {
+    let PlannedLeg::Transfer {
+        mode,
+        origin_crs,
+        destination_crs,
+        minutes,
+        ..
+    } = leg
+    else {
+        return None;
+    };
+    let mut rows = origin_crs.as_deref().map_or_else(Vec::new, |from| {
+        schedule_query::links_in_lookup_order(interchange, from)
+    });
+    rows.retain(|link| {
+        link.mode == *mode
+            && link.minutes == *minutes
+            && Some(&link.to_crs) == destination_crs.as_ref()
+    });
+    Some((rows, (*minutes).max(0).unsigned_abs()))
+}
+
+/// Whether the plan's searches waited for a link that wasn't running yet, so
+/// that a transfer can start later than the leg before it ends
+/// ([`SeriesSearch`]).
+pub fn waits_for_links(segments: &[SegmentResult]) -> bool {
+    segments
+        .first()
+        .is_some_and(|segment| segment.reached.is_some())
+}
+
+/// [`latest_walk_start`], waiting between transfers for the next to run.
+fn latest_waiting_start(
+    walks: &[PlannedLeg],
+    there_by: u32,
+    interchange: &InterchangeData,
+    date: NaiveDate,
+) -> Option<u32> {
+    walks.iter().rev().try_fold(there_by, |by, leg| {
+        let Some((rows, minutes)) = transfer_links(leg, interchange) else {
+            return Some(by);
+        };
+        let last = by.checked_sub(minutes)?;
+        (last.saturating_sub(1440)..=last)
+            .rev()
+            .find(|start| rows.is_empty() || runs_at(&rows, date, *start))
+    })
+}
+
+fn runs_at(rows: &[&schedule_query::FixedLink], date: NaiveDate, start: u32) -> bool {
+    let window = schedule_query::LinkWindow::new(date, start);
+    rows.iter().any(|link| window.applies(link))
+}
+
+/// When a transfer reached at `at` ends, waiting for it to run. One that never
+/// does again is taken to.
+pub fn transfer_end(
+    leg: &PlannedLeg,
+    at: u32,
+    interchange: &InterchangeData,
+    date: NaiveDate,
+) -> u32 {
+    let Some((rows, minutes)) = transfer_links(leg, interchange) else {
+        return at;
+    };
+    let start = (at..at + 1440)
+        .find(|start| rows.is_empty() || runs_at(&rows, date, *start))
+        .unwrap_or(at);
+    start + minutes
+}
+
+/// A journey of transfers alone that has to wait for one sets off as late as
+/// still arrives then.
+pub fn set_off_in_time(
+    itinerary: &mut PlannedItinerary,
+    interchange: &InterchangeData,
+    date: NaiveDate,
+) {
+    let start = latest_waiting_start(&itinerary.legs, itinerary.arrival_min, interchange, date);
+    if let Some(start) = start.filter(|start| *start > itinerary.departure_min) {
+        itinerary.departure_min = start;
+        itinerary.total_duration_minutes = itinerary.arrival_min - start;
+    }
 }
 
 /// Every journey that starts with a transfer sets off as late as still makes
@@ -2634,6 +2779,7 @@ pub fn leave_just_in_time(
     extra: u32,
 ) {
     let journeys = segments.first().map_or(0, |first| first.itineraries.len());
+    let waits = waits_for_links(segments);
     let mut moved = false;
     for journey in 0..journeys {
         let LatestStart::By(starts) = latest_start(segments, journey, interchange, date, extra)
@@ -2645,7 +2791,14 @@ pub fn leave_just_in_time(
             let itinerary = &mut segments[index].itineraries[journey];
             // Only a walk: all of it moves. Otherwise the train stays.
             if index < first_train {
-                itinerary.arrival_min = start + itinerary.total_duration_minutes;
+                itinerary.arrival_min = if waits {
+                    itinerary
+                        .legs
+                        .iter()
+                        .fold(start, |at, leg| transfer_end(leg, at, interchange, date))
+                } else {
+                    start + itinerary.total_duration_minutes
+                };
                 moved = true;
             }
             itinerary.departure_min = start;
@@ -2677,6 +2830,25 @@ pub fn set_waypoint_ready_mins(
             .map(|(previous, next)| waypoint_ready_min(previous, next, interchange, extra))
             .min();
         segments[index].depart_after_min = ready;
+    }
+}
+
+/// The arrive-by mirror of [`set_waypoint_ready_mins`]: a joint plan's
+/// `arrive_by_min` for every segment before the last, the latest any journey
+/// may reach that waypoint; `None` when no journey was found.
+pub fn set_waypoint_deadline_mins(
+    segments: &mut [SegmentResult],
+    interchange: &InterchangeData,
+    extra: u32,
+) {
+    for index in 1..segments.len() {
+        let latest = segments[index - 1]
+            .itineraries
+            .iter()
+            .zip(&segments[index].itineraries)
+            .map(|(previous, next)| waypoint_deadline_min(previous, next, interchange, extra))
+            .max();
+        segments[index - 1].arrive_by_min = latest;
     }
 }
 
@@ -2965,6 +3137,21 @@ pub fn label_options(
     }
 }
 
+/// Labels a `results=departures` plan's other routes
+/// ([`OptionLabel::Alternative`]), and nothing else: which departure is
+/// fastest depends on every page a client holds, not on one.
+pub fn label_alternatives(segments: &mut [SegmentResult]) {
+    for itinerary in segments.iter_mut().flat_map(|s| &mut s.itineraries) {
+        itinerary.labels = itinerary
+            .alternative
+            .iter()
+            .map(|alternative| OptionLabel::Alternative {
+                via_crs: alternative.via_crs.clone(),
+            })
+            .collect();
+    }
+}
+
 /// The per-segment chained planner (the only planner before 2026-09-29):
 /// each segment searched on its own, later ones chained from the previous
 /// arrival (depart-after) or earlier ones from the next departure
@@ -3007,6 +3194,7 @@ fn plan_chained(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, String>
         depart_after_min: None,
         arrive_by_min: None,
         no_result_reason: None,
+        reached: input.search.series.map(|_| Reached::default()),
     };
 
     let mut segments: Vec<SegmentResult> = Vec::with_capacity(pairs.len());
@@ -3573,6 +3761,7 @@ mod tests {
         let waypoints: Vec<String> = waypoints.iter().map(ToString::to_string).collect();
         let mut segments = plan_trip(&TripPlanInput {
             search: SegmentSearch {
+                series: None,
                 prefer: None,
                 connections: &connections,
                 interchange: &interchange,
@@ -4408,6 +4597,7 @@ mod tests {
         let waypoints: Vec<String> = waypoints.iter().map(ToString::to_string).collect();
         plan_trip(&TripPlanInput {
             search: SegmentSearch {
+                series: None,
                 prefer: None,
                 connections,
                 interchange,
@@ -4782,6 +4972,7 @@ mod tests {
         let (connections, interchange) = three_change_only_network();
         let segments = plan_trip(&TripPlanInput {
             search: SegmentSearch {
+                series: None,
                 prefer: None,
                 connections: &connections,
                 interchange: &interchange,
@@ -4824,6 +5015,7 @@ mod tests {
         let waypoints: Vec<String> = waypoints.iter().map(ToString::to_string).collect();
         plan_trip(&TripPlanInput {
             search: SegmentSearch {
+                series: None,
                 prefer: None,
                 connections,
                 interchange: &interchange,
@@ -5081,6 +5273,7 @@ mod tests {
         let waypoints: Vec<String> = waypoints.iter().map(ToString::to_string).collect();
         plan_trip(&TripPlanInput {
             search: SegmentSearch {
+                series: None,
                 prefer: None,
                 connections,
                 interchange: &interchange,
@@ -5629,6 +5822,7 @@ mod tests {
             depart_after_min: None,
             arrive_by_min: None,
             no_result_reason: None,
+            reached: None,
         };
         // origin EUS; waypoints [EUS|WFJ (at the origin), MKC|STA]; MAN.
         let segments = vec![
@@ -5732,6 +5926,7 @@ mod tests {
             depart_after_min: None,
             arrive_by_min: None,
             no_result_reason: None,
+            reached: None,
         };
         let mut segments = vec![
             segment(vec![

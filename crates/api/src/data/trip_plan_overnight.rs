@@ -16,12 +16,10 @@ use std::collections::HashSet;
 
 use trip_planner::options::{Direction, MAX_ALTERNATIVES, within_bound};
 
-use super::trip_planning_itinerary::{PlannedItinerary, PlannedLeg, SegmentResult, TimeBound};
+use super::trip_plan_departures::{self, Journey, journeys};
+use super::trip_planning_itinerary::{PlannedLeg, SegmentResult, TimeBound};
 
 const DAY_MIN: u32 = 1440;
-
-/// One whole journey: part `s` is its itinerary for segment `s`.
-type Journey = Vec<PlannedItinerary>;
 
 /// `later`'s times moved onto `earlier`'s clock: a day on. Its legs keep
 /// their own `serviceDate` and day offsets, which already describe them.
@@ -29,6 +27,9 @@ fn shift_a_day(mut segments: Vec<SegmentResult>) -> Vec<SegmentResult> {
     for segment in &mut segments {
         segment.depart_after_min = segment.depart_after_min.map(|m| m + DAY_MIN);
         segment.arrive_by_min = segment.arrive_by_min.map(|m| m + DAY_MIN);
+        if let Some(reached) = &mut segment.reached {
+            reached.next = reached.next.map(|m| m + DAY_MIN);
+        }
         for itinerary in &mut segment.itineraries {
             itinerary.departure_min += DAY_MIN;
             itinerary.arrival_min += DAY_MIN;
@@ -46,20 +47,6 @@ fn shift_a_day(mut segments: Vec<SegmentResult>) -> Vec<SegmentResult> {
         }
     }
     segments
-}
-
-/// The aligned journeys of a plan (`segments[s].itineraries[j]` is part `s`
-/// of journey `j`); none when the segments disagree on the count.
-fn journeys(segments: &[SegmentResult]) -> Vec<Journey> {
-    let Some(count) = segments.first().map(|s| s.itineraries.len()) else {
-        return Vec::new();
-    };
-    if segments.iter().any(|s| s.itineraries.len() != count) {
-        return Vec::new();
-    }
-    (0..count)
-        .map(|j| segments.iter().map(|s| s.itineraries[j].clone()).collect())
-        .collect()
 }
 
 /// Trains ridden end to end, less one; a ride continuing through a
@@ -201,10 +188,32 @@ pub fn merge_across_midnight(
             } else {
                 None
             },
+            reached: None,
             origin_crs: first.origin_crs,
             destination_crs: first.destination_crs,
         })
         .collect()
+}
+
+/// [`merge_across_midnight`] for `results=departures`: the next `count` of
+/// both dates' departures, by that mode's own rules
+/// (`trip_plan_departures`). `later` is empty with no timetable for its date.
+pub fn merge_departures_across_midnight(
+    earlier: Vec<SegmentResult>,
+    later: Vec<SegmentResult>,
+    page: &trip_plan_departures::Page,
+) -> Vec<SegmentResult> {
+    let later = shift_a_day(later);
+    let mut merged = trip_plan_departures::merge_dates(earlier, &later, page);
+    for (segment, second) in merged.iter_mut().zip(later) {
+        segment.capped_by_max_changes |= second.capped_by_max_changes;
+        segment.depart_after_min = min_some(segment.depart_after_min, second.depart_after_min);
+        segment.arrive_by_min = segment.arrive_by_min.max(second.arrive_by_min);
+        if segment.itineraries.is_empty() && segment.no_result_reason.is_none() {
+            segment.no_result_reason = second.no_result_reason;
+        }
+    }
+    merged
 }
 
 fn min_some(a: Option<u32>, b: Option<u32>) -> Option<u32> {
@@ -216,6 +225,7 @@ fn min_some(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::trip_planning_itinerary::PlannedItinerary;
     use super::*;
     use chrono::{NaiveDate, NaiveTime};
 
@@ -289,6 +299,7 @@ mod tests {
             depart_after_min: None,
             arrive_by_min: arrive_by,
             no_result_reason: None,
+            reached: None,
         }]
     }
 
