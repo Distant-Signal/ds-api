@@ -3,6 +3,67 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-28: a later search moves on past the last journey (DS-1067)
+
+Fixes to `GET /Trips/plan`, and one new field, `resumeFrom`. Asking again from a minute after the
+`journeys[].departure` last served now finds the next journey, on every kind of
+plan. The searches made for a journey (its alternatives and re-plans, a regular
+journey's plan) use the same code.
+
+- A late train that leaves before `departAfter` is no longer offered. The first
+  search uses the delay TRUST last reported. When a station board or an actual
+  time then said the train left sooner, it was served at that time, before the
+  one asked for, and every later search found it again. It is now
+  `liveFeasible: false`, which plans again without it, within the re-plans
+  already allowed (`live.replans`). If they run out, it can still be served,
+  marked `false`.
+- A journey that starts with a transfer leaves as late as still makes its first
+  train, as one from a TfL stop already did. `journeys[].departure` and
+  `totalDurationMinutes` count from then, not from `departAfter`, so both the
+  time and the duration can change for such a journey. `extraChangeMinutes` is
+  allowed for, from a TfL stop as well. `count` listed one such train several
+  times, each a minute on; it now lists each train once, and a route that is
+  only a walk or a Tube ride once.
+- An arrive-by journey that starts with a transfer sets off for the departure
+  its first train's leg shows. When that train was less late than TRUST last
+  said, `journeys[].departure` was later than that: too late to make it.
+- A train leg more than three hours ahead now has its `live` when the search
+  used that train's delay, so the leg explains the journey's times. Before, it
+  was `null` there.
+- `journeys[].departure` stays within the hours of the walk or Tube ride it
+  starts with, from a TfL stop as well, and before the time that ride starts to
+  take longer. A walk to a waypoint also leaves just in time for the train after
+  it.
+- Not changed: an `arriveBy` search only takes a walk or a Tube ride that runs
+  at the last minute it could start for the train. When it has stopped by then,
+  that train isn't found by that ride, though another route may still be
+  offered.
+- `count` no longer ends at a journey that is only a walk or a Tube ride. It
+  lists that once and looks up to an hour further, five minutes at a time, for a
+  train that beats it, even when it has filled the list. A regular journey's
+  daily plan steps past one too, within its six searches.
+- `count` with `direct=all` lists no direct train past the point the search for
+  connections got to in the time allowed. The list can be shorter than `count`
+  with more still to find.
+- New: `resumeFrom` (`{time, dayOffset}`), with `count` only. It is the
+  `departAfter` (`arriveBy` for an arrive-by plan) and `dayOffset` of the next
+  page, past everything this one searched. It is absent when nothing more is
+  left on the service date: no journey, or, where a walk or a Tube ride is
+  always possible, no train that could beat it. That is judged generously, so
+  the last few pages can be empty. A page at any time of day can list only the
+  walk, or a journey again, or be empty, and still have one. When nothing is
+  found because the only ride away from the origin has stopped for the night,
+  it is when that ride starts again. It can still be absent too early when the
+  ride that has stopped comes after a train.
+
+To page with `count`, use `resumeFrom`. Otherwise ask with `departAfter` a
+minute after a journey's departure, or `arriveBy` a minute before its arrival.
+With `results=options`, step from the journey that arrives first (`arriveBy`:
+that leaves last), not from the last to leave: an option with fewer changes can
+leave hours later, with other journeys between.
+From a journey that is only a walk or a Tube ride, step a few minutes: it can
+start at any time, so a minute on finds it again.
+
 ## 2026-12-25: a candidate that waits over midnight arrives on its own day (DS-987)
 
 A fix, no new fields. On `GET /Journeys/{id}/legs/{legId}/candidates`,

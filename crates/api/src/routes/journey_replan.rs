@@ -617,10 +617,15 @@ async fn next_departures(
             }
             crate::data::trip_planning_itinerary::PlannedLeg::Transfer { .. } => None,
         });
-        if first_uid.is_none() || first_uid != skip_uid {
+        let has_train = first_uid.is_some();
+        if !has_train || first_uid != skip_uid {
             found.push(first);
         }
-        if found.len() >= count || query.depart_after_min().is_none_or(|from| next_min <= from) {
+        // With no train (only a walk) every next search finds it again.
+        if found.len() >= count
+            || !has_train
+            || query.depart_after_min().is_none_or(|from| next_min <= from)
+        {
             break;
         }
         query.time = crate::data::trip_planning_itinerary::TimeBound::DepartAfter(next_min);

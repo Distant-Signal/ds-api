@@ -530,3 +530,153 @@ async fn an_option_found_cancelled_after_the_last_replan_is_marked_and_not_the_f
 
     cleanup_darwin(&pool, &uids, "TDWR").await;
 }
+
+/// `TDWP`: TDWP1 leaves ZPE at 10:00 booked. TRUST carries it 30 late, so
+/// the first search has it at 10:30, but it left at 10:20 (Darwin's actual):
+/// a plan shows it at 10:20 and "later" asks from 10:21. It used to be found
+/// again at 10:30, served as leaving at 10:20, before the time asked, and so
+/// again for ever. It must be planned again without it: the 11:00.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn a_late_train_that_left_before_the_time_asked_is_not_offered_again() {
+    let pool = connect().await;
+    let uids = ["TDWP1", "TDWP2"];
+    cleanup_darwin(&pool, &uids, "TDWP").await;
+    seed_stations(&pool, "TDWP", &[("ZPE", "TDWPE"), ("ZPF", "TDWPF")]).await;
+    for (uid, departs, arrives) in [
+        ("TDWP1", "10:00:00", "10:30:00"),
+        ("TDWP2", "11:00:00", "11:30:00"),
+    ] {
+        seed_schedule(
+            &pool,
+            uid,
+            &[
+                (0, "TDWPE", "origin", None, Some(departs)),
+                (1, "TDWPF", "terminate", Some(arrives), None),
+            ],
+        )
+        .await;
+    }
+    seed_trust_state(&pool, "TDWP1", "en_route", Some(30), live_now()).await;
+    let mut left = DarwinCall::origin("TDWPE", "10:00");
+    left.departure_at = Some("10:20");
+    seed_darwin(
+        &pool,
+        "TDWP1",
+        &[left, DarwinCall::terminus("TDWPF", "10:30")],
+    )
+    .await;
+    let _now = crate::routes::pin_london_now_for_tests(live_now());
+
+    for results in ["fastest", "options"] {
+        for (after, uid, departure) in [
+            ("10:15", "TDWP1", "10:20:00"),
+            ("10:21", "TDWP2", "11:00:00"),
+        ] {
+            let (status, body) = get(
+                test_router(test_app(pool.clone())),
+                format!(
+                    "/Trips/plan?origin=ZPE&destination=ZPF&date={}&departAfter={after}\
+                     &results={results}",
+                    live_date()
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            assert_eq!(train_uids(&body, 0), [uid], "{results} {after}: {body:?}");
+            assert_eq!(
+                body["journeys"][0]["departure"]["time"], departure,
+                "{results} {after}: {body:?}"
+            );
+            assert_live_feasible(&body);
+        }
+    }
+
+    cleanup_darwin(&pool, &uids, "TDWP").await;
+}
+
+/// `TDWS`: a 10 minute walk ZPG to ZPH and 5 to change, then TDWS1 at 10:00
+/// booked. TRUST carries it 30 late, so the search has it at 10:30, but it
+/// left at 10:20, or not until 10:40 (Darwin's actual). The journey sets off
+/// 15 minutes before the departure its leg shows, searched by departure or
+/// by arrival. By arrival it kept the start for a 10:30 train: too late for
+/// the 10:20.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn a_leading_walk_sets_off_for_the_departure_its_train_shows() {
+    let pool = connect().await;
+    let uids = ["TDWS1"];
+    let unlink = "DELETE FROM fixed_links WHERE from_crs = 'ZPG'";
+    for (left_at, delay, sets_off) in [("10:20", 20, "10:05:00"), ("10:40", 40, "10:25:00")] {
+        cleanup_darwin(&pool, &uids, "TDWS").await;
+        sqlx::query(unlink).execute(&pool).await.ok();
+        seed_stations(
+            &pool,
+            "TDWS",
+            &[("ZPG", "TDWSG"), ("ZPH", "TDWSH"), ("ZPI", "TDWSI")],
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO fixed_links (mode, from_crs, to_crs, minutes, valid_from, valid_to, \
+                 days_mask, source_sequence) \
+             VALUES ('WALK', 'ZPG', 'ZPH', 10, '0000', '2359', '1111111', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the walk");
+        seed_schedule(
+            &pool,
+            "TDWS1",
+            &[
+                (0, "TDWSH", "origin", None, Some("10:00:00")),
+                (1, "TDWSI", "terminate", Some("10:30:00"), None),
+            ],
+        )
+        .await;
+        seed_trust_state(&pool, "TDWS1", "en_route", Some(30), live_now()).await;
+        let mut left = DarwinCall::origin("TDWSH", "10:00");
+        left.departure_at = Some(left_at);
+        seed_darwin(
+            &pool,
+            "TDWS1",
+            &[left, DarwinCall::terminus("TDWSI", "10:30")],
+        )
+        .await;
+        let _now = crate::routes::pin_london_now_for_tests(live_now());
+
+        for time in ["departAfter=09:45", "arriveBy=11:20"] {
+            for results in ["fastest", "options"] {
+                let (status, body) = get(
+                    test_router(test_app(pool.clone())),
+                    format!(
+                        "/Trips/plan?origin=ZPG&destination=ZPI&date={}&{time}&results={results}",
+                        live_date()
+                    ),
+                )
+                .await;
+                let case = format!("{left_at} {time} {results}: {body:?}");
+                assert_eq!(status, StatusCode::OK, "{case}");
+                let itinerary = &body["segments"][0]["itineraries"][0];
+                let train = &itinerary["legs"][1];
+                assert_eq!(train["trainUid"], "TDWS1", "{case}");
+                assert_eq!(train["live"]["delayMinutes"], delay, "{case}");
+                let journey = &body["journeys"][0];
+                assert_eq!(journey["departure"]["time"], sets_off, "{case}");
+                // The duration agrees with the two ends.
+                let minute = |end: &str| {
+                    let time = journey[end]["time"].as_str().expect("a time");
+                    time[..2].parse::<i64>().expect("hours") * 60
+                        + time[3..5].parse::<i64>().expect("minutes")
+                };
+                let duration = minute("arrival") - minute("departure");
+                assert_eq!(journey["totalDurationMinutes"], duration, "{case}");
+                assert_eq!(itinerary["totalDurationMinutes"], duration, "{case}");
+            }
+        }
+    }
+
+    sqlx::query(unlink).execute(&pool).await.ok();
+    cleanup_darwin(&pool, &uids, "TDWS").await;
+}

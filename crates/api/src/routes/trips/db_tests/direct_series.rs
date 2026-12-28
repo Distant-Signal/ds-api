@@ -208,3 +208,90 @@ async fn direct_needs_count_and_is_only_all() {
         );
     }
 }
+
+/// The pages from `time`, each asked for from the last one's `resumeFrom`
+/// until there is none: each page's trains.
+async fn pages(router: &axum::Router, param: &str, time: &str, query: &str) -> Vec<Vec<String>> {
+    let mut from = time.to_string();
+    let mut pages = Vec::new();
+    for _ in 0..12 {
+        let (status, body) = plan(router, &format!("{param}={from}&results=fastest&{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{from}: {body:?}");
+        pages.push(uids(&body));
+        match body.get("resumeFrom") {
+            Some(next) => from = next["time"].as_str().expect("a time")[..5].to_string(),
+            None => return pages,
+        }
+    }
+    panic!("{param}={time}&{query} never ends: {pages:?}");
+}
+
+/// Paging on `resumeFrom` reaches every journey, both ways. A series stopped
+/// by its time budget (here, after one search a request) has looked no
+/// further than its last journey, so the direct trains after that wait for
+/// Later too: with the DIR100 listed, Later would start after it and lose
+/// the DIR090.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn paging_from_where_a_page_stopped_misses_nothing() {
+    let pool = connect().await;
+    seed(&pool).await;
+    let router = test_router(test_app(pool.clone()));
+    let all = ["DIR080", "DIR081", "DIR083", "DIR090", "DIR100"];
+
+    SERIES_BUDGET_SPENT.with(|spent| spent.set(true));
+    let later = pages(&router, "departAfter", "07:55", "count=5&direct=all").await;
+    let earlier = pages(&router, "arriveBy", "10:30", "count=5&direct=all").await;
+    SERIES_BUDGET_SPENT.with(|spent| spent.set(false));
+    let none: &[&str] = &[];
+    assert_eq!(
+        later,
+        [
+            &["DIR080"][..],
+            &["DIR081", "DIR083"],
+            &["DIR090"],
+            &["DIR100"],
+            none
+        ]
+    );
+    // The 08:05 stopper arrives at 09:20, too late for a page by 08:59.
+    assert_eq!(
+        earlier,
+        [
+            &["DIR100"][..],
+            &["DIR090"],
+            &["DIR081", "DIR083"],
+            &["DIR080"],
+            none
+        ]
+    );
+
+    // In time, one page has them all and says there is no more.
+    for (param, time) in [("departAfter", "07:55"), ("arriveBy", "10:30")] {
+        assert_eq!(
+            pages(&router, param, time, "count=6&direct=all").await,
+            [all],
+            "{param}"
+        );
+        // Smaller pages find them all, in however many.
+        for count in 1..=4 {
+            let found: std::collections::BTreeSet<String> =
+                pages(&router, param, time, &format!("count={count}&direct=all"))
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            assert!(found.iter().eq(all), "{param} count={count}: {found:?}");
+        }
+    }
+    // Without the direct trains, the stopper is never the fastest.
+    let fastest: Vec<String> = pages(&router, "departAfter", "07:55", "count=2")
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(fastest, ["DIR080", "DIR083", "DIR090", "DIR100"]);
+
+    cleanup(&pool).await;
+}

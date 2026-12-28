@@ -250,6 +250,99 @@ fn describe(itinerary: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The Tube starts until 00:30 and again from 05:30, so that is the last
+/// ride for the first train, at 05:20, not one 33 minutes before it. So too
+/// for a 01:00 that really leaves at 01:10. An arrive-by search, which only
+/// takes a ride that runs 33 minutes before the train it knows of, finds
+/// that one for 00:27.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn a_ride_from_a_tfl_stop_sets_off_before_the_tube_closes() {
+    async fn exec(pool: &PgPool, sql: &str) {
+        sqlx::query(sql)
+            .bind(date())
+            .execute(pool)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    let clean = [
+        "DELETE FROM darwin_calls WHERE rid = 'TDW-TTUP8' AND ssd = $1",
+        "DELETE FROM darwin_services WHERE rid = 'TDW-TTUP8' AND ssd = $1",
+        "DELETE FROM trains WHERE train_uid = 'TTUP8' AND service_date = $1",
+    ];
+    let pool = connect().await;
+    seed(&pool).await;
+    for sql in clean {
+        exec(&pool, sql).await;
+    }
+    let router = test_router(test_app(pool.clone()));
+    let mut found = Vec::new();
+
+    exec(
+        &pool,
+        "INSERT INTO schedule_calling_points_full \
+             (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, day_offset) \
+         VALUES ($1, 'TTUP9', 0, 'TTHROW', 'origin', NULL, '05:20', 0), \
+                ($1, 'TTUP9', 1, 'TTMARY', 'terminate', '05:35', NULL, 0)",
+    )
+    .await;
+    found.push(get(router, plan_uri(UXB, "ZTM", "departAfter=00:20")).await);
+
+    // The 01:00, which Darwin has leaving at 01:10. It is 00:05.
+    for sql in [
+        "INSERT INTO schedule_calling_points_full \
+             (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, day_offset) \
+         VALUES ($1, 'TTUP8', 0, 'TTHROW', 'origin', NULL, '01:00', 0), \
+                ($1, 'TTUP8', 1, 'TTMARY', 'terminate', '01:20', NULL, 0)",
+        "INSERT INTO trains (train_uid, service_date) VALUES ('TTUP8', $1)",
+        "INSERT INTO darwin_services (rid, uid, ssd, toc, is_passenger, is_deleted, \
+                                      schedule_ts, message_ts) \
+         VALUES ('TDW-TTUP8', 'TTUP8', $1, 'LS', TRUE, FALSE, \
+                 '2026-11-17T20:00:00Z', '2026-11-17T20:00:00Z')",
+        "INSERT INTO darwin_calls (rid, tiploc, wta, wtd, wtp, ssd, departure_at, schedule_ts, \
+                                   ts_ts, is_cancelled) \
+         VALUES ('TDW-TTUP8', 'TTHROW', '', '01:00', '', $1, '01:10', \
+                 '2026-11-17T20:00:00Z', '2026-11-17T20:00:00Z', FALSE), \
+                ('TDW-TTUP8', 'TTMARY', '01:20', '', '', $1, NULL, \
+                 '2026-11-17T20:00:00Z', '2026-11-17T20:00:00Z', FALSE)",
+    ] {
+        exec(&pool, sql).await;
+    }
+    let _now = crate::routes::pin_london_now_for_tests("2026-11-18T00:05:00Z".parse().unwrap());
+    for time in ["departAfter=00:20", "arriveBy=01:45"] {
+        let uri = plan_uri(UXB, "ZTM", time).replace("&live=false", "");
+        found.push(get(test_router(test_app(pool.clone())), uri).await);
+    }
+    for sql in clean {
+        exec(&pool, sql).await;
+    }
+    cleanup(&pool).await;
+
+    let left: Vec<(&str, &str)> = found
+        .iter()
+        .map(|(status, body)| {
+            assert_eq!(*status, StatusCode::OK, "{body:?}");
+            let train = &body["segments"][0]["itineraries"][0]["legs"][1];
+            (
+                train["trainUid"].as_str().unwrap_or("none"),
+                body["journeys"][0]["departure"]["time"]
+                    .as_str()
+                    .unwrap_or("none"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        left,
+        [
+            ("TTUP9", "00:30:00"),
+            ("TTUP8", "00:30:00"),
+            ("TTUP8", "00:30:00")
+        ],
+        "{found:?}"
+    );
+}
+
 /// From the stop: the Tube to `Test Harrow` and the 08:40 beats the walk to
 /// `ZTW` and the slow 08:30, and the Tube leg is dressed as an access leg
 /// that leaves just in time for the train.

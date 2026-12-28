@@ -33,7 +33,7 @@ use trip_planner::ConnectionOverlay;
 
 use crate::data::journey::{JourneyStop, JourneyStopsRequest, StopStatus};
 use crate::data::trip_plan_darwin::{DarwinFill, StopDarwin};
-use crate::data::trip_planning_itinerary::{PlannedLeg, SegmentResult};
+use crate::data::trip_planning_itinerary::{LatestStart, PlannedLeg, SegmentResult, latest_start};
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -1299,8 +1299,8 @@ pub fn origin_lookback_uids(
 }
 
 /// Whether an [`annotate`]d plan no longer works on live times: an
-/// itinerary with a cancelled leg or an impossible change, or a journey
-/// whose change at a waypoint no longer works on live times (for a chained
+/// itinerary with a cancelled leg, an impossible change or an end outside
+/// the time asked, or a journey whose change at a waypoint no longer works on live times (for a chained
 /// plan: an onward segment searched from before the previous segment's live
 /// arrival plus change time). Staying aboard through a waypoint is always
 /// fine. This is what triggers a
@@ -1437,11 +1437,13 @@ fn change_minutes(interchange: &InterchangeData, tiploc: &str) -> u32 {
     }
 }
 
-/// Fills every train leg's `live` (inside the window: `Some(None)` when
-/// nothing is known, `Some(Some(..))` otherwise), restores its timetable
+/// Fills every train leg's `live` (inside the window, or on a train the
+/// search had live times for: `Some(None)` when nothing is known, `Some(Some(..))` otherwise), restores its timetable
 /// times where the search saw live ones, sets `interchangeFeasible` and each
 /// itinerary's `liveFeasible` -- `false` for a cancelled leg, an impossible
-/// change, or (arrive-by) a live arrival after the segment's `arriveBy`.
+/// change, (arrive-by) a live arrival after the segment's `arriveBy`, or
+/// (depart-after) a first train the traveller cannot make, as it leaves
+/// before the time asked.
 #[expect(
     clippy::cast_sign_loss,
     clippy::too_many_lines,
@@ -1573,7 +1575,11 @@ pub fn annotate(segments: &mut [SegmentResult], ctx: &LiveContext<'_>) {
                         previous_arrival = Some(live_arr);
                         previous_uid = Some(uid.to_string());
 
-                        if !within_horizon(ctx.date, sched_dep, ctx.now, ctx.config) {
+                        // Outside the window a leg shows no live data, unless
+                        // the search ran on this train's: the journey's times
+                        // are the late ones, so the leg must say why.
+                        if !within_horizon(ctx.date, sched_dep, ctx.now, ctx.config) && !in_overlay
+                        {
                             *live = Some(None);
                             continue;
                         }
@@ -1667,6 +1673,34 @@ pub fn annotate(segments: &mut [SegmentResult], ctx: &LiveContext<'_>) {
                 feasible = false;
             }
             itinerary.live_feasible = Some(feasible);
+        }
+    }
+    // Depart-after, the mirror of the deadline above: the first train leaves
+    // before the traveller can be there. The search had it later than it is:
+    // the snapshot carries TRUST's last delay, and the train read by itself
+    // has a better time from the board or an actual one. Without a re-plan it
+    // would be found again from every time between the two, so "later" would
+    // never get past it. Either way of searching: no start makes it. A later
+    // waypoint segment's change is `plan_invalidated`'s.
+    let from = segments
+        .first()
+        .and_then(|first| first.depart_after_min)
+        .unwrap_or(0);
+    let journeys = segments.first().map_or(0, |first| first.itineraries.len());
+    for journey in 0..journeys {
+        let missed = match latest_start(
+            segments,
+            journey,
+            ctx.interchange,
+            ctx.date,
+            ctx.change_extra_minutes,
+        ) {
+            LatestStart::Anytime => false,
+            LatestStart::By(starts) => starts.first().is_some_and(|start| *start < from),
+            LatestStart::Never => true,
+        };
+        if missed {
+            segments[0].itineraries[journey].live_feasible = Some(false);
         }
     }
 }
@@ -2634,6 +2668,110 @@ mod tests {
         assert_eq!(segments[0].itineraries[0].arrival_min, 495);
         assert_eq!(segments[0].itineraries[0].live_feasible, Some(false));
         assert!(invalidated);
+    }
+
+    /// Depart-after: U1 (A 08:00 -> B 08:10) is 10 late in the snapshot, so a
+    /// search from 08:06 finds it at 08:10. Read by itself it is 10 late
+    /// (fine) or only 5 (it leaves at 08:05, before the time asked): the
+    /// itinerary is then `liveFeasible: false`, and that is what re-plans.
+    #[test]
+    fn a_train_leaving_before_the_time_asked_makes_the_plan_infeasible() {
+        use crate::data::trip_planning_itinerary::{
+            AvoidLists, SegmentSearch, TimeBound, TripPlanInput, plan_trip,
+        };
+        let connections = vec![conn("U1", "A", "B", 480, 490)];
+        let mut interchange = InterchangeData {
+            station_of_crs: HashMap::new(),
+            modal_change: schedule_query::ModalChangeBuffer::default(),
+            change_time_by_tiploc: HashMap::new(),
+            tiploc_to_crs: HashMap::new(),
+            crs_to_tiplocs: HashMap::new(),
+            fixed_links_from_crs: HashMap::new(),
+        };
+        for (crs, tiploc) in [("AAA", "A"), ("BBB", "B")] {
+            interchange
+                .tiploc_to_crs
+                .insert(tiploc.to_string(), crs.to_string());
+            interchange
+                .crs_to_tiplocs
+                .insert(crs.to_string(), vec![tiploc.to_string()]);
+        }
+        let snapshot = snapshot_of(&connections, &[("U1", en_route(10, None))]);
+        let annotated = |delay: Option<i32>, horizon_minutes: i64| {
+            let mut segments = plan_trip(&TripPlanInput {
+                search: SegmentSearch {
+                    prefer: None,
+                    connections: &connections,
+                    interchange: &interchange,
+                    date: date(),
+                    results: "fastest",
+                    max_changes: 2,
+                    overlay: Some(snapshot.overlay.as_ref()),
+                    restrictions: None,
+                    alternatives: false,
+                },
+                passes: None,
+                avoid: &AvoidLists::default(),
+                origin_crs: "AAA",
+                waypoints: &[],
+                waypoint_codes: None,
+                destination_crs: "BBB",
+                vias: &[],
+                via_search: None,
+                time: TimeBound::DepartAfter(486),
+            })
+            .unwrap();
+            assert_eq!(segments[0].itineraries[0].departure_min, 490);
+            let mut stops = vec![stop("A", None, Some(480)), stop("B", Some(490), None)];
+            stops[0].board = Some(board("x", delay, false));
+            let lives: HashMap<String, TrainLive> = delay
+                .map(|_| ("U1".to_string(), profile(&stops, None, &[])))
+                .into_iter()
+                .collect();
+            let chains = chains_for(&connections, &HashSet::from(["U1".to_string()]));
+            let config = LiveConfig {
+                horizon_minutes,
+                ..LiveConfig::default()
+            };
+            annotate(
+                &mut segments,
+                &LiveContext {
+                    date: date(),
+                    now: utc(470),
+                    config: &config,
+                    interchange: &interchange,
+                    chains: &chains,
+                    lives: &lives,
+                    snapshot: Some(&snapshot),
+                    overlaid: snapshot.overlay.replaced_uids(),
+                    overlaid_read: &HashSet::new(),
+                    change_extra_minutes: 0,
+                },
+            );
+            let invalidated = plan_invalidated(&segments, &interchange, 0);
+            (segments, invalidated)
+        };
+        let (segments, invalidated) = annotated(Some(10), 180);
+        assert_eq!(segments[0].itineraries[0].departure_min, 490);
+        assert_eq!(segments[0].itineraries[0].live_feasible, Some(true));
+        assert!(!invalidated);
+        let (segments, invalidated) = annotated(Some(5), 180);
+        assert_eq!(segments[0].itineraries[0].departure_min, 485);
+        assert_eq!(segments[0].itineraries[0].live_feasible, Some(false));
+        assert!(invalidated);
+
+        // Past the live window it is not read by itself. The search still
+        // had it 10 late, so its leg says so.
+        let (segments, _) = annotated(None, 0);
+        assert_eq!(segments[0].itineraries[0].departure_min, 490);
+        let PlannedLeg::Train {
+            live: Some(Some(live)),
+            ..
+        } = &segments[0].itineraries[0].legs[0]
+        else {
+            panic!("expected live data: {:?}", segments[0].itineraries[0].legs);
+        };
+        assert_eq!((live.status, live.delay_minutes), ("Late", Some(10)));
     }
 
     #[test]
