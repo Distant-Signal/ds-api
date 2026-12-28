@@ -55,6 +55,8 @@ use schedule_query::{
 
 use crate::csa::{Goal, Journey, ScanOptions, scan};
 use crate::dense::{FxMap, FxSet, ModalBuffer};
+use crate::link_times::{link_times, turns};
+use crate::options::Direction;
 use crate::overlay::ConnectionOverlay;
 use crate::raptor::{RaptorJourney, RaptorOptions, raptor_search_restricted};
 use crate::restrictions::{self, Restrictions};
@@ -135,6 +137,9 @@ struct Reverse<'a> {
     /// [`Reverse::links_back`]).
     links_back: RefCell<FxMap<StopCode, Rc<[LinkBack<'a>]>>>,
     modal: ModalBuffer,
+    /// Whether to take a link as it closes when it has by the time it is
+    /// needed ([`LinkBack::closings`]).
+    before_closing: bool,
 }
 
 /// The fixed links into a stop's CRS from one other CRS: every one the
@@ -143,6 +148,9 @@ struct Reverse<'a> {
 struct LinkBack<'a> {
     links: Vec<&'a FixedLink>,
     minutes: Vec<u32>,
+    /// The last minutes each can be started at, with its minutes. Empty
+    /// unless [`Reverse::before_closing`].
+    closings: Vec<(u32, u32)>,
     from: Vec<StopCode>,
 }
 
@@ -199,6 +207,7 @@ impl<'a> Reverse<'a> {
             links_into,
             links_back: RefCell::default(),
             modal: ModalBuffer::new(&options.interchange.modal_change),
+            before_closing: false,
         }
     }
 
@@ -271,10 +280,16 @@ impl<'a> Reverse<'a> {
             }
 
             for back in self.links_back(stop).iter() {
-                for &walk in &back.minutes {
-                    let Some(start) = time.checked_sub(walk) else {
-                        continue;
-                    };
+                let just_in_time = back
+                    .minutes
+                    .iter()
+                    .filter_map(|&walk| time.checked_sub(walk));
+                let closing = back
+                    .closings
+                    .iter()
+                    .filter(|&&(last, walk)| last + walk < time)
+                    .map(|&(last, _)| last);
+                for start in just_in_time.chain(closing) {
                     // The forward search takes the shortest link valid at
                     // the walk's start time (`fixed_link_between_where`:
                     // the first in lookup order); accept `start` only if
@@ -358,6 +373,19 @@ impl<'a> Reverse<'a> {
                     .collect();
                 minutes.sort_unstable();
                 minutes.dedup();
+                let closings = if self.before_closing {
+                    links
+                        .iter()
+                        .filter(|link| link.minutes > 0)
+                        .flat_map(|link| {
+                            turns(link, self.date, Direction::ArriveBy)
+                                .into_iter()
+                                .map(|last| (last, link.minutes as u32))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 // Every stop of the source station: in a group, every
                 // member's (a link leaves the whole station).
                 let mut from: Vec<StopCode> = Vec::new();
@@ -372,6 +400,7 @@ impl<'a> Reverse<'a> {
                 backs.push(LinkBack {
                     links,
                     minutes,
+                    closings,
                     from,
                 });
             }
@@ -591,15 +620,16 @@ impl<'a> Reverse<'a> {
     }
 }
 
-/// Every connection (base plus overlay) departing no later than `deadline`,
-/// in the forward search's order.
+/// Every connection (base plus overlay) departing from `earliest` to
+/// `deadline`, in the forward search's order.
 fn connections_by<'a>(
     base: &'a [Connection],
     overlay: Option<&'a ConnectionOverlay>,
+    earliest: u32,
     deadline: u32,
 ) -> Vec<&'a Connection> {
     let end = base.partition_point(|c| c.departure_min <= deadline);
-    crate::overlay::connections_from(&base[..end], overlay, 0)
+    crate::overlay::connections_from(&base[..end], overlay, earliest)
         .take_while(|c| c.departure_min <= deadline)
         .collect()
 }
@@ -618,7 +648,7 @@ pub fn latest_departure(
     restrictions: Option<&Restrictions>,
 ) -> Option<u32> {
     let reverse = Reverse::new(options, restrictions);
-    let connections = connections_by(options.connections, overlay, options.arrive_by_min);
+    let connections = connections_by(options.connections, overlay, 0, options.arrive_by_min);
     let mut labels = reverse.initial_labels(options);
     reverse.sweep(&connections, None, &mut labels);
     labels.origin_departure
@@ -633,8 +663,43 @@ pub fn latest_departures_by_trips(
     restrictions: Option<&Restrictions>,
     max_rounds: u32,
 ) -> Vec<Option<u32>> {
-    let reverse = Reverse::new(options, restrictions);
-    let connections = connections_by(options.connections, overlay, options.arrive_by_min);
+    by_trips(
+        &Reverse::new(options, restrictions),
+        options,
+        0,
+        overlay,
+        max_rounds,
+    )
+}
+
+/// [`latest_departures_by_trips`] that need not find a departure before
+/// `earliest`: it takes no train that leaves sooner. Unlike that, it takes a
+/// link that has closed by the time it is needed before it does, and waits.
+pub fn latest_departures_by_trips_from(
+    options: &ArriveByOptions<'_>,
+    earliest: u32,
+    overlay: Option<&ConnectionOverlay>,
+    restrictions: Option<&Restrictions>,
+    max_rounds: u32,
+) -> Vec<Option<u32>> {
+    let mut reverse = Reverse::new(options, restrictions);
+    reverse.before_closing = true;
+    by_trips(&reverse, options, earliest, overlay, max_rounds)
+}
+
+fn by_trips(
+    reverse: &Reverse<'_>,
+    options: &ArriveByOptions<'_>,
+    earliest: u32,
+    overlay: Option<&ConnectionOverlay>,
+    max_rounds: u32,
+) -> Vec<Option<u32>> {
+    let connections = connections_by(
+        options.connections,
+        overlay,
+        earliest,
+        options.arrive_by_min,
+    );
     let mut previous = reverse.initial_labels(options);
     let mut out = Vec::with_capacity(max_rounds as usize);
     for _ in 0..max_rounds {
@@ -760,6 +825,85 @@ pub fn raptor_arrive_by_from_latest(
         }
     }
     out
+}
+
+/// [`raptor_arrive_by_from_latest`] for a caller that takes no journey to
+/// mean none is left. The forward search can fail to build any journey from
+/// the backward one's departures: it keeps the earliest arrival at a stop,
+/// where a link on from it may not run yet. Then this is the latest departure
+/// it can build one for, if any.
+pub fn raptor_arrive_by_or_earlier(
+    options: &ArriveByOptions<'_>,
+    overlay: Option<&ConnectionOverlay>,
+    restrictions: Option<&Restrictions>,
+    latest: &[Option<u32>],
+) -> Vec<RaptorJourney> {
+    or_earlier(options, latest, |latest| {
+        raptor_arrive_by_from_latest(options, overlay, restrictions, latest)
+    })
+}
+
+/// [`raptor_arrive_by_or_earlier`] through `options.waypoints`.
+pub fn staged_raptor_arrive_by_or_earlier(
+    options: &ArriveByOptions<'_>,
+    overlay: Option<&ConnectionOverlay>,
+    restrictions: Option<&Restrictions>,
+    latest: &[Option<u32>],
+) -> Vec<StagedJourney> {
+    or_earlier(options, latest, |latest| {
+        staged_raptor_arrive_by_from_latest(options, overlay, restrictions, latest)
+    })
+}
+
+/// `build(latest)`, or when that is empty `build` for the latest departure,
+/// with as many trains, that it is not empty for.
+fn or_earlier<T>(
+    options: &ArriveByOptions<'_>,
+    latest: &[Option<u32>],
+    build: impl Fn(&[Option<u32>]) -> Vec<T>,
+) -> Vec<T> {
+    let found = build(latest);
+    let Some(last) = latest.iter().flatten().max().copied() else {
+        return found;
+    };
+    if !found.is_empty() {
+        return found;
+    }
+    let from = |departure: u32| {
+        let mut only = vec![None; latest.len()];
+        *only.last_mut()? = Some(departure);
+        Some(build(&only)).filter(|found| !found.is_empty())
+    };
+    // Setting off earlier arrives no later, except across the opening of a
+    // link from the origin. So between two openings, latest first, the first
+    // minute tells whether there is one to find.
+    let openings = link_times(
+        options.interchange,
+        options.from_tiplocs,
+        options.date,
+        Direction::DepartAfter,
+    );
+    let mut hi = last;
+    let starts = openings.into_iter().rev().chain([0]);
+    for start in starts.filter(|start| *start < last) {
+        if start >= hi {
+            continue;
+        }
+        let Some(mut best) = from(start) else {
+            hi = start;
+            continue;
+        };
+        let mut lo = start;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            match from(mid) {
+                Some(found) => (lo, best) = (mid, found),
+                None => hi = mid,
+            }
+        }
+        return best;
+    }
+    Vec::new()
 }
 
 /// [`scan_connections_arrive_by`] through `options.waypoints`: the
