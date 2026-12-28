@@ -21,6 +21,8 @@
     reason = "test code: casts of small known test values; test diagnostics"
 )]
 
+mod series;
+
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -2184,6 +2186,90 @@ fn bench_fastest_series_cpu() {
         "depart-after series {depart_ratio:.3}x"
     );
     assert!(arrive_ratio <= 1.10, "arrive-by series {arrive_ratio:.3}x");
+}
+
+/// `/Trips/plan?results=departures` (DS-1068): five departures after 08:00
+/// (or arriving by 18:00) over the 20 pairs of [`bench_fastest_series_cpu`],
+/// with fixed links, against one `options` search each, in CPU time (median
+/// over `DS_BENCH_REPS`, default 9). A measurement: nothing is asserted.
+#[test]
+#[ignore = "benchmark; see the module doc"]
+fn bench_departures_cpu() {
+    use trip_planner::options::Direction;
+
+    if !bench_requested() {
+        return;
+    }
+    let reps: usize = std::env::var("DS_BENCH_REPS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(9);
+    let (connections, _, interchange) = link_indexes();
+    let mut rng = Rng(0x0b71_0950);
+    let pairs: Vec<(Vec<String>, Vec<String>)> = (0..20)
+        .map(|_| {
+            (
+                vec![tiploc(HUBS + rng.next(STATIONS - HUBS))],
+                vec![tiploc(HUBS + rng.next(STATIONS - HUBS))],
+            )
+        })
+        .collect();
+    let plans: Vec<series::Plan<'_>> = pairs
+        .iter()
+        .map(|(from, to)| series::Plan {
+            connections: &connections,
+            interchange: &interchange,
+            from,
+            to,
+            date: NaiveDate::from_ymd_opt(2026, 9, 29).unwrap(),
+            overlay: None,
+            max_changes: 8,
+        })
+        .collect();
+    for (direction, bound) in [(Direction::DepartAfter, 480), (Direction::ArriveBy, 1080)] {
+        let one = || -> usize {
+            plans
+                .iter()
+                .map(|plan| plan.search(direction, bound, None).len())
+                .sum()
+        };
+        let five = || -> usize {
+            plans
+                .iter()
+                .map(|plan| {
+                    plan.departures(&trip_planner::DeparturesOptions {
+                        direction,
+                        bound,
+                        count: 5,
+                        max_searches: 12,
+                        deadline: None,
+                        link_times: &plan.link_times(direction),
+                        until: None,
+                    })
+                    .journeys
+                    .len()
+                })
+                .sum()
+        };
+        let [(one_cpu, one_found), (five_cpu, five_found)] = [&one as &dyn Fn() -> usize, &five]
+            .map(|run| {
+                let mut found = 0;
+                let mut times: Vec<Duration> = (0..reps)
+                    .map(|_| {
+                        let started = thread_cpu();
+                        found = run();
+                        thread_cpu().saturating_sub(started)
+                    })
+                    .collect();
+                times.sort();
+                (times[times.len() / 2], found)
+            });
+        println!(
+            "{direction:?} {bound}: one search {one_cpu:>9.2?} ({one_found} found), \
+             departures {five_cpu:>9.2?} ({five_found} found): {:.2}x",
+            five_cpu.as_secs_f64() / one_cpu.as_secs_f64()
+        );
+    }
 }
 
 /// `/Trips/plan?direct=all` (DS-398): every direct train, one pass over

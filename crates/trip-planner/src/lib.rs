@@ -3,14 +3,16 @@
 //! and RAPTOR (`raptor`, Phase 4), plus the differential test asserting
 //! they agree; arrive-by (`reverse`), waypoints (`staged`), avoid lists
 //! (`restrictions`), pass-through vias (`via`), diverse journey options
-//! (`options`) and
+//! (`options`), the next few departures (`departures`) and
 //! virtual access stops for ends with no train of their own (`access`). See
 //! docs/superpowers/specs/2026-09-22-dynamic-trip-planning-design.md §1.
 
 pub mod access;
 pub mod csa;
 mod dense;
+pub mod departures;
 pub mod direct;
+pub mod link_times;
 pub mod options;
 pub mod overlay;
 pub mod raptor;
@@ -24,7 +26,9 @@ pub use csa::{
     Journey, JourneyLeg, ScanOptions, TrainLeg, TransferLeg, scan_connections,
     scan_connections_restricted, scan_connections_with_overlay,
 };
+pub use departures::{Candidate, Departures, DeparturesOptions, departures};
 pub use direct::{DirectBound, DirectOptions, direct_journeys};
+pub use link_times::link_times;
 pub use options::{Alternative, Choice, DiversifyOptions, OptionJourney, diversify};
 pub use overlay::ConnectionOverlay;
 pub use raptor::{
@@ -33,9 +37,10 @@ pub use raptor::{
 };
 pub use restrictions::{OperatorMode, OperatorRule, OperatorScope, PassLeg, Restrictions};
 pub use reverse::{
-    ArriveByOptions, latest_departure, latest_departures_by_trips, raptor_arrive_by,
-    raptor_arrive_by_from_latest, scan_connections_arrive_by, staged_arrive_by,
-    staged_raptor_arrive_by_from_latest,
+    ArriveByOptions, latest_departure, latest_departures_by_trips, latest_departures_by_trips_from,
+    raptor_arrive_by, raptor_arrive_by_from_latest, raptor_arrive_by_or_earlier,
+    scan_connections_arrive_by, staged_arrive_by, staged_raptor_arrive_by_from_latest,
+    staged_raptor_arrive_by_or_earlier,
 };
 pub use staged::{JourneyPart, StagedJourney, StagedOptions, raptor_staged, scan_staged};
 pub use via::{PassSpan, ViaHow, ViaLeg, Vias};
