@@ -6,10 +6,17 @@
 //! name, its JSON body and the chunk protocol's parameters in the old
 //! route's query-string form, and any endpoint can be scripted to fail.
 
+use std::collections::HashMap;
 use std::future::{Future, ready};
 use std::sync::Mutex;
 
-use super::{ChunkPart, DatedProduct, LinePopulation, PublishSink, RunLockLost, Signal, SinkError};
+use chrono::NaiveDate;
+
+use super::{
+    ChunkPart, DatedProduct, LinePopulation, PublishSink, RunLockLost, Signal, SinkError,
+    StoredDigests,
+};
+use crate::unchanged::{DateContent, TableContent};
 
 pub(crate) const STANOX_CRS: &str = "stanox-crs";
 pub(crate) const TIPLOC_CRS: &str = "tiploc-crs";
@@ -29,6 +36,10 @@ pub(crate) const LAST_PUBLISH: &str = "schedule-reference-publishes (read)";
 pub(crate) const SIGNALS: &str = "schedule-reference-signals";
 /// The settled delivery's read.
 pub(crate) const SETTLED: &str = "schedule-reference-signals (settled read)";
+/// The stored digests' read.
+pub(crate) const DIGESTS: &str = "schedule-publish-digests (read)";
+/// The read of what a table holds for one date.
+pub(crate) const TABLE_CONTENT: &str = "table content (read)";
 /// The run lock's attempt.
 pub(crate) const RUN_LOCK: &str = "run-lock";
 
@@ -104,6 +115,12 @@ pub(crate) struct FakePublishSink {
     lock_checks: Mutex<usize>,
     /// The settled delivery, as the last `Settled` signal recorded it.
     settled: Mutex<Option<String>>,
+    /// Each product's stored digests, as final chunks left them.
+    digests: Mutex<HashMap<&'static str, StoredDigests>>,
+    /// What each product's table holds for each date.
+    tables: Mutex<HashMap<(&'static str, NaiveDate), TableContent>>,
+    /// The rows of the publish under way, until its final chunk.
+    staged: Mutex<Vec<serde_json::Value>>,
 }
 
 impl FakePublishSink {
@@ -149,6 +166,75 @@ impl FakePublishSink {
                 )
             })
             .collect()
+    }
+
+    /// Something other than this publisher changed `product`'s rows of
+    /// `date`.
+    pub(crate) fn change_table(&self, product: DatedProduct, date: NaiveDate) {
+        self.tables
+            .lock()
+            .unwrap()
+            .entry((product.table(), date))
+            .or_default()
+            .hash_sum += 1;
+    }
+
+    /// The dates `product` has a stored digest for, in order.
+    pub(crate) fn digest_dates(&self, product: DatedProduct) -> Vec<NaiveDate> {
+        let digests = self.digests.lock().unwrap();
+        let mut dates: Vec<NaiveDate> = digests
+            .get(product.table())
+            .map(|dates| dates.keys().copied().collect())
+            .unwrap_or_default();
+        dates.sort_unstable();
+        dates
+    }
+
+    /// Applies a chunk that went through to `tables` and `digests`.
+    fn apply_part(
+        &self,
+        product: DatedProduct,
+        rows: &[serde_json::Value],
+        part: ChunkPart<'_>,
+    ) -> u64 {
+        let mut staged = self.staged.lock().unwrap();
+        if part.first_chunk {
+            staged.clear();
+        }
+        staged.extend_from_slice(rows);
+        if part.final_total_rows.is_none() {
+            return 0;
+        }
+        let rows = std::mem::take(&mut *staged);
+        let date = part.empty_service_date.or_else(|| {
+            rows.first()?
+                .get("service_date")?
+                .as_str()?
+                .parse::<NaiveDate>()
+                .ok()
+        });
+        // The protocol tests send rows with no date.
+        let Some(date) = date else { return 0 };
+        let Some(table) = DateContent::of(product, date, rows.into_iter())
+            .ok()
+            .and_then(|content| content.table)
+        else {
+            return 0;
+        };
+        let before = self
+            .tables
+            .lock()
+            .unwrap()
+            .insert((product.table(), date), table);
+        if let Some((date, digest)) = part.digest {
+            self.digests
+                .lock()
+                .unwrap()
+                .entry(product.table())
+                .or_default()
+                .insert(date, digest.as_bytes().to_vec());
+        }
+        u64::from(before.unwrap_or_default() != table)
     }
 
     /// The next `times` calls to `endpoint` fail with `fail` (`u64::MAX`:
@@ -287,18 +373,62 @@ impl PublishSink for FakePublishSink {
         product: DatedProduct,
         rows: &[serde_json::Value],
         part: ChunkPart<'_>,
-    ) -> impl Future<Output = Answer> {
+    ) -> impl Future<Output = Result<u64, SinkError>> {
         let body = serde_json::Value::Array(rows.to_vec());
-        ready(self.answer(
-            dated_endpoint(product),
-            body,
-            chunk_query(rows.is_empty(), part),
-        ))
+        ready(
+            self.answer(
+                dated_endpoint(product),
+                body,
+                chunk_query(rows.is_empty(), part),
+            )
+            .map(|()| self.apply_part(product, rows, part)),
+        )
+    }
+
+    fn stored_digests(
+        &self,
+        product: DatedProduct,
+    ) -> impl Future<Output = Result<StoredDigests, SinkError>> {
+        let answer = self
+            .answer(DIGESTS, product.table().into(), String::new())
+            .map(|()| {
+                let digests = self.digests.lock().unwrap();
+                digests.get(product.table()).cloned().unwrap_or_default()
+            });
+        ready(answer)
+    }
+
+    fn table_content(
+        &self,
+        product: DatedProduct,
+        service_date: NaiveDate,
+    ) -> impl Future<Output = Result<TableContent, SinkError>> {
+        let answer = self
+            .answer(TABLE_CONTENT, product.table().into(), String::new())
+            .map(|()| {
+                let tables = self.tables.lock().unwrap();
+                tables
+                    .get(&(product.table(), service_date))
+                    .copied()
+                    .unwrap_or_default()
+            });
+        ready(answer)
+    }
+
+    fn prune_digests(
+        &self,
+        product: DatedProduct,
+        before: NaiveDate,
+    ) -> impl Future<Output = Answer> {
+        if let Some(dates) = self.digests.lock().unwrap().get_mut(product.table()) {
+            dates.retain(|date, _| *date >= before);
+        }
+        ready(Ok(()))
     }
 
     fn services(
         &self,
-        service_date: chrono::NaiveDate,
+        service_date: NaiveDate,
         rows: &[serde_json::Value],
     ) -> impl Future<Output = Answer> {
         let body = serde_json::Value::Array(rows.to_vec());
@@ -307,7 +437,7 @@ impl PublishSink for FakePublishSink {
 
     fn associations(
         &self,
-        service_date: chrono::NaiveDate,
+        service_date: NaiveDate,
         rows: &[serde_json::Value],
     ) -> impl Future<Output = Answer> {
         let body = serde_json::Value::Array(rows.to_vec());
