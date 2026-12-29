@@ -3,6 +3,15 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: a saved ride on the first day of a closure (DS-1215)
+
+A saved Tube, DLR or tram leg's `timetable.state` is `noService` on the first day
+its line is closed. It was `notInTimetable`, as the day before's service was
+counted. The day is now the service day the leg's planned time belongs to: before
+04:00, and for as long after it as a night service goes on, the day before's. So a
+ride just after midnight is `noService` when the day before was closed, even if the
+line runs again that morning.
+
 ## 2026-12-29: a save sent again is safe (DS-1204, DS-1207)
 
 For a client that didn't get the answer to a save and sends it again. All

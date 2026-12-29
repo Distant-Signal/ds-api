@@ -23,15 +23,18 @@
 //! [`RETIME_WINDOW_MINUTES`] is `retimed` (the timetable moved it); else
 //! `notInTimetable` when the line still runs between the stations that day,
 //! `noService` when it doesn't (a planned closure), and `noTimetable` when
-//! the date is outside the feed's horizon or the network has no feed.
+//! the date is outside the feed's horizon or the network has no feed. "That
+//! day" is the service day the planned time belongs to: just after midnight,
+//! the day before ([`runs_that_day`]).
 
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::data::journey_repeat::NIGHT_ENDS_MINUTE;
 use crate::data::transit_planning::{self, PublicStopId, TransitLegNotice};
 
 /// The untracked-leg modes a timetabled leg can have: the planner's
@@ -109,14 +112,11 @@ pub enum MatchState {
     NoTimetable,
 }
 
-/// [`MatchState`] and the ride it found, from `rides` (in departure order,
-/// those near the planned time). With none, `noService`: the caller
-/// tells it from `notInTimetable` by whether any ride runs that day.
-/// Pure.
-pub fn choose<'a>(rides: &'a [Ride], key: &LegKey) -> (MatchState, Option<&'a Ride>) {
-    if rides.is_empty() {
-        return (MatchState::NoService, None);
-    }
+/// The ride of `rides` (in departure order, those near the planned time)
+/// that is the leg's, and whether it is `matched` or `retimed`. With none,
+/// whether any ride runs that day ([`runs_that_day`]) tells
+/// `notInTimetable` from `noService`: `rides` may be another day's. Pure.
+pub fn choose<'a>(rides: &'a [Ride], key: &LegKey) -> Option<(MatchState, &'a Ride)> {
     let exact: Vec<&Ride> = rides
         .iter()
         .filter(|ride| {
@@ -128,10 +128,10 @@ pub fn choose<'a>(rides: &'a [Ride], key: &LegKey) -> (MatchState, Option<&'a Ri
         .find(|ride| Some(&ride.trip_id) == key.hint_trip_id.as_ref())
         .or_else(|| exact.first())
     {
-        return (MatchState::Matched, Some(ride));
+        return Some((MatchState::Matched, ride));
     }
     let window = Duration::minutes(RETIME_WINDOW_MINUTES);
-    let nearest = rides
+    rides
         .iter()
         .filter(|ride| (ride.departure - key.planned_departure).abs() <= window)
         .min_by_key(|ride| {
@@ -139,11 +139,8 @@ pub fn choose<'a>(rides: &'a [Ride], key: &LegKey) -> (MatchState, Option<&'a Ri
                 (ride.departure - key.planned_departure).abs(),
                 ride.departure,
             )
-        });
-    match nearest {
-        Some(ride) => (MatchState::Retimed, Some(ride)),
-        None => (MatchState::NotInTimetable, None),
-    }
+        })
+        .map(|ride| (MatchState::Retimed, ride))
 }
 
 /// The median gap between the rides (departures from the boarding station
@@ -569,6 +566,35 @@ async fn read_calls(
         .collect())
 }
 
+/// The service day `at` belongs to, for a ride the feed dates
+/// `service_date`: its own, except that one the feed gives a small hour of
+/// that date itself (before [`NIGHT_ENDS_MINUTE`]) runs with the night
+/// before.
+fn service_day(service_date: NaiveDate, at: DateTime<Utc>) -> NaiveDate {
+    let local = common::zone::london_naive(at);
+    if local.date() == service_date && local.hour() * 60 + local.minute() < NIGHT_ENDS_MINUTE {
+        service_date.pred_opt().unwrap_or(service_date)
+    } else {
+        service_date
+    }
+}
+
+/// Whether any of `rides` runs on the service day a ride planned for
+/// `planned` belongs to. That is the day before's in the small hours, and
+/// for as long after them as the day before's rides go on (the Night Tube).
+/// So the day before's rides don't count for a later one, whose own day may
+/// be the first of a closure. Pure.
+fn runs_that_day(rides: &[Ride], planned: DateTime<Utc>) -> bool {
+    let date = london_date(planned);
+    let days = || {
+        rides
+            .iter()
+            .map(|ride| (service_day(ride.service_date, ride.departure), ride))
+    };
+    let own = service_day(date, planned);
+    days().any(|(day, ride)| day == own || (day < date && ride.departure >= planned))
+}
+
 /// The rides between `key`'s stations around its planned departure and the
 /// active feed version they come from; `None` when there is no timetable
 /// for the date (or no feed). With none near the planned time, whether
@@ -598,8 +624,9 @@ pub async fn find_rides(pool: &PgPool, key: &LegKey) -> Result<Option<(String, V
         )
     };
     let rides = read(READ_WINDOW_SECONDS).await?;
-    // The whole service day either side: is there any ride at all?
-    let runs = !rides.is_empty() || !read(30 * 3600).await?.is_empty();
+    // None of that day's near enough: read the whole of it.
+    let runs = runs_that_day(&rides, key.planned_departure)
+        || runs_that_day(&read(30 * 3600).await?, key.planned_departure);
     Ok(Some((feed_version, rides, runs)))
 }
 
@@ -608,7 +635,7 @@ pub async fn find_rides(pool: &PgPool, key: &LegKey) -> Result<Option<(String, V
 pub async fn hint_for(pool: &PgPool, key: &LegKey) -> Option<TimetableHint> {
     match find_rides(pool, key).await {
         Ok(Some((feed_version, rides, _))) => match choose(&rides, key) {
-            (MatchState::Matched, Some(ride)) => Some(TimetableHint {
+            Some((MatchState::Matched, ride)) => Some(TimetableHint {
                 trip_id: ride.trip_id.clone(),
                 feed_version,
             }),
@@ -660,8 +687,9 @@ async fn resolve_one(pool: &PgPool, key: &LegKey) -> Result<LegTimetable> {
         return Ok(empty(MatchState::NoTimetable, line));
     };
     let (state, ride) = match choose(&rides, key) {
-        (MatchState::NoService, None) if runs => (MatchState::NotInTimetable, None),
-        chosen => chosen,
+        Some((state, ride)) => (state, Some(ride)),
+        None if runs => (MatchState::NotInTimetable, None),
+        None => (MatchState::NoService, None),
     };
     let tfl_stops =
         transit_planning::planner_network(&key.network).is_some_and(|network| network.tfl_stops);
@@ -817,14 +845,53 @@ mod tests {
         let (state, found) = choose(
             &rides,
             &key("2026-11-04T08:14:00Z", "2026-11-04T08:24:00Z", None),
-        );
+        )
+        .unwrap();
         assert_eq!(state, MatchState::Matched);
-        assert_eq!(found.unwrap().trip_id, "b");
+        assert_eq!(found.trip_id, "b");
         let (_, found) = choose(
             &rides,
             &key("2026-11-04T08:14:00Z", "2026-11-04T08:24:00Z", Some("c")),
-        );
-        assert_eq!(found.unwrap().trip_id, "c", "the hint wins a tie");
+        )
+        .unwrap();
+        assert_eq!(found.trip_id, "c", "the hint wins a tie");
+    }
+
+    /// November, so London time is UTC. The feed dates each ride `on`.
+    #[test]
+    fn a_ride_is_judged_by_its_own_service_day() {
+        let on = |date: &str, departure: &str| Ride {
+            service_date: date.parse().unwrap(),
+            ..ride("t", departure, departure)
+        };
+        // Tuesday's service, with its last ride after midnight.
+        let tuesday = [
+            on("2026-11-03", "2026-11-03T06:00:00Z"),
+            on("2026-11-03", "2026-11-04T00:40:00Z"),
+        ];
+        let runs = |rides: &[Ride], planned: &str| runs_that_day(rides, at(planned));
+        // Wednesday is closed: only its small hours are Tuesday's.
+        assert!(runs(&tuesday, "2026-11-03T12:00:00Z"));
+        assert!(runs(&tuesday, "2026-11-04T00:20:00Z"));
+        assert!(runs(&tuesday, "2026-11-04T03:59:00Z"));
+        assert!(!runs(&tuesday, "2026-11-04T04:00:00Z"));
+        assert!(!runs(&tuesday, "2026-11-04T07:00:00Z"));
+        // Wednesday runs again after a closed Tuesday.
+        let wednesday = [
+            on("2026-11-04", "2026-11-04T06:00:00Z"),
+            on("2026-11-04", "2026-11-05T00:40:00Z"),
+        ];
+        assert!(!runs(&wednesday, "2026-11-04T00:20:00Z"));
+        assert!(runs(&wednesday, "2026-11-04T05:00:00Z"));
+        // A night service past 04:00 still counts until its last ride.
+        let night = [on("2026-11-03", "2026-11-04T04:50:00Z")];
+        assert!(runs(&night, "2026-11-04T04:30:00Z"));
+        assert!(!runs(&night, "2026-11-04T05:30:00Z"));
+        // A feed may date the small hours by the calendar instead.
+        let dated = [on("2026-11-04", "2026-11-04T00:40:00Z")];
+        assert!(runs(&dated, "2026-11-04T00:20:00Z"));
+        assert!(!runs(&dated, "2026-11-04T07:00:00Z"));
+        assert!(!runs(&[], "2026-11-04T07:00:00Z"));
     }
 
     #[test]
@@ -836,28 +903,21 @@ mod tests {
         let (state, found) = choose(
             &rides,
             &key("2026-11-04T08:14:00Z", "2026-11-04T08:24:00Z", None),
-        );
+        )
+        .unwrap();
         assert_eq!(state, MatchState::Retimed);
-        assert_eq!(found.unwrap().trip_id, "a");
-        let (state, found) = choose(
+        assert_eq!(found.trip_id, "a");
+        let found = choose(
             &rides,
             &key("2026-11-04T08:25:00Z", "2026-11-04T08:35:00Z", None),
         );
-        assert_eq!(state, MatchState::NotInTimetable, "15 minutes from either");
-        assert!(found.is_none());
-        assert_eq!(
-            choose(
-                &[],
-                &key("2026-11-04T08:14:00Z", "2026-11-04T08:24:00Z", None)
-            )
-            .0,
-            MatchState::NoService
-        );
+        assert!(found.is_none(), "15 minutes from either");
         // Same departure, a longer ride: retimed, not matched.
         let (state, _) = choose(
             &rides,
             &key("2026-11-04T08:10:00Z", "2026-11-04T08:19:00Z", None),
-        );
+        )
+        .unwrap();
         assert_eq!(state, MatchState::Retimed);
     }
 
