@@ -2158,7 +2158,7 @@ time: string,
 originalTime: string | null, 
 /**
  * As a regular plan's: `usual` (the same trains), `same_operator` or
- * `best`.
+ * `best`, which is also what a journey with no train gets.
  */
 reason: RegularPlanReason | null, 
 /**

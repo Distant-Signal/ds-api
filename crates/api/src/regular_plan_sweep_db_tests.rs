@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use super::*;
 use crate::auth::hash_session_token;
 use crate::data::regular_journeys::{PlanRecurrence, PlanTemplateInput, TemplateTarget};
-use crate::test_support::{FixtureCleanup, assert_synthetic_date};
+use crate::test_support::{FixtureCleanup, assert_synthetic_date, wait_for_lock_waiters};
 
 const USER: &str = "TEST-REGULAR-PLAN-USER";
 /// The day most tests plan.
@@ -639,6 +639,202 @@ async fn accepting_a_suggestion_saves_the_users_pick_which_the_sweep_never_repla
         legs_of(&pool, journey).await,
         [(Some("RG0001".to_string()), "manual".to_string())]
     );
+}
+
+/// Moves `journey` to a tram on `date`, as its owner.
+async fn move_to_a_tram(pool: &PgPool, token: &str, journey: i64, date: NaiveDate) {
+    let (status, body) = call(
+        &router(pool.clone()),
+        "POST",
+        &format!("/Journeys/{journey}/move"),
+        token,
+        Some(serde_json::json!({"legs": [{
+            "kind": "untracked", "transitMode": "tram", "originName": "Regular A",
+            "destinationName": "Regular B", "plannedDeparture": london(date, 8, 0),
+            "plannedArrival": london(date, 8, 30)
+        }]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+async fn kinds_of(pool: &PgPool, journey: i64) -> Vec<String> {
+    sqlx::query_scalar("SELECT kind FROM journey_legs WHERE journey_id = $1 ORDER BY leg_order")
+        .bind(journey)
+        .fetch_all(pool)
+        .await
+        .expect("read kinds")
+}
+
+/// A day its owner moved to a way with no train is theirs, as one with a
+/// train they picked is: the sweep, a pause and time away leave it alone
+/// (DS-1217).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_day_moved_to_a_tram_stays_moved() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, DATE).await;
+    let token = seed_user(&pool).await;
+    let date = day(DATE);
+    let evening = evening_before(date);
+    let _now = crate::routes::pin_london_now_for_tests(evening);
+    for mode in ["auto", "manual"] {
+        let usual = ("RG0002", "08:12", "SW");
+        let journey = occurrence(&pool, mode, "depart_after", "07:45", usual, date).await;
+        let swept = run_sweep(&app(&pool), &config(), evening)
+            .await
+            .expect("sweep");
+        assert_eq!(swept.occurrences, 1, "{mode}: {swept:?}");
+
+        move_to_a_tram(&pool, &token, journey, date).await;
+        // Before a journey starts its booked plan is the plan as it stands,
+        // and is served as before.
+        let revisions = crate::data::journey_revisions::list_revisions(&pool, journey)
+            .await
+            .expect("revisions");
+        assert_eq!(revisions.len(), 1, "{mode}");
+        assert_eq!(
+            (revisions[0].reason.as_str(), &revisions[0].cause),
+            ("booked", &None),
+            "{mode}"
+        );
+
+        for now in [evening + Duration::minutes(5), london(date, 5, 10)] {
+            let swept = run_sweep(&app(&pool), &config(), now).await.expect("sweep");
+            assert_eq!(swept.occurrences, 0, "{mode}: {swept:?}");
+        }
+        assert_eq!(kinds_of(&pool, journey).await, ["untracked"], "{mode}");
+        assert_eq!(plan_of(&pool, journey).await, (None, Value::Null), "{mode}");
+
+        let template: i64 =
+            sqlx::query_scalar("SELECT source_template_id FROM journeys WHERE id = $1")
+                .bind(journey)
+                .fetch_one(&pool)
+                .await
+                .expect("template");
+        let paused = regular_journeys::set_active(&pool, template, USER, false, evening)
+            .await
+            .expect("pause")
+            .expect("template exists");
+        assert!(paused.deleted_journey_ids.is_empty(), "{mode}");
+    }
+}
+
+/// A move made while the sweep plans the day wins.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_move_while_the_sweep_plans_the_day_is_kept() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, DATE).await;
+    let token = seed_user(&pool).await;
+    let date = day(DATE);
+    let evening = evening_before(date);
+    let _now = crate::routes::pin_london_now_for_tests(evening);
+    let marker = crate::routes::trips::schedule_marker(&pool)
+        .await
+        .expect("marker");
+    for mode in ["auto", "manual"] {
+        let usual = ("RG0002", "08:12", "SW");
+        let journey = occurrence(&pool, mode, "depart_after", "07:45", usual, date).await;
+        let read: Vec<Candidate> = sqlx::query_as(&candidates_sql())
+            .bind(evening)
+            .bind(regular_journeys::london_date(evening))
+            .bind(&marker)
+            .bind(5)
+            .bind(200_i64)
+            .fetch_all(&pool)
+            .await
+            .expect("candidates");
+        let candidate = read
+            .iter()
+            .find(|candidate| candidate.journey_id == journey)
+            .expect("the day is due");
+
+        move_to_a_tram(&pool, &token, journey, date).await;
+        let outcome = plan_occurrence(&app(&pool), candidate, &marker, evening)
+            .await
+            .expect("plan");
+        assert_eq!(outcome, Outcome::Skipped, "{mode}");
+        assert_eq!(kinds_of(&pool, journey).await, ["untracked"], "{mode}");
+        assert_eq!(plan_of(&pool, journey).await, (None, Value::Null), "{mode}");
+    }
+}
+
+/// A move holds the journey when a pause has already found the day unchanged,
+/// and when the sweep has nothing to decide for it: both look again once the
+/// move is done.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_move_under_way_is_kept_by_a_pause_and_by_a_pending_day() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, DATE).await;
+    seed_user(&pool).await;
+    let date = day(DATE);
+    let evening = evening_before(date);
+    let usual = ("RG0002", "08:12", "SW");
+    let journey = occurrence(&pool, "auto", "depart_after", "07:45", usual, date).await;
+    let template: i64 = sqlx::query_scalar("SELECT source_template_id FROM journeys WHERE id = $1")
+        .bind(journey)
+        .fetch_one(&pool)
+        .await
+        .expect("template");
+    let candidate = Candidate {
+        journey_id: journey,
+        user_id: USER.to_string(),
+        service_date: date,
+        default_match_mode: "auto".to_string(),
+        origin_crs: "ZPA".to_string(),
+        destination_crs: "ZPB".to_string(),
+        target_kind: "depart_after".to_string(),
+        target_time: "07:45".parse().expect("time"),
+        target_day_offset: 0,
+        plan_options: None,
+        usual_itinerary: None,
+        regular_plan_status: None,
+        regular_planned_at: None,
+    };
+
+    // As a move does before it commits.
+    let moving = async || {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
+            .bind(journey)
+            .execute(&mut *tx)
+            .await
+            .expect("lock");
+        crate::data::journey_revisions::mark_owner_planned(&mut tx, journey)
+            .await
+            .expect("mark");
+        tx
+    };
+    let app = app(&pool);
+    let tx = moving().await;
+    let (pending, ()) = tokio::join!(mark_pending(&app, &candidate, "m", evening), async {
+        wait_for_lock_waiters(&pool, 1).await;
+        tx.commit().await.expect("commit");
+    });
+    pending.expect("pending");
+    assert_eq!(plan_of(&pool, journey).await.0, None);
+
+    exec(
+        &pool,
+        &format!("UPDATE journey_revisions SET cause = NULL WHERE journey_id = {journey}"),
+    )
+    .await;
+    let tx = moving().await;
+    let (paused, ()) = tokio::join!(
+        regular_journeys::set_active(&pool, template, USER, false, evening),
+        async {
+            wait_for_lock_waiters(&pool, 1).await;
+            tx.commit().await.expect("commit");
+        }
+    );
+    let paused = paused.expect("pause").expect("template exists");
+    assert!(paused.deleted_journey_ids.is_empty(), "{paused:?}");
+    assert_eq!(legs_of(&pool, journey).await.len(), 1);
 }
 
 /// Takes a journey's revisions away, as for one an older release made.

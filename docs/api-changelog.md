@@ -3,6 +3,33 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: repeat a journey with no train (DS-1216)
+
+`GET /Journeys/{id}/repeat` plans a journey that has a Tube, DLR or tram ride saved
+with its timetable link (`transitNetwork`) and no train. It answered `unsupported:
+"transit"`. No fields change.
+
+- `reason` is `best`, as there is no usual train: `choice` is the way that arrives
+  first, leaving at or after `time`. `choice` and `alternatives` may have no
+  `train` leg. A client should offer them to save all the same: `POST
+  /Journeys/itinerary` and `POST /Journeys/{id}/move` take them.
+- The operators, vias, avoids and changes of the regular journey it came from are for
+  trains, and aren't applied to it.
+- `status: "pending"` can also mean that the ride's network has no timetable for the
+  day.
+- `unsupported: "transit"` is now only for a journey that starts or ends at a stop
+  whose timetable isn't available any more.
+- A journey with only buses, walks, or rides saved without their timetable is still
+  `unsupported: "incomplete"`.
+
+## 2026-12-29: a regular journey's day moved to a way with no train (DS-1217)
+
+A day of a regular journey that its owner moved (`POST /Journeys/{id}/move`), or
+replaced before it started (`POST /Journeys/{id}/legs/{legId}/replace`), stays as
+they left it even when the new way has no train. The day's plan put the usual
+trains back, and pausing the regular journey or time away deleted the day. Both
+already kept a day with a train the owner picked. No fields change.
+
 ## 2026-12-29: requests during an account deletion (DS-1213)
 
 - A change to a journey whose account is deleted while it runs is a `404`. It could
@@ -13,6 +40,9 @@ needs to know about. Newest first. Field names are as served (camelCase).
   train, saving a leg's ticket, changing time away, and sharing a train, a journey or
   a custom line with a group. A new invite link is refused as for someone who isn't
   an admin.
+- Saving a leg's ticket (`PUT /Journeys/{id}/legs/{legId}/ticket`) is also a `404`
+  when the leg's train is untracked or changed for another while it runs. It was a
+  `500`.
 - `DELETE /public/account` that meets another request of the same user at the
   wrong moment is run once more before it answers. It could be a `500`.
 

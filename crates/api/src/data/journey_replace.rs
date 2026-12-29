@@ -93,8 +93,8 @@ pub enum Freeze {
 /// ([`Replaced::Changed`]) when `journeys.regular_planned_at` is no longer
 /// `read_planned_at` (the plan changed since it was read), when the
 /// journey is no longer still being planned (a break, a later revision, or
-/// it has started), or, for the sweep (`sweep`), when the owner picked a
-/// train since (a train leg `manual`).
+/// it has started), or, for the sweep (`sweep`), when the owner chose how to
+/// travel since (`regular_plan::owner_picked_sql`).
 #[derive(Debug, Clone)]
 pub struct RegularWrite<'a> {
     /// The plan to store; with `sweep`, its `sweepLegIds` become the new
@@ -168,8 +168,8 @@ pub enum Replaced {
     /// The same `Idempotency-Key` and request: its first response.
     Replay(serde_json::Value),
     /// A regular journey's plan changed since it was read, the journey is
-    /// no longer being planned, or (for the sweep) its owner picked a
-    /// train ([`RegularWrite`]); or a journey to move has other legs by now
+    /// no longer being planned, or (for the sweep) its owner chose how to
+    /// travel ([`RegularWrite`]); or a journey to move has other legs by now
     /// ([`Move`]). Nothing was changed.
     Changed,
     Done {
@@ -255,11 +255,10 @@ async fn replace_on(
         return Ok(Replaced::NotFound);
     }
     if let Some(regular) = regular {
-        let (planned_at, picked): (Option<DateTime<Utc>>, bool) = sqlx::query_as(
-            "SELECT regular_planned_at, EXISTS (SELECT 1 FROM journey_legs \
-                     WHERE journey_id = $1 AND kind = 'train' AND match_mode = 'manual') \
-             FROM journeys WHERE id = $1",
-        )
+        let (planned_at, picked): (Option<DateTime<Utc>>, bool) = sqlx::query_as(&format!(
+            "SELECT regular_planned_at, {} FROM journeys WHERE id = $1",
+            crate::data::regular_plan::owner_picked_sql("$1")
+        ))
         .bind(journey_id)
         .fetch_one(&mut *tx)
         .await?;
@@ -473,6 +472,9 @@ async fn replace_on(
         (Some(id), no)
     } else {
         journey_revisions::record_plan_change(&mut *tx, journey_id, now).await?;
+        if meta.actor == "owner" {
+            journey_revisions::mark_owner_planned(&mut *tx, journey_id).await?;
+        }
         (None, 1)
     };
     if let Some(break_id) = meta.break_id {

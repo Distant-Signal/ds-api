@@ -117,7 +117,7 @@ pub(crate) struct RepeatResponse {
     /// before it. `null` when unsupported.
     original_time: Option<String>,
     /// As a regular plan's: `usual` (the same trains), `same_operator` or
-    /// `best`.
+    /// `best`, which is also what a journey with no train gets.
     reason: Option<ChoiceReason>,
     /// Ready to save: train legs as `POST /Journeys/itinerary` takes them
     /// (`trainUid`, `serviceDate`, `originCrs`, `destinationCrs`), the
@@ -299,7 +299,13 @@ async fn repeat(
     let legs = journey_repeat::source_legs(&app.database, journey_id, basis)
         .await
         .map_err(internal("read journey plan"))?;
-    let mut options = template_options(app, journey_id).await?;
+    let shape = journey_repeat::shape(&legs);
+    // What a regular journey asks of its trains says nothing about a day with
+    // none.
+    let mut options = match &shape {
+        Ok(shape) if shape.usual.legs.is_empty() => PlanOptions::default(),
+        _ => template_options(app, journey_id).await?,
+    };
     // Asked of the search itself: the plan options' own checks are the
     // sweep's, which plans trains only.
     let template_transit = options
@@ -313,7 +319,7 @@ async fn repeat(
     {
         Err(Unsupported::Waypoints)
     } else {
-        journey_repeat::shape(&legs)
+        shape
     };
     let mut shape = match shape {
         Ok(shape) => shape,
@@ -348,15 +354,20 @@ async fn repeat(
 
     let target = journey_repeat::london_instant(date, time);
     let usual = journey_repeat::usual_at(&shape.usual, time, original, shape.first_train_after);
+    let has_train = !shape.usual.legs.is_empty();
     // From a few minutes early, so the same operator's train a little
     // earlier than it used to be is found.
-    let window = u32::try_from(regular_plan::SAME_OPERATOR_WINDOW_MINUTES).unwrap_or(0);
+    let window = if has_train {
+        u32::try_from(regular_plan::SAME_OPERATOR_WINDOW_MINUTES).unwrap_or(0)
+    } else {
+        0
+    };
     let clock = time.hour() * 60 + time.minute();
     let minutes = clock.saturating_sub(window);
     // The usual trains, looked for by the time they get there.
     let mut near = shape
         .last_arrival
-        .filter(|_| shape.transit && time == original)
+        .filter(|_| has_train && shape.transit && time == original)
         .and_then(|arrival| u32::try_from((arrival - shape.first_departure).num_minutes()).ok())
         .map(|takes| {
             let options = PlanOptions {

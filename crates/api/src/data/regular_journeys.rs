@@ -633,8 +633,8 @@ pub(crate) fn occurrence_started_sql(journey: &str, now: &str, today: &str) -> S
 }
 
 /// SQL: whether occurrence `{journey}` is untouched by its owner: every
-/// train leg is still unmatched or was committed by the sweep (`auto`), and
-/// no leg's train has a ticket.
+/// train leg is still unmatched or was committed by the sweep (`auto`), no
+/// leg's train has a ticket, and the plan isn't one the owner chose.
 fn occurrence_untouched_sql(journey: &str) -> String {
     format!(
         "(NOT EXISTS (SELECT 1 FROM journey_legs ut_l \
@@ -643,7 +643,9 @@ fn occurrence_untouched_sql(journey: &str) -> String {
           AND NOT EXISTS (SELECT 1 FROM journey_legs ut_t \
                           JOIN tracked_train_tickets ut_k \
                             ON ut_k.tracked_train_id = ut_t.train_subscription_id \
-                          WHERE ut_t.journey_id = {journey}.id))"
+                          WHERE ut_t.journey_id = {journey}.id) \
+          AND NOT {})",
+        crate::data::journey_revisions::owner_planned_sql(&format!("{journey}.id"))
     )
 }
 
@@ -709,9 +711,10 @@ pub(crate) async fn delete_untouched_occurrences(
     if last.is_some_and(|last| last < first) {
         return Ok(Vec::new());
     }
-    let doomed: Vec<i64> = sqlx::query_scalar(&format!(
+    let untouched = format!(
         "SELECT j.id FROM journeys j \
          WHERE j.user_id = $2 AND j.source_template_id IS NOT NULL \
+           AND ($7::bigint IS NULL OR j.id = $7) \
            AND ($1::bigint[] IS NULL OR j.source_template_id = ANY($1)) \
            AND EXISTS (SELECT 1 FROM journey_legs l WHERE l.journey_id = j.id) \
            AND NOT EXISTS (SELECT 1 FROM journey_legs l \
@@ -723,18 +726,31 @@ pub(crate) async fn delete_untouched_occurrences(
          ORDER BY j.id",
         started = occurrence_started_sql("j", "$3", "$4"),
         untouched = occurrence_untouched_sql("j"),
-    ))
-    .bind(template_ids)
-    .bind(user_id)
-    .bind(now)
-    .bind(today)
-    .bind(first)
-    .bind(last)
-    .fetch_all(&mut **tx)
-    .await?;
+    );
+    let read = |journey_id: Option<i64>| {
+        sqlx::query_scalar::<_, i64>(&untouched)
+            .bind(template_ids)
+            .bind(user_id)
+            .bind(now)
+            .bind(today)
+            .bind(first)
+            .bind(last)
+            .bind(journey_id)
+    };
+    let doomed = read(None).fetch_all(&mut **tx).await?;
     let mut deleted = Vec::new();
     for journey_id in doomed {
-        if journeys::delete_journey_row_releasing_trains(tx, journey_id, user_id, false).await? {
+        // Read again once it is locked: its owner may have been changing it.
+        sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
+            .bind(journey_id)
+            .execute(&mut **tx)
+            .await?;
+        if read(Some(journey_id))
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some()
+            && journeys::delete_journey_row_releasing_trains(tx, journey_id, user_id, false).await?
+        {
             deleted.push(journey_id);
         }
     }
