@@ -149,6 +149,7 @@ async fn post_accept(
                         read_planned_at: planned_at,
                         sweep: false,
                     }),
+                    moved: None,
                 },
             )
             .await

@@ -530,6 +530,7 @@ async fn plan_occurrence(
                 read_planned_at: candidate.regular_planned_at,
                 sweep: true,
             }),
+            moved: None,
         },
     )
     .await?;

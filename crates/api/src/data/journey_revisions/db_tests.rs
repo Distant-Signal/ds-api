@@ -563,10 +563,9 @@ async fn an_edit_of_a_started_journey_with_no_revision_keeps_the_plan_it_had() {
     };
     for edit in ["change train", "add a leg", "edit a leg", "remove a leg"] {
         let (journey_id, train_leg) = create(&pool, one).await;
-        let added =
-            journeys::add_untracked_leg_to_journey_at(&pool, journey_id, USER, &bus("B"), None)
-                .await
-                .expect("add the bus");
+        let added = journeys::add_untracked_leg_to_journey(&pool, journey_id, USER, &bus("B"))
+            .await
+            .expect("add the bus");
         let journeys::AddLegOutcome::Added(bus_leg) = added else {
             panic!("not added");
         };
@@ -584,7 +583,7 @@ async fn an_edit_of_a_started_journey_with_no_revision_keeps_the_plan_it_had() {
                     .expect("bound");
             }
             "add a leg" => {
-                journeys::add_untracked_leg_to_journey_at(&pool, journey_id, USER, &bus("C"), None)
+                journeys::add_untracked_leg_to_journey(&pool, journey_id, USER, &bus("C"))
                     .await
                     .expect(edit);
             }

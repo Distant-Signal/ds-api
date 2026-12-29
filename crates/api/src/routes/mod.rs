@@ -33,6 +33,9 @@ mod group_leg_arrival_db_tests;
 pub mod groups;
 pub mod health;
 pub mod history_retention;
+pub(crate) mod idempotency;
+#[cfg(test)]
+mod idempotency_db_tests;
 pub mod incidents;
 #[cfg(test)]
 mod irish_train_db_tests;

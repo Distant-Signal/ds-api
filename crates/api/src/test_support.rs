@@ -11,6 +11,25 @@
 pub(crate) use ds_store::test_support::{FixtureCleanup, assert_synthetic_date};
 use sqlx::PgPool;
 
+/// Waits until `count` other connections to this database wait for a lock.
+pub(crate) async fn wait_for_lock_waiters(pool: &PgPool, count: i64) {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND datname = current_database() \
+               AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting >= count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("nothing waited");
+}
+
 /// The fabricated train UIDs the journeys and train route/data tests create
 /// `trains` rows for (through `find_or_create_train` and the known-train
 /// leg paths), on the service date they use. Those tests cleaned up their

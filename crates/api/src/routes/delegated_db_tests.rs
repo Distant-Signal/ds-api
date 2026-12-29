@@ -1244,6 +1244,128 @@ async fn the_itinerary_save_is_atomic_and_idempotent() {
     cleanup(&pool, prefix).await;
 }
 
+/// A key whose journey the client or the person deleted is unused again,
+/// as for the web app; while the journey is there, its answer stands.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+async fn a_delegated_save_retried_after_a_delete_saves_again() {
+    let pool = connect().await;
+    let prefix = "TEST-DLG-RETRY-";
+    cleanup(&pool, prefix).await;
+    let h = harness(pool.clone()).await;
+    let user = format!("{prefix}user");
+    let cookie = seed_user(&pool, &user, &format!("{prefix}s1")).await;
+    let scopes = ["journeys:read", "journeys:write", "journeys:delete"];
+    grant(&h, &cookie, &scopes).await;
+    let all = token(&h, &user, &scopes.join(" "), 0);
+    let save = || async {
+        let reply = send(
+            &h,
+            "POST",
+            "/Journeys/itinerary",
+            &Auth::Bearer(&all),
+            Some(itinerary(&UIDS[..2])),
+            &[("idempotency-key", "retry")],
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        reply.json()
+    };
+    let mut last = save().await;
+    for auth in [Auth::Bearer(&all), Auth::Cookie(&cookie)] {
+        assert_eq!(save().await, last);
+        let gone = send(
+            &h,
+            "DELETE",
+            &format!("/Journeys/{}", last["journeyId"]),
+            &auth,
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(gone.status, StatusCode::NO_CONTENT, "{}", gone.text);
+        let next = save().await;
+        assert_ne!(next["journeyId"], last["journeyId"]);
+        assert_eq!(next["createdVia"], "ds-mcp");
+        last = next;
+    }
+    // Another body is still refused, in the delegated error shape.
+    let reply = send(
+        &h,
+        "POST",
+        "/Journeys/itinerary",
+        &Auth::Bearer(&all),
+        Some(itinerary(&UIDS[..1])),
+        &[("idempotency-key", "retry")],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(reply.error(), "idempotency_conflict");
+    cleanup(&pool, prefix).await;
+}
+
+/// The two answers a delegated save gets from another request in its way,
+/// in the delegated error shape: a retryable 503 when it holds the journey
+/// for too long, and a 401 when it deletes the account.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+async fn a_delegated_save_in_another_requests_way_is_told_so() {
+    let pool = connect().await;
+    let prefix = "TEST-DLG-BUSY-";
+    cleanup(&pool, prefix).await;
+    let h = harness(pool.clone()).await;
+    let user = format!("{prefix}user");
+    let cookie = seed_user(&pool, &user, &format!("{prefix}s1")).await;
+    let scopes = ["journeys:read", "journeys:write"];
+    grant(&h, &cookie, &scopes).await;
+    let bearer = token(&h, &user, &scopes.join(" "), 0);
+    let save = async |key: &str| {
+        send(
+            &h,
+            "POST",
+            "/Journeys/itinerary",
+            &Auth::Bearer(&bearer),
+            Some(itinerary(&UIDS[..1])),
+            &[("idempotency-key", key)],
+        )
+        .await
+    };
+    let first = save("busy").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM journeys WHERE user_id = $1 FOR UPDATE")
+        .bind(&user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let busy = save("busy").await;
+    tx.rollback().await.unwrap();
+    assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.error(), "service_unavailable");
+    assert_eq!(busy.json()["retryable"], true);
+    assert_eq!(save("busy").await.json(), first.json());
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(&user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (gone, ()) = tokio::join!(save("new"), async {
+        crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&user)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(gone.status, StatusCode::UNAUTHORIZED, "{}", gone.text);
+    assert_eq!(gone.error(), "invalid_token");
+    cleanup(&pool, prefix).await;
+}
+
 /// Spec 2026-10-20 §2.4: a delegated save may include untracked legs
 /// (here a Tube hop before the train); they come back with `kind` and no
 /// tracking id, read back through the delegated `GET /Journeys/{id}`, and a

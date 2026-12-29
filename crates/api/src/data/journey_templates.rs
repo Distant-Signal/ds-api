@@ -515,11 +515,6 @@ pub(crate) async fn insert_template_leg(
 /// an empty array with 400 before this is ever called (see Task 3's own
 /// validation step), so [`materialize_template`] can safely assume every
 /// stored template has at least one leg.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    reason = "a template has a handful of legs"
-)]
 pub async fn create_template(
     pool: &PgPool,
     user_id: &str,
@@ -527,7 +522,25 @@ pub async fn create_template(
     legs: &[TemplateLegInput],
 ) -> anyhow::Result<i64> {
     let mut tx = pool.begin().await?;
-    crate::data::quota::lock(&mut tx, crate::data::quota::Kind::Templates, user_id).await?;
+    let template_id = create_template_on(&mut tx, user_id, custom_name, legs).await?;
+    tx.commit().await?;
+    Ok(template_id)
+}
+
+/// [`create_template`] on the caller's transaction, which must have written
+/// nothing but an `Idempotency-Key` yet (the quota lock comes first).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "a template has a handful of legs"
+)]
+pub async fn create_template_on(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    custom_name: Option<&str>,
+    legs: &[TemplateLegInput],
+) -> anyhow::Result<i64> {
+    crate::data::quota::lock(&mut *tx, crate::data::quota::Kind::Templates, user_id).await?;
     let owned: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM journey_templates WHERE user_id = $1")
             .bind(user_id)
@@ -544,9 +557,8 @@ pub async fn create_template(
     .fetch_one(&mut *tx)
     .await?;
     for (index, leg) in legs.iter().enumerate() {
-        insert_template_leg(&mut tx, template_id, (index + 1) as i32, leg).await?;
+        insert_template_leg(&mut *tx, template_id, (index + 1) as i32, leg).await?;
     }
-    tx.commit().await?;
     Ok(template_id)
 }
 
@@ -985,11 +997,16 @@ pub async fn delete_template(
     template_id: i64,
     user_id: &str,
 ) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    // Its pair too, whose link to it the delete clears: two deletes of a
+    // pair's halves, or a delete and a pause, take them in the same order.
+    crate::data::regular_journeys::lock_with_pair(&mut tx, template_id, user_id).await?;
     let result = sqlx::query("DELETE FROM journey_templates WHERE id = $1 AND user_id = $2")
         .bind(template_id)
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 

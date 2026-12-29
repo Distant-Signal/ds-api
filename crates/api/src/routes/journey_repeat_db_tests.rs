@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 
 use crate::auth::hash_session_token;
-use crate::test_support::{FixtureCleanup, assert_synthetic_date};
+use crate::test_support::{FixtureCleanup, assert_synthetic_date, wait_for_lock_waiters};
 
 const USER: &str = "TEST-JOURNEY-REPEAT-USER";
 const VIEWER: &str = "TEST-JOURNEY-REPEAT-VIEWER";
@@ -194,10 +194,24 @@ async fn call(
     token: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let builder = Request::builder()
+    call_with_key(router, method, uri, token, None, body).await
+}
+
+async fn call_with_key(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    key: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::COOKIE, format!("distant_signal_session={token}"));
+    if let Some(key) = key {
+        builder = builder.header("idempotency-key", key);
+    }
     let request = match body {
         Some(body) => builder
             .header(header::CONTENT_TYPE, "application/json")
@@ -818,6 +832,259 @@ async fn a_move_replans_every_leg_and_keeps_the_journey() {
         Some("TA0002"),
         "revision 1 is untouched"
     );
+}
+
+/// A move whose answer was lost and sent again with its key gets that
+/// answer, even once the journey has started, and changes nothing more.
+/// Without a key it is written again, after a break as another revision.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_move_retried_with_its_key_is_one_move() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let router = router(pool.clone());
+    let now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let journey = save_journey(&router, &token).await;
+    {
+        let mut tx = pool.begin().await.unwrap();
+        crate::data::journey_revisions::append_revision(
+            &mut tx,
+            journey,
+            &crate::data::journey_revisions::RevisionMeta::user_choice(),
+            None,
+            Utc::now(),
+        )
+        .await
+        .expect("revision 2");
+        tx.commit().await.unwrap();
+    }
+    let uri = format!("/Journeys/{journey}/move");
+    let body = json!({"legs": [{"trainUid": "TA0002", "serviceDate": DAY2,
+                                "originCrs": "ZTA", "destinationCrs": "ZTB"}]});
+    let other = json!({"legs": [{"trainUid": "TA0001", "serviceDate": DAY2,
+                                 "originCrs": "ZTA", "destinationCrs": "ZTB"}]});
+    let send = async |key: Option<&str>, body: &Value| {
+        call_with_key(&router, "POST", &uri, &token, key, Some(body.clone())).await
+    };
+    let (status, first) = send(Some("move"), &body).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["undoRevisionNo"], 2, "{first}");
+    assert!(first.get("timetableNotSaved").is_none(), "{first}");
+    assert!(first.get("replacedLegs").is_none(), "{first}");
+    assert_eq!(
+        send(Some("move"), &body).await,
+        (StatusCode::OK, first.clone())
+    );
+    let (status, refused) = send(Some("move"), &other).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(
+        refused,
+        "This Idempotency-Key was already used for a different request."
+    );
+    assert_eq!(revisions_of(&pool, journey).await.0, 3);
+
+    let (status, again) = send(None, &body).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(
+        (&again["revisionNo"], &again["undoRevisionNo"]),
+        (&json!(4), &json!(3))
+    );
+
+    // Someone else's retry is a 404, and so is one for a deleted journey.
+    let stranger = seed_user(&pool, OTHER).await;
+    let (status, _) = call_with_key(
+        &router,
+        "POST",
+        &uri,
+        &stranger,
+        Some("move"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    drop(now);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY2), 8, 30));
+    assert_eq!(send(Some("move"), &body).await, (StatusCode::OK, first));
+    let (status, _) = send(Some("late"), &body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    exec(&pool, &format!("DELETE FROM journeys WHERE id = {journey}")).await;
+    let (status, _) = send(Some("move"), &body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A retry that meets the journey's delete half way waits for it, and
+/// answers by how it ends.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_move_retried_during_the_delete_is_a_404_once_it_is_gone() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let router = router(pool.clone());
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let journey = save_journey(&router, &token).await;
+    let uri = format!("/Journeys/{journey}/move");
+    let body = json!({"legs": [{"trainUid": "TA0002", "serviceDate": DAY2,
+                                "originCrs": "ZTA", "destinationCrs": "ZTB"}]});
+    let send =
+        async || call_with_key(&router, "POST", &uri, &token, Some("k"), Some(body.clone())).await;
+    let first = send().await;
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    for deleted in [false, true] {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM journeys WHERE id = $1")
+            .bind(journey)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (answer, ()) = tokio::join!(send(), async {
+            wait_for_lock_waiters(&pool, 1).await;
+            if deleted {
+                tx.commit().await.unwrap();
+            } else {
+                tx.rollback().await.unwrap();
+            }
+        });
+        if deleted {
+            assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.1);
+        } else {
+            assert_eq!(answer, first);
+        }
+    }
+}
+
+/// Of two different moves at once, the second would replace a plan it never
+/// saw: it is told so, not that the journey is gone.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn the_second_of_two_moves_at_once_is_told_the_plan_changed() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let router = router(pool.clone());
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let journey = save_journey(&router, &token).await;
+    let uri = format!("/Journeys/{journey}/move");
+    let send = async |key: Option<&str>, uid: &str| {
+        let body = json!({"legs": [{"trainUid": uid, "serviceDate": DAY2,
+                                    "originCrs": "ZTA", "destinationCrs": "ZTB"}]});
+        call_with_key(&router, "POST", &uri, &token, key, Some(body)).await
+    };
+    for keys in [[Some("one"), Some("two")], [None, None]] {
+        // Both read the journey before either may change it.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
+            .bind(journey)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (one, two, ()) =
+            tokio::join!(send(keys[0], "TA0001"), send(keys[1], "TA0002"), async {
+                wait_for_lock_waiters(&pool, 2).await;
+                tx.rollback().await.unwrap();
+            });
+        let (moved, refused) = if one.0 == StatusCode::OK {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        assert_eq!(moved.0, StatusCode::OK, "{}", moved.1);
+        assert_eq!(
+            refused,
+            (
+                StatusCode::CONFLICT,
+                json!("This journey's plan changed; reload the journey.")
+            )
+        );
+        let legs: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM journey_legs WHERE journey_id = $1")
+                .bind(journey)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(json!(legs), moved.1["newLegIds"]);
+    }
+}
+
+/// As `POST /Journeys/itinerary`: the ride is kept and its timetable link
+/// is not, and the answer says which leg and why.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_move_keeps_a_ride_that_is_not_in_the_timetable() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, true).await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_tram_between(&router, &token).await;
+    let uri = format!("/Journeys/{journey}/move");
+    let date = day(DAY2);
+    let legs = |field: &str, value: Value| {
+        let mut ride = tram(STOP_A, STOP_B, london(date, 7, 0), london(date, 7, 30));
+        ride["originName"] = json!("Tram A");
+        ride["destinationName"] = json!("Tram B");
+        ride[field] = value;
+        json!({"legs": [
+            {"trainUid": "TT0003", "serviceDate": DAY2, "originCrs": "ZTA", "destinationCrs": "ZZT"},
+            ride,
+            {"trainUid": "TB0001", "serviceDate": DAY2, "originCrs": "ZTB", "destinationCrs": "ZTC"},
+        ]})
+    };
+    for (field, value, reason, stop) in [
+        ("transitLineId", "purple", "line_unknown", Some(STOP_B)),
+        (
+            "transitNetwork",
+            "nowhere",
+            "network_unavailable",
+            Some(STOP_B),
+        ),
+        ("destinationStopId", "9400ZZTTZZZ", "stop_unknown", None),
+    ] {
+        let body = legs(field, json!(value));
+        let (status, moved) = call_with_key(
+            &router,
+            "POST",
+            &uri,
+            &token,
+            Some(field),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{field}: {moved}");
+        assert_eq!(
+            moved["timetableNotSaved"],
+            json!([{"legPublicId": moved["newLegPublicIds"][1], "reason": reason}]),
+            "{moved}"
+        );
+        // A retry says so too.
+        let again = call_with_key(&router, "POST", &uri, &token, Some(field), Some(body)).await;
+        assert_eq!(again, (StatusCode::OK, moved));
+        let (linked, saved_stop, name): (bool, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT transit_network IS NOT NULL OR transit_line_id IS NOT NULL, \
+                    destination_stop_id, destination_place \
+             FROM journey_legs WHERE journey_id = $1 AND transit_mode = 'tram'",
+        )
+        .bind(journey)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!linked, "{field}");
+        assert_eq!(saved_stop.as_deref(), stop, "{field}");
+        assert_eq!(name.as_deref(), Some("Tram B"), "{field}");
+    }
+
+    // Malformed is still a 400, and moves nothing.
+    let before = revisions_of(&pool, journey).await;
+    let malformed = legs("transitLineId", json!(format!("{NETWORK}:blue")));
+    let (status, refused) = call(&router, "POST", &uri, &token, Some(malformed)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(revisions_of(&pool, journey).await, before);
+
+    let linked = legs("transitLineId", json!("blue"));
+    let (status, moved) = call(&router, "POST", &uri, &token, Some(linked)).await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert!(moved.get("timetableNotSaved").is_none(), "{moved}");
 }
 
 #[tokio::test]

@@ -8,6 +8,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 
+use crate::unavailable::RowBusy;
+
 /// How long the consent page's confirmation token lives (§5.3).
 pub const CONFIRMATION_TTL_MINUTES: i64 = 10;
 /// How long a `delegated_deletions` row is kept (§5.5a).
@@ -316,26 +318,73 @@ pub async fn create_grant(
 /// What [`claim_idempotency_key`] found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IdempotencyClaim {
-    /// The key is new (or older than 24 hours): go ahead, and
-    /// [`record_idempotent_response`] on the same transaction.
+    /// The key is new, older than 24 hours, or its answer names something
+    /// since deleted: go ahead, and [`record_idempotent_response`] on the
+    /// same transaction.
     Fresh,
     /// The same key and the same request: answer with this stored response.
     Replay(serde_json::Value),
     /// The same key with a different request: 409 `idempotency_conflict`.
     Conflict,
+    /// The account was deleted since the request was authenticated: a 401,
+    /// as its next request gets.
+    NoAccount,
 }
+
+/// How long a claim or a peek waits for each row another request holds: far
+/// longer than a save takes, and well within the five seconds a request
+/// waits for a pooled connection, so that retries queued on one row don't
+/// starve everyone else. Past it the error is a [`RowBusy`], a retryable
+/// 503.
+const WAIT_BRIEFLY: &str = "SET LOCAL lock_timeout = '2s'";
 
 /// Claims `(user_id, key)` on the caller's transaction (spec 2026-10-14
 /// §5.8). The row is inserted now and its response filled in by
 /// [`record_idempotent_response`] before the same transaction commits, so a
 /// concurrent request with the same key waits on the insert and then sees
 /// the finished response; a rolled-back attempt leaves no key behind.
+///
+/// A key whose answer no longer stands ([`Standing`]) counts as unused,
+/// whatever it was sent with, and is taken over for this request. The key's
+/// row is locked first, so of two retries that find that, the second waits
+/// and gets the first one's answer. Unless the claim is `Fresh` the
+/// transaction holds rows for nothing: roll it back before answering,
+/// rather than drop it (sqlx rolls back a dropped one later, on a task of
+/// its own).
+///
+/// Locks, in order: the user, the key, then what the answer names. The
+/// user's comes first because account deletion holds that row while it
+/// deletes the others, and a save needs it anyway for its foreign keys.
+///
+/// # Errors
+///
+/// [`RowBusy`] when another request holds one of them for too long.
 pub async fn claim_idempotency_key(
     tx: &mut sqlx::PgConnection,
     user_id: &str,
     key: &str,
     request_hash: &str,
 ) -> Result<IdempotencyClaim> {
+    sqlx::query(WAIT_BRIEFLY).execute(&mut *tx).await?;
+    let claim = claim(&mut *tx, user_id, key, request_hash)
+        .await
+        .map_err(RowBusy::or_other)?;
+    // The write itself waits as long as it always has.
+    sqlx::query("SET LOCAL lock_timeout TO DEFAULT")
+        .execute(&mut *tx)
+        .await?;
+    Ok(claim)
+}
+
+async fn claim(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    key: &str,
+    request_hash: &str,
+) -> Result<IdempotencyClaim> {
+    if !lock_user(&mut *tx, user_id).await? {
+        return Ok(IdempotencyClaim::NoAccount);
+    }
     sqlx::query(
         "DELETE FROM journey_idempotency_keys \
          WHERE user_id = $1 AND idempotency_key = $2 \
@@ -360,18 +409,227 @@ pub async fn claim_idempotency_key(
     }
     let existing: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
         "SELECT request_hash, response FROM journey_idempotency_keys \
-         WHERE user_id = $1 AND idempotency_key = $2",
+         WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE",
     )
     .bind(user_id)
     .bind(key)
     .fetch_optional(&mut *tx)
     .await?;
-    Ok(match existing {
-        Some((hash, Some(response))) if hash == request_hash => IdempotencyClaim::Replay(response),
-        // A different body, or (unreachable while claim and response commit
-        // together) a row with no response yet.
-        _ => IdempotencyClaim::Conflict,
+    // No response is unreachable while claim and response commit together.
+    let Some((hash, Some(response))) = existing else {
+        return Ok(IdempotencyClaim::Conflict);
+    };
+    let standing = standing(&mut *tx, user_id, response).await?;
+    // With only the return left, the old answer stays until this request's
+    // own, for `kept_return`.
+    let keeps_return = standing == Standing::OnlyReturn;
+    let claim = standing.claim(hash == request_hash);
+    if claim == IdempotencyClaim::Fresh {
+        sqlx::query(
+            "UPDATE journey_idempotency_keys \
+             SET request_hash = $3, response = CASE WHEN $4 THEN response END, \
+                 created_at = now() \
+             WHERE user_id = $1 AND idempotency_key = $2",
+        )
+        .bind(user_id)
+        .bind(key)
+        .bind(request_hash)
+        .bind(keeps_return)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(claim)
+}
+
+/// What is left of what a stored answer names.
+#[derive(Debug, Clone, PartialEq)]
+enum Standing {
+    /// It is there and the user's. The answer, without a regular journey's
+    /// return if only that is gone.
+    There(serde_json::Value),
+    /// Of a regular journey and its return, only the return.
+    OnlyReturn,
+    Gone,
+}
+
+impl Standing {
+    /// What that makes of the key, for the same request or for another. A
+    /// return on its own still belongs to the request that made it, which
+    /// makes the other half again; any other request would leave it behind.
+    fn claim(self, same_request: bool) -> IdempotencyClaim {
+        match self {
+            Self::There(_) | Self::OnlyReturn if !same_request => IdempotencyClaim::Conflict,
+            Self::Gone | Self::OnlyReturn => IdempotencyClaim::Fresh,
+            Self::There(answer) => IdempotencyClaim::Replay(answer),
+        }
+    }
+}
+
+/// Locks the user's row against account deletion, before anything of theirs
+/// is locked: the deletion locks it first too, then the rest in an order of
+/// its own. Whether it is there.
+async fn lock_user(conn: &mut sqlx::PgConnection, user_id: &str) -> Result<bool> {
+    let user: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+        .bind(user_id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(user.is_some())
+}
+
+/// Locks a journey against a delete: whether it is there and the user's.
+async fn lock_journey(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    user_id: &str,
+) -> Result<bool> {
+    let found: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM journeys WHERE id = $1 AND user_id = $2 FOR KEY SHARE")
+            .bind(journey_id)
+            .bind(user_id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(found.is_some())
+}
+
+/// Locks regular journeys against a delete, in id order as
+/// `regular_journeys::lock_with_pair` does: those that are there and the
+/// user's.
+async fn lock_templates(
+    conn: &mut sqlx::PgConnection,
+    ids: &[i64],
+    user_id: &str,
+) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM journey_templates WHERE id = ANY($1) AND user_id = $2 \
+         ORDER BY id FOR KEY SHARE",
+    )
+    .bind(ids)
+    .bind(user_id)
+    .fetch_all(conn)
+    .await?)
+}
+
+async fn journey_of_leg(conn: &mut sqlx::PgConnection, leg_id: i64) -> Result<Option<i64>> {
+    Ok(
+        sqlx::query_scalar("SELECT journey_id FROM journey_legs WHERE id = $1")
+            .bind(leg_id)
+            .fetch_optional(conn)
+            .await?,
+    )
+}
+
+/// Whether the journey, leg or regular journey a stored answer names is
+/// still there and `user_id`'s.
+///
+/// The rows are locked against a delete until the caller's transaction,
+/// which holds the user's row ([`lock_user`]), ends. A delete already under
+/// way is waited for, so what it deletes is never handed back.
+async fn standing(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+    mut response: serde_json::Value,
+) -> Result<Standing> {
+    let id_in = |field: &str| response.get(field).and_then(serde_json::Value::as_i64);
+    let there = if let Some(journey) = id_in("journeyId") {
+        lock_journey(&mut *conn, journey, user_id).await?
+    } else if let Some(leg) = id_in("legId") {
+        // Whatever deletes a leg locks its journey first, so with that lock
+        // the second look is the last word.
+        match journey_of_leg(&mut *conn, leg).await? {
+            Some(journey) => {
+                lock_journey(&mut *conn, journey, user_id).await?
+                    && journey_of_leg(&mut *conn, leg).await?.is_some()
+            }
+            None => false,
+        }
+    } else if let Some(template) = id_in("templateId") {
+        let back = id_in("returnTemplateId");
+        let halves: Vec<i64> = std::iter::once(template).chain(back).collect();
+        let left = lock_templates(&mut *conn, &halves, user_id).await?;
+        let there = left.contains(&template);
+        if let Some(back) = back {
+            let back_there = left.contains(&back);
+            if back_there && !there {
+                return Ok(Standing::OnlyReturn);
+            }
+            if !back_there {
+                response["returnTemplateId"] = serde_json::Value::Null;
+                response["returnTemplatePublicId"] = serde_json::Value::Null;
+            }
+        }
+        there
+    } else {
+        true
+    };
+    Ok(if there {
+        Standing::There(response)
+    } else {
+        Standing::Gone
     })
+}
+
+/// The return journey that is left of a regular journey whose outbound half
+/// was deleted, when the key just claimed on `tx` made both: what is made
+/// now is only the outbound half.
+pub async fn kept_return(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    key: &str,
+) -> Result<Option<i64>> {
+    let kept: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT (response->>'returnTemplateId')::bigint FROM journey_idempotency_keys \
+         WHERE user_id = $1 AND idempotency_key = $2",
+    )
+    .bind(user_id)
+    .bind(key)
+    .fetch_optional(tx)
+    .await?;
+    Ok(kept.flatten())
+}
+
+/// What [`claim_idempotency_key`] would find, without claiming the key or
+/// waiting for a request still running: `Fresh` then, as for an unused one.
+/// For a handler to answer a retry before its other checks; the claim, in
+/// the write's transaction, still decides.
+///
+/// # Errors
+///
+/// [`RowBusy`] when another request holds what the answer names for too
+/// long.
+pub async fn peek_idempotency_key(
+    pool: &PgPool,
+    user_id: &str,
+    key: &str,
+    request_hash: &str,
+) -> Result<IdempotencyClaim> {
+    let existing: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT request_hash, response FROM journey_idempotency_keys \
+         WHERE user_id = $1 AND idempotency_key = $2 \
+           AND created_at >= now() - make_interval(hours => $3)",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(i32::try_from(IDEMPOTENCY_RETENTION_HOURS)?)
+    .fetch_optional(pool)
+    .await?;
+    let Some((hash, Some(response))) = existing else {
+        return Ok(IdempotencyClaim::Fresh);
+    };
+    let mut tx = pool.begin().await?;
+    sqlx::query(WAIT_BRIEFLY).execute(&mut *tx).await?;
+    let claim = async {
+        anyhow::Ok(if lock_user(&mut tx, user_id).await? {
+            standing(&mut tx, user_id, response)
+                .await?
+                .claim(hash == request_hash)
+        } else {
+            IdempotencyClaim::NoAccount
+        })
+    }
+    .await
+    .map_err(RowBusy::or_other)?;
+    tx.rollback().await?;
+    Ok(claim)
 }
 
 /// Stores the response for a key [`claim_idempotency_key`] claimed.

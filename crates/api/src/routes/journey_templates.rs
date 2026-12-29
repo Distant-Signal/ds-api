@@ -10,6 +10,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use common::TimeWindow;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,7 @@ use crate::data::journey_templates::{self, TemplateLegInput};
 use crate::data::journeys;
 use crate::data::regular_journeys::{self, PlanOptions, TemplateTarget, UsualItinerary};
 use crate::data::train_tracking;
+use crate::routes::idempotency::{self, Begun, Keyed, KeyedJson, RequestKey};
 use crate::routes::journey_ref::{ServiceDateParam, TemplateId};
 
 pub fn router() -> Router {
@@ -207,6 +209,10 @@ pub(crate) enum CreateJourneyTemplateRequest {
     },
 }
 
+impl Keyed for CreateJourneyTemplateRequest {
+    const ROUTE: &'static str = "template";
+}
+
 /// The return journey of a plan-mode create: its own target, options and
 /// usual itinerary.
 #[derive(Debug, Deserialize, ts_rs::TS)]
@@ -342,19 +348,17 @@ impl CreateJourneyTemplateResponse {
     /// The answer for a created template and, when there is one, its
     /// return journey's.
     async fn read(
-        app: &App,
+        conn: &mut sqlx::PgConnection,
         template_id: i64,
         return_template_id: Option<i64>,
     ) -> Result<Self, (StatusCode, String)> {
         let ids: Vec<i64> = std::iter::once(template_id)
             .chain(return_template_id)
             .collect();
-        let public = crate::data::public_id::public_ids::<crate::data::public_id::Template, _>(
-            &app.database,
-            &ids,
-        )
-        .await
-        .map_err(internal_error("read the templates' public ids"))?;
+        let public =
+            crate::data::public_id::public_ids::<crate::data::public_id::Template, _>(conn, &ids)
+                .await
+                .map_err(internal_error("read the templates' public ids"))?;
         Ok(Self {
             template_id,
             template_public_id: crate::data::public_id::lookup(&public, template_id),
@@ -597,7 +601,22 @@ fn promoted_leg_input(
     input
 }
 
-/// `POST /JourneyTemplates` -- create (`Manual`) or promote-from-journey
+/// Commits a template just made on `tx`, and answers with it.
+async fn created_template(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &str,
+    key: Option<&RequestKey>,
+    template_id: i64,
+    return_template_id: Option<i64>,
+) -> Result<Response, (StatusCode, String)> {
+    let answer =
+        CreateJourneyTemplateResponse::read(&mut tx, template_id, return_template_id).await?;
+    idempotency::commit(tx, user_id, key, &answer).await?;
+    Ok(Json(answer).into_response())
+}
+
+/// `POST /JourneyTemplates` (optional `Idempotency-Key`,
+/// `routes::idempotency`) -- create (`Manual`) or promote-from-journey
 /// (`FromJourney`). Rejects an empty `legs` array with 400 for `Manual`
 /// mode (see `data::journey_templates::create_template`'s own
 /// non-empty-invariant doc comment); rejects a source journey with any
@@ -613,8 +632,13 @@ fn promoted_leg_input(
 async fn post_journey_template(
     State(app): State<App>,
     user: AuthenticatedUser,
-    Json(body): Json<CreateJourneyTemplateRequest>,
-) -> Result<Json<CreateJourneyTemplateResponse>, (StatusCode, String)> {
+    KeyedJson { body, key }: KeyedJson<CreateJourneyTemplateRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    let key = key.as_ref();
+    // A retry gets its first answer before anything else is checked.
+    if let Some(answer) = idempotency::earlier_answer(&app.database, &user.id, key).await? {
+        return Ok(answer);
+    }
     // Per-user cap (2026-09-26 review, L10) -- both arms below create a new
     // template. This count is the early refusal; `create_template` and
     // `create_plan_templates` count again under the user's template quota
@@ -650,17 +674,19 @@ async fn post_journey_template(
                 .into_iter()
                 .map(to_template_leg_input)
                 .collect::<Result<Vec<_>, _>>()?;
-            let template_id = journey_templates::create_template(
-                &app.database,
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
+            let template_id = journey_templates::create_template_on(
+                &mut tx,
                 &user.id,
                 custom_name.as_deref(),
                 &leg_inputs,
             )
             .await
             .map_err(internal_error("create journey template"))?;
-            Ok(Json(
-                CreateJourneyTemplateResponse::read(&app, template_id, None).await?,
-            ))
+            created_template(tx, &user.id, key, template_id, None).await
         }
         CreateJourneyTemplateRequest::FromJourney {
             custom_name,
@@ -725,17 +751,19 @@ async fn post_journey_template(
                 .map(|leg| promoted_leg_input(leg, &booked))
                 .collect();
 
-            let template_id = journey_templates::create_template(
-                &app.database,
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
+            let template_id = journey_templates::create_template_on(
+                &mut tx,
                 &user.id,
                 custom_name.as_deref(),
                 &leg_inputs,
             )
             .await
             .map_err(internal_error("create journey template from journey"))?;
-            Ok(Json(
-                CreateJourneyTemplateResponse::read(&app, template_id, None).await?,
-            ))
+            created_template(tx, &user.id, key, template_id, None).await
         }
         CreateJourneyTemplateRequest::Plan {
             custom_name,
@@ -816,27 +844,38 @@ async fn post_journey_template(
                 skip_bank_holidays: skip_bank_holidays.unwrap_or(true),
                 pattern,
             };
-            let outcome = regular_journeys::create_plan_templates(
-                &app.database,
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
+            let kept_return = idempotency::kept_return(&mut tx, &user.id, key).await?;
+            let outcome = regular_journeys::create_plan_templates_on(
+                &mut tx,
                 &user.id,
                 &recurrence,
                 &outbound,
                 return_input.as_ref(),
+                kept_return,
             )
             .await
             .map_err(internal_error("create regular journey"))?;
             match outcome {
-                regular_journeys::CreatePlanOutcome::Created { id, return_id } => Ok(Json(
-                    CreateJourneyTemplateResponse::read(&app, id, return_id).await?,
-                )),
-                regular_journeys::CreatePlanOutcome::OverCap => Err((
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "You can have at most {} regular journeys, and a return journey counts \
-                         as one. Delete one to make room.",
-                        journey_templates::MAX_JOURNEY_TEMPLATES_PER_USER
-                    ),
-                )),
+                regular_journeys::CreatePlanOutcome::Created { id, return_id } => {
+                    created_template(tx, &user.id, key, id, return_id).await
+                }
+                regular_journeys::CreatePlanOutcome::OverCap => {
+                    tx.rollback()
+                        .await
+                        .map_err(|err| internal_error("undo a regular journey")(err.into()))?;
+                    Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "You can have at most {} regular journeys, and a return journey \
+                             counts as one. Delete one to make room.",
+                            journey_templates::MAX_JOURNEY_TEMPLATES_PER_USER
+                        ),
+                    ))
+                }
             }
         }
     }
