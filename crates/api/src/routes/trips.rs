@@ -8,6 +8,8 @@
 //! `reference::nearest_stations`'s own public/read-only posture, not
 //! `routes::journeys`'s authenticated-write one.
 
+mod station_names;
+
 use std::sync::{Arc, LazyLock};
 
 use axum::Json;
@@ -1447,7 +1449,7 @@ async fn plan_trip_request(
         waypoint_satisfied_by: waypoint_stops.get(j).cloned(),
     })
     .collect();
-    let body = TripPlanResponse {
+    let mut body = TripPlanResponse {
         max_changes,
         arrive_by: match request.time {
             trip_planning_itinerary::TimeBound::ArriveBy(minutes) => Some(segment_clock(minutes)),
@@ -1505,7 +1507,9 @@ async fn plan_trip_request(
         resume_from: resume_from.and_then(resume_clock),
         search_cut_short: search_cut_short.then_some(true),
         applied_extra_change_minutes: (change_extra_minutes > 0).then_some(change_extra_minutes),
+        station_names: None,
     };
+    body.station_names = station_names::read(&app.database, &body).await;
     // DS-937: after the body is built, so nothing below can change it.
     shadow_station_groups(
         &graph,
@@ -1616,6 +1620,14 @@ pub(crate) struct TripPlanResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     applied_extra_change_minutes: Option<u32>,
+    /// Additive (2026-12-29, DS-1224): the name of each station code in the
+    /// segments, legs, `via`, labels, `matchedCrs` and `noResultReason`, by
+    /// that code. A platform code has its station's (`SPL`, "London St
+    /// Pancras International"). A code with no name is left out. Absent only
+    /// when the names could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    station_names: Option<std::collections::BTreeMap<String, String>>,
     /// Additive (2026-10-08): whether the timetable is still provisional.
     /// Once per response, not per journey or leg.
     #[serde(flatten)]
@@ -6432,6 +6444,7 @@ mod db_tests {
     mod live_in_search;
     mod operator_filter;
     mod operator_rule;
+    mod station_names;
     mod tfl_access;
     mod tfl_access_times;
     mod tfl_access_waits;
