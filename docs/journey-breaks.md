@@ -12,13 +12,20 @@ Runbook for mid-journey changes (design:
   lock `journey_breaks` (`dslpjbrk`), so one api replica runs it whatever
   `API_BACKGROUND_LOOPS` says. It looks at today's and yesterday's journeys
   with a train leg leaving inside the live window (at most
-  `maxJourneysPerTick`), opens, updates or ends each break, and plans its
+  `maxJourneysPerTick`; with more, each tick carries on where the last one
+  stopped, so they take turns), opens, updates or ends each break, and plans its
   suggestions through its own planning slot (never a user's).
 - **The notifier** (ds-workers' `crates/notifier/src/break_notices.rs`) reads open
   breaks with suggestions every `notifier.journeyBreaksPollIntervalSecs`
   (15) and pushes one notice per break, again only when it gets worse. A
   notice is that train's push: the train's own delay, cancel or predicted
   late start push stays quiet for it.
+
+A page read or a sweep takes a while to judge a plan, and the traveller can
+take another plan or undo one meanwhile. What it found is written only while it
+holds the journey and the plan is still the one it judged; otherwise the next
+read or sweep judges the plan there is by then. So an Undo's reopened break
+stays the same break, and is not pushed again.
 
 ## The kill switch
 
@@ -293,6 +300,7 @@ its own break (`cancelled`). The states only get worse as delay grows
 | `api_journey_replan_stale_total` | |
 | `api_journey_connection_held_total` | (a change the hysteresis kept `missed`, per judgement) |
 | `api_journey_breaks_sweep_seconds` | |
+| `api_journey_breaks_sweep_left_over` | (a gauge: live journeys beyond `maxJourneysPerTick` at the last tick; 0 when it took them all) |
 | `notifier_journey_break_notice_total` | `result` (`sent`, `opt_out`, `muted`, `not_worse`, `acted`, `unconfirmed`, `in_app`) |
 
 ## The funnel

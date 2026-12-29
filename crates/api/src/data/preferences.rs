@@ -241,13 +241,16 @@ pub async fn change_extra_minutes(pool: &PgPool, user_id: &str) -> Result<u32> {
 
 /// [`change_extra_minutes`] of the journey's owner: what the break logic
 /// judges that journey's changes with (0 for an unknown journey).
-pub async fn journey_owner_change_extra_minutes(pool: &PgPool, journey_id: i64) -> Result<u32> {
+pub async fn journey_owner_change_extra_minutes(
+    executor: impl sqlx::PgExecutor<'_>,
+    journey_id: i64,
+) -> Result<u32> {
     let minutes: Option<i16> = sqlx::query_scalar(
         "SELECT u.change_extra_minutes FROM users u \
          JOIN journeys j ON j.user_id = u.id WHERE j.id = $1",
     )
     .bind(journey_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     Ok(minutes.map_or(0, |m| u32::try_from(m).unwrap_or(0)))
 }

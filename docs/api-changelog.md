@@ -3,6 +3,12 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: a break read during a replan or an Undo (DS-1229)
+
+`GET /Journeys/{id}` overlapping a replan no longer answers without `openBreak` and
+with a `revisionCount` of 0. A break that an Undo opened again keeps its id. A read
+that had started before the Undo could end it, and a new one with another id followed.
+
 ## 2026-12-29: `GET /Trips/plan` names its stations (DS-1224)
 
 A plan has `stationNames`, from station code to name, so a client needn't look each

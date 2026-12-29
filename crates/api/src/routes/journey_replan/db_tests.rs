@@ -3168,7 +3168,7 @@ async fn an_undo_opens_the_break_again_with_its_plan_or_not_at_all() {
 #[tokio::test]
 #[ignore = "requires a live database: DATABASE_URL"]
 async fn a_held_journey_does_not_hold_up_its_page_or_the_sweep() {
-    use crate::data::journey_breaks::{open_break, upsert_open};
+    use crate::data::journey_breaks::{judged_plan, open_break, upsert_open};
     use chrono::TimeZone;
 
     let _now = pin_now();
@@ -3221,13 +3221,14 @@ async fn a_held_journey_does_not_hold_up_its_page_or_the_sweep() {
         fingerprint: row.fingerprint.clone(),
     };
     let mut held = pool.begin().await.expect("begin");
+    let judged = judged_plan(&mut held, journey_id).await.expect("legs");
     sqlx::query("SELECT id FROM journey_breaks WHERE id = $1 FOR UPDATE")
         .bind(row.id)
         .execute(&mut *held)
         .await
         .expect("hold the break");
     let (seen, ()) = tokio::join!(
-        upsert_open(&pool, journey_id, USER, &detected, true),
+        upsert_open(&pool, journey_id, USER, &judged, &detected, true),
         async {
             tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
             held.rollback().await.expect("let the break go");
@@ -3243,7 +3244,7 @@ async fn a_held_journey_does_not_hold_up_its_page_or_the_sweep() {
         .execute(&mut *held)
         .await
         .expect("hold the owner");
-    let opening = upsert_open(&pool, journey_id, USER, &detected, true);
+    let opening = upsert_open(&pool, journey_id, USER, &judged, &detected, true);
     let busy = tokio::time::timeout(limit, opening).await.expect("no wait");
     let err = busy.expect_err("the owner is held");
     assert!(err.is::<crate::unavailable::RowBusy>(), "{err:#}");
@@ -3255,7 +3256,9 @@ async fn a_held_journey_does_not_hold_up_its_page_or_the_sweep() {
 #[tokio::test]
 #[ignore = "requires a live database: DATABASE_URL"]
 async fn opening_a_break_during_an_undo_updates_the_one_it_opened_again() {
-    use crate::data::journey_breaks::{Cause, Detected, Upserted, reopen, upsert_open};
+    use crate::data::journey_breaks::{
+        Cause, Detected, Upserted, judged_plan, reopen, upsert_open,
+    };
 
     let _now = pin_now();
     let pool = connect().await;
@@ -3284,13 +3287,14 @@ async fn opening_a_break_during_an_undo_updates_the_one_it_opened_again() {
 
     // As a replacement does: the journey, then the break.
     let mut undo = pool.begin().await.expect("begin");
+    let judged = judged_plan(&mut undo, journey_id).await.expect("legs");
     sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
         .bind(journey_id)
         .execute(&mut *undo)
         .await
         .expect("lock the journey");
     let (opened, reopened) = tokio::join!(
-        upsert_open(&pool, journey_id, USER, &detected, false),
+        upsert_open(&pool, journey_id, USER, &judged, &detected, false),
         async {
             crate::test_support::wait_for_lock_waiters(&pool, 1).await;
             sqlx::query("SET LOCAL lock_timeout = '300ms'")
@@ -3305,6 +3309,339 @@ async fn opening_a_break_during_an_undo_updates_the_one_it_opened_again() {
     let (row, outcome) = opened.expect("no error").expect("a break");
     assert_eq!((row.id, outcome), (break_id, Upserted::Changed));
     assert_eq!(break_count(&pool, journey_id).await, 1);
+}
+
+/// The journey's only leg taken onto train `uid` on `tx`, as a replacement
+/// does it: a new leg on the traveller's subscription for that train.
+async fn put_on_train(tx: &mut sqlx::PgConnection, journey_id: i64, uid: &str) -> i64 {
+    let trains_id: i64 =
+        sqlx::query_scalar("SELECT id FROM trains WHERE service_date = $1 AND train_uid = $2")
+            .bind(date())
+            .bind(uid)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("the train");
+    let subscription =
+        crate::data::train_tracking::create_subscription_for_train(&mut *tx, trains_id, USER)
+            .await
+            .expect("track the train");
+    sqlx::query("DELETE FROM journey_legs WHERE journey_id = $1")
+        .bind(journey_id)
+        .execute(&mut *tx)
+        .await
+        .expect("take the old leg away");
+    sqlx::query_scalar(
+        "INSERT INTO journey_legs (journey_id, leg_order, origin_crs, destination_crs, \
+             service_date, train_subscription_id, match_mode) \
+         VALUES ($1, 1, 'ZRC', 'ZRD', $2, $3, 'manual') RETURNING id",
+    )
+    .bind(journey_id)
+    .bind(date())
+    .bind(subscription)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("add the new leg")
+}
+
+async fn cancel(pool: &PgPool, uid: &str) {
+    exec(
+        pool,
+        &format!(
+            "INSERT INTO train_current_state (trains_id, status) \
+             SELECT id, 'cancelled' FROM trains WHERE service_date = '{DATE}' AND train_uid = '{uid}'"
+        ),
+    )
+    .await;
+}
+
+/// A page read or a sweep that judged the plan before an Undo leaves the break
+/// the Undo opened again alone: ended as recovered, it came back as a new break
+/// the notifier knew nothing of, and pushed a second time (DS-1229).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_judgement_from_before_an_undo_leaves_its_break_open() {
+    use crate::data::journey_breaks::open_break;
+    use chrono::TimeZone;
+
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, _) = create_journey(&router, &token).await;
+    let trains = crate::data::trains::find_or_create_train(&pool, "RP0002", date()).await;
+    trains.expect("the other train");
+    cancel(&pool, "RP0001").await;
+    let uri = format!("/Journeys/{journey_id}");
+    let read = async || call(&router, "GET", &uri, Some(&token), None, None).await;
+    let (_, body) = read().await;
+    assert_eq!(body["openBreak"]["cause"], "cancelled", "{body}");
+    let told = open_break(&pool, journey_id).await.unwrap().unwrap();
+    exec(
+        &pool,
+        &format!(
+            "UPDATE journey_breaks SET notified_at = now(), notified_severity = 3 WHERE id = {}",
+            told.id
+        ),
+    )
+    .await;
+    let app = crate::test_support::inert_app(pool.clone());
+    let now = chrono::Utc.with_ymd_and_hms(2099, 5, 5, 8, 30, 0).unwrap();
+
+    // Each stops once it has read the legs: at the breaks, and at
+    // the owner's time to change trains.
+    for (judge, table) in [("page", "journey_breaks"), ("sweep", "users")] {
+        let mut accepted = pool.begin().await.unwrap();
+        put_on_train(&mut accepted, journey_id, "RP0002").await;
+        accepted.commit().await.unwrap();
+        exec(
+            &pool,
+            &format!(
+                "UPDATE journey_breaks SET status = 'accepted', resolved_at = now() WHERE id = {}",
+                told.id
+            ),
+        )
+        .await;
+
+        let mut undo = pool.begin().await.unwrap();
+        let lock = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        sqlx::query(&lock).execute(&mut *undo).await.unwrap();
+        let judging = async {
+            if judge == "page" {
+                let (status, body) = read().await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["openBreak"]["id"], told.id, "{body}");
+            } else {
+                let swept = crate::journey_break_sweep::run_sweep(&app, now).await;
+                let swept = swept.expect("sweep");
+                assert_eq!((swept.journeys, swept.recovered), (1, 0), "{swept:?}");
+            }
+        };
+        tokio::join!(judging, async {
+            crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+            sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
+                .bind(journey_id)
+                .execute(&mut *undo)
+                .await
+                .unwrap();
+            put_on_train(&mut undo, journey_id, "RP0001").await;
+            let reopened = crate::data::journey_breaks::reopen(&mut undo, told.id).await;
+            assert!(reopened.unwrap(), "{judge}");
+            undo.commit().await.unwrap();
+        });
+
+        // Still the one the traveller was told about, now and once judged
+        // again on the plan there is.
+        for again in [false, true] {
+            if again {
+                let swept = crate::journey_break_sweep::run_sweep(&app, now).await;
+                assert_eq!(swept.expect("sweep").breaks, 1, "{judge}");
+            }
+            let row = open_break(&pool, journey_id).await.unwrap();
+            let row = row.unwrap_or_else(|| panic!("the {judge} ended the break"));
+            assert_eq!(row.id, told.id, "{judge}");
+            assert_eq!(
+                (row.severity, row.notified_severity),
+                (3, Some(3)),
+                "{judge}: nothing new to tell"
+            );
+        }
+        assert_eq!(break_count(&pool, journey_id).await, 1, "{judge}");
+    }
+}
+
+/// A break opened after a page read or a sweep read the live state, as the
+/// train was cancelled meanwhile, isn't ended by it (DS-1229).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_break_opened_during_a_judgement_stays_open() {
+    use crate::data::journey_breaks::open_break;
+    use chrono::TimeZone;
+
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let app = crate::test_support::inert_app(pool.clone());
+    let now = chrono::Utc.with_ymd_and_hms(2099, 5, 5, 8, 30, 0).unwrap();
+    for judge in ["page", "sweep"] {
+        let (journey_id, leg_id) = create_journey(&router, &token).await;
+        // Both read the departure boards after the train's state.
+        let mut other = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE station_samples IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let judging = async {
+            if judge == "page" {
+                let uri = format!("/Journeys/{journey_id}");
+                let (status, body) = call(&router, "GET", &uri, Some(&token), None, None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            } else {
+                let swept = crate::journey_break_sweep::run_sweep(&app, now).await;
+                assert_eq!(swept.expect("sweep").recovered, 0);
+            }
+        };
+        let (opened, ()) = tokio::join!(
+            async {
+                crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+                sqlx::query(
+                    "INSERT INTO train_current_state (trains_id, status) \
+                     SELECT id, 'cancelled' FROM trains \
+                     WHERE service_date = $1 AND train_uid = 'RP0001'",
+                )
+                .bind(date())
+                .execute(&mut *other)
+                .await
+                .unwrap();
+                let opened: i64 = sqlx::query_scalar(
+                    "INSERT INTO journey_breaks (journey_id, user_id, cause, fault, severity, \
+                         trigger_leg_id, break_position, fingerprint) \
+                     VALUES ($1, $2, 'cancelled', 'operator', 3, $3, 1, '') RETURNING id",
+                )
+                .bind(journey_id)
+                .bind(USER)
+                .bind(leg_id)
+                .fetch_one(&mut *other)
+                .await
+                .unwrap();
+                other.commit().await.unwrap();
+                opened
+            },
+            judging
+        );
+        let open = open_break(&pool, journey_id).await.unwrap();
+        assert_eq!(open.map(|row| row.id), Some(opened), "{judge}");
+        exec(
+            &pool,
+            &format!("DELETE FROM journeys WHERE id = {journey_id}"),
+        )
+        .await;
+        exec(
+            &pool,
+            &format!(
+                "DELETE FROM train_current_state WHERE trains_id IN \
+                 (SELECT id FROM trains WHERE service_date = '{DATE}')"
+            ),
+        )
+        .await;
+    }
+}
+
+/// A judgement made with other extra minutes to change trains, or for other
+/// stations on the same train, writes nothing (DS-1229).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_judgement_of_another_change_time_or_stations_writes_nothing() {
+    use crate::data::journey_breaks::{PlanChanged, judged_plan, plan_works};
+
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, leg_id) = create_journey(&router, &token).await;
+    let (break_id, _) = seed_open_break(&pool, journey_id, leg_id).await;
+    for change in [
+        format!(
+            "UPDATE users SET change_extra_minutes = change_extra_minutes + 5 WHERE id = '{USER}'"
+        ),
+        format!("UPDATE journey_legs SET destination_crs = 'ZRE' WHERE id = {leg_id}"),
+    ] {
+        let mut conn = pool.acquire().await.unwrap();
+        let judged = judged_plan(&mut conn, journey_id).await.unwrap();
+        drop(conn);
+        exec(&pool, &change).await;
+        let ended = plan_works(&pool, journey_id, USER, &judged, Some(break_id)).await;
+        assert!(ended.is_err_and(|err| err.is::<PlanChanged>()), "{change}");
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    let judged = judged_plan(&mut conn, journey_id).await.unwrap();
+    drop(conn);
+    let ended = plan_works(&pool, journey_id, USER, &judged, Some(break_id)).await;
+    assert!(ended.unwrap());
+}
+
+/// A page read that judged a cancelled train the traveller has just left for
+/// another opens no break for the leg that is gone, and still says how many
+/// plans the journey has had (DS-1229).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_page_read_during_a_replan_keeps_its_revision_details() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, _) = create_journey(&router, &token).await;
+    let other = crate::data::trains::find_or_create_train(&pool, "RP0002", date()).await;
+    other.expect("the other train");
+    cancel(&pool, "RP0001").await;
+
+    let mut replan = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE journey_breaks IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *replan)
+        .await
+        .unwrap();
+    let uri = format!("/Journeys/{journey_id}");
+    let read = call(&router, "GET", &uri, Some(&token), None, None);
+    let ((status, body), ()) = tokio::join!(read, async {
+        crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+        put_on_train(&mut replan, journey_id, "RP0002").await;
+        replan.commit().await.unwrap();
+    });
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revisionCount"], 1, "{body}");
+    assert_eq!(body["openBreak"], Value::Null, "{body}");
+    assert_eq!(break_count(&pool, journey_id).await, 0);
+}
+
+/// With more live journeys than a tick takes, each tick carries on after the
+/// last one's, then starts again from the oldest (DS-1230).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn the_sweep_takes_turns_when_there_are_more_journeys_than_a_tick_takes() {
+    use crate::journey_break_sweep::{SweepConfig, run_sweep_after};
+    use chrono::TimeZone;
+
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let mut journeys = Vec::new();
+    for _ in 0..3 {
+        journeys.push(create_journey(&router, &token).await.0);
+    }
+    cancel(&pool, "RP0001").await;
+    let app = crate::test_support::inert_app(pool.clone());
+    let now = chrono::Utc.with_ymd_and_hms(2099, 5, 5, 8, 30, 0).unwrap();
+    let config = SweepConfig {
+        max_journeys_per_tick: 2,
+        ..SweepConfig::default()
+    };
+    // How often each journey's break has been seen after each tick.
+    let mut after = 0;
+    for (last, seen) in [(1, [1, 1, 0]), (0, [2, 1, 1]), (2, [2, 2, 2])] {
+        let swept = run_sweep_after(&app, &config, after, now).await;
+        let swept = swept.expect("sweep");
+        assert_eq!(swept.journeys, 2, "{swept:?}");
+        assert_eq!(swept.last_journey_id, journeys[last], "{swept:?}");
+        assert_eq!(swept.left_over, 1, "{swept:?}");
+        after = swept.last_journey_id;
+        let mut confirmed = Vec::new();
+        for &journey_id in &journeys {
+            let row = crate::data::journey_breaks::open_break(&pool, journey_id).await;
+            confirmed.push(row.unwrap().map_or(0, |row| row.confirmations));
+        }
+        assert_eq!(confirmed, seen);
+    }
 }
 
 async fn leg_public_id_of(pool: &PgPool, leg_id: i64) -> String {

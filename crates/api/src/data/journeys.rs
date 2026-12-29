@@ -4933,7 +4933,10 @@ mod db_tests {
                     .await?
                     .is_none(),
                     "open a break" => {
-                        use crate::data::journey_breaks::{Cause, Detected, upsert_open};
+                        use crate::data::journey_breaks::{
+                            Cause, Detected, judged_plan, upsert_open,
+                        };
+                        let judged = judged_plan(&mut *pool.acquire().await?, journey_id).await?;
                         let detected = Detected {
                             cause: Cause::Cancelled,
                             fault: "operator",
@@ -4943,7 +4946,7 @@ mod db_tests {
                             break_position: 1,
                             fingerprint: "cancelled".to_string(),
                         };
-                        upsert_open(pool, journey_id, user_id, &detected, false)
+                        upsert_open(pool, journey_id, user_id, &judged, &detected, false)
                             .await?
                             .is_none()
                     }
