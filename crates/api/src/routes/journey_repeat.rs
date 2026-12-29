@@ -616,6 +616,7 @@ async fn move_journey(
             idempotency,
             freeze: journey_replace::Freeze::Arrived,
             regular: None,
+            reopen_break_id: None,
             moved: Some(journey_replace::Move {
                 read_leg_ids: &leg_ids,
                 not_saved: &not_saved,

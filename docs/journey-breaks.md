@@ -174,6 +174,8 @@ still replaces the replacement under the arrival freeze, so it is refused
 once the replacement has run, and it writes a new revision (reason
 `revert`), never rewriting history. Any other revision's rule is unchanged:
 an earlier plan can be gone back to while its trains are all still to leave.
+A revert sent again with its `Idempotency-Key` gets the first answer, even
+once the plan can't be gone back to.
 
 **The journey afterwards.** Nothing is stored about the miss itself: a
 journey is Past or Upcoming from its current legs. So a Past journey whose

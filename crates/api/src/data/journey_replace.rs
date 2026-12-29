@@ -14,7 +14,8 @@
 //!    train), or keeping them as standalone tickets when there is none:
 //!    a replacement never cascades a ticket away;
 //! 5. writes the next revision (or, while the journey is still being
-//!    planned, refreshes revision 1: §4.3) and resolves the break.
+//!    planned, refreshes revision 1: §4.3) and resolves the break, or
+//!    opens one again for an Undo.
 //!
 //! The new legs are built by `journeys::insert_itinerary_leg`, as
 //! `POST /Journeys/itinerary` builds them.
@@ -53,6 +54,9 @@ pub struct Replacement<'a> {
     pub regular: Option<RegularWrite<'a>>,
     /// `POST /Journeys/{id}/move`: see [`Move`].
     pub moved: Option<Move<'a>>,
+    /// An Undo of the change that accepted this break: open again with it
+    /// (`journey_breaks::reopen`).
+    pub reopen_break_id: Option<i64>,
 }
 
 /// What moving a journey adds to replacing its legs. The regular plan
@@ -221,6 +225,7 @@ async fn replace_on(
         freeze,
         ref regular,
         moved,
+        reopen_break_id,
     } = *replacement;
     if let Some((key, hash)) = idempotency {
         match crate::data::delegated::claim_idempotency_key(&mut *tx, user_id, key, hash).await? {
@@ -468,6 +473,9 @@ async fn replace_on(
     if let Some(break_id) = meta.break_id {
         crate::data::journey_breaks::resolve(&mut *tx, break_id, "accepted", revision_id, None)
             .await?;
+    }
+    if let Some(break_id) = reopen_break_id {
+        crate::data::journey_breaks::reopen(&mut *tx, break_id).await?;
     }
     sqlx::query("UPDATE journeys SET updated_at = now() WHERE id = $1")
         .bind(journey_id)

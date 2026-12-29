@@ -26,6 +26,7 @@ use crate::data::journey_alternatives::SuggestionSet;
 use crate::data::journey_breaks::{self, Detected, Upserted};
 use crate::routes::journey_replan;
 use crate::routes::trips::ReplanSlot;
+use crate::unavailable::RowBusy;
 
 /// The sweep's tunables, from the environment (chart `api.journeyBreaks`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,11 +204,22 @@ async fn sweep_journey(
         break_position: i32::try_from(found.index + 1)?,
         fingerprint: journey_breaks::fingerprint(found.cause, found.index, &timings.timings),
     };
-    let Some((row, upserted)) =
-        journey_breaks::upsert_open(&app.database, journey_id, user_id, &detected, true).await?
-    else {
-        // The traveller dismissed this one: it stays dismissed.
-        return Ok(());
+    let (row, upserted) = match journey_breaks::upsert_open(
+        &app.database,
+        journey_id,
+        user_id,
+        &detected,
+        true,
+    )
+    .await
+    {
+        Ok(Some(opened)) => opened,
+        // The traveller dismissed this one, and it stays dismissed; or
+        // the journey was deleted since it was read.
+        Ok(None) => return Ok(()),
+        // Its plan is being changed: judged again on the next tick.
+        Err(err) if err.is::<RowBusy>() => return Ok(()),
+        Err(err) => return Err(err),
     };
     swept.breaks += 1;
     let stale = row

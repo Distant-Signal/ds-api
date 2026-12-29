@@ -15,6 +15,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 
+use crate::unavailable::RowBusy;
+
 /// `journey_breaks.cause`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -189,6 +191,17 @@ type LatestBreak = (String, String, Option<i64>, Option<DateTime<Utc>>);
 /// pushed again) while the same thing stays wrong. A different cause or
 /// leg opens a new one, and so does the same one once the leg has
 /// recovered in between.
+///
+/// `None` too when the journey is gone. Its row is locked before the
+/// break's: a replacement holds the journey while it resolves or reopens a
+/// break ([`resolve`], [`reopen`]), and the break's insert needs the
+/// journey, so the other order could deadlock.
+///
+/// # Errors
+///
+/// [`RowBusy`] when something else holds the journey for two seconds, as a
+/// slow move or Undo can: a page read shouldn't wait it out on a pooled
+/// connection. Nothing was written.
 pub async fn upsert_open(
     pool: &PgPool,
     journey_id: i64,
@@ -197,6 +210,11 @@ pub async fn upsert_open(
     confirm: bool,
 ) -> anyhow::Result<Option<(BreakRow, Upserted)>> {
     let mut tx = pool.begin().await?;
+    let held = hold_journey(&mut tx, journey_id).await;
+    if !matches!(held, Ok(true)) {
+        tx.rollback().await?;
+        return held.map(|_| None);
+    }
     let existing: Option<BreakRow> = sqlx::query_as(&format!(
         "SELECT {BREAK_COLUMNS} FROM journey_breaks WHERE journey_id = $1 AND status = 'open' \
          FOR UPDATE"
@@ -221,6 +239,7 @@ pub async fn upsert_open(
                 detected,
             )
         }) {
+            tx.rollback().await?;
             return Ok(None);
         }
     }
@@ -285,6 +304,25 @@ pub async fn upsert_open(
         .increment(1);
     }
     Ok(Some((row, outcome)))
+}
+
+/// Keeps `journey_id` from being changed or deleted until `tx` ends, for
+/// [`upsert_open`]: `false` when it is gone. Waits two seconds at most
+/// ([`RowBusy`]); the limit is for this lock only.
+async fn hold_journey(tx: &mut sqlx::PgConnection, journey_id: i64) -> anyhow::Result<bool> {
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *tx)
+        .await?;
+    let journey: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM journeys WHERE id = $1 FOR KEY SHARE")
+            .bind(journey_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| RowBusy::or_other(err.into()))?;
+    sqlx::query("SET LOCAL lock_timeout TO DEFAULT")
+        .execute(&mut *tx)
+        .await?;
+    Ok(journey.is_some())
 }
 
 /// Marks a journey's latest break cleared when it is a dismissed one not
@@ -432,7 +470,8 @@ async fn resolve_as(
 }
 
 /// Reopens break `break_id` after an Undo (§8.3): the plan it was accepted
-/// for is gone again. Only when no other break is open for the journey.
+/// for is gone again. Only when no other break is open for the journey,
+/// whose row the caller holds.
 pub async fn reopen(conn: &mut sqlx::PgConnection, break_id: i64) -> anyhow::Result<bool> {
     let result = sqlx::query(
         "UPDATE journey_breaks b SET status = 'open', resolved_at = NULL, \

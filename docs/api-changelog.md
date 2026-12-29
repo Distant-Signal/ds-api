@@ -3,6 +3,20 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: a missed train and an Undo sent again (DS-1214)
+
+`POST /Journeys/{id}/legs/{legId}/replace` and `POST
+/Journeys/{id}/revisions/{no}/revert` with an `Idempotency-Key` give a retry the
+first answer before any other check. A retried replace with `cause: "missed"` and
+no break open was a `404`, as its leg was gone, and a retried revert could be a
+`409` `revision_gone`. A request without a key, or for a journey that isn't the
+caller's, is answered as before, except that a replace on such a journey is a
+`404` before its legs are checked (it could be a `400`).
+
+`POST /Journeys/{id}/replan/accept` does the same: a retry after an Undo had opened
+the break again could be a `404` or a `409`. A revert that can't open the break again
+changes nothing. It answered `500` with the plan already gone back.
+
 ## 2026-12-29: a saved ride on the first day of a closure (DS-1215)
 
 A saved Tube, DLR or tram leg's `timetable.state` is `noService` on the first day
