@@ -531,6 +531,7 @@ async fn plan_occurrence(
                 sweep: true,
             }),
             moved: None,
+            reopen_break_id: None,
         },
     )
     .await?;

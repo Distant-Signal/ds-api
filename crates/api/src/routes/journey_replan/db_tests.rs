@@ -3,7 +3,7 @@
 //! first, and the whole flow (miss, alternatives, accept, history, Undo).
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use chrono::NaiveDate;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -2989,6 +2989,309 @@ async fn a_missed_train_can_be_undone_until_the_replacement_leaves() {
     .await;
     assert_eq!(status, StatusCode::OK, "{undone}");
     assert_eq!(undone["revisionNo"], 3, "{undone}");
+}
+
+/// "I missed this train" and its Undo, each sent again with its key after
+/// the first went through: the leg is gone and the plan can't be gone back
+/// to by then, and the retry still gets the first answer (DS-1214).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_miss_and_its_undo_sent_again_get_their_first_answers() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    seed_late_train(&pool, "RP0006", "12:45", "13:45").await;
+    let token = seed_session(&pool, USER).await;
+    let stranger = seed_session(&pool, OTHER).await;
+    let router = router(pool.clone());
+    let (journey_id, leg_id) = create_journey(&router, &token).await;
+    let replace = |leg: &str| format!("/Journeys/{journey_id}/legs/{leg}/replace");
+    let by_number = replace(&leg_id.to_string());
+    let by_opaque_id = replace(&leg_public_id_of(&pool, leg_id).await);
+    let revert = format!("/Journeys/{journey_id}/revisions/1/revert");
+    let send = async |uri: &str, token: &str, key: Option<&str>, uid: Option<&str>| {
+        let body = uid.map(|uid| replace_body("missed", uid));
+        call(&router, "POST", uri, Some(token), body, key).await
+    };
+
+    let _missed = crate::routes::pin_london_now_for_tests(london_at(0, 12, 30));
+    let replaced = send(&by_number, &token, Some("miss"), Some("RP0006")).await;
+    assert_eq!(replaced.0, StatusCode::OK, "{}", replaced.1);
+    for uri in [&by_number, &by_opaque_id] {
+        let again = send(uri, &token, Some("miss"), Some("RP0006")).await;
+        assert_eq!(again, replaced, "{uri}");
+    }
+    // Without the key the leg is just gone, and nobody else learns of it.
+    let (status, _) = send(&by_number, &token, None, Some("RP0006")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(&by_number, &stranger, Some("miss"), Some("RP0006")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(revision_count_of(&pool, journey_id).await, 2);
+
+    sqlx::query(
+        "UPDATE journey_revisions SET created_at = $2 WHERE journey_id = $1 AND revision_no = 2",
+    )
+    .bind(journey_id)
+    .bind(london_at(0, 12, 30))
+    .execute(&pool)
+    .await
+    .expect("date the change");
+    let undone = send(&revert, &token, Some("undo"), None).await;
+    assert_eq!(undone.0, StatusCode::OK, "{}", undone.1);
+    assert_eq!(undone.1["revisionNo"], 3, "{}", undone.1);
+    // The first request can also go through after its retry looked for its
+    // answer, and the retry then be refused.
+    let app = crate::test_support::inert_app(pool.clone());
+    let mut headers = HeaderMap::new();
+    headers.insert("idempotency-key", "undo".parse().expect("header"));
+    let key = super::idempotency(&headers, &("revert", journey_id, 1))
+        .ok()
+        .flatten();
+    let refused =
+        async |key| super::or_first_answer(&app, USER, key, Err(super::not_found())).await;
+    assert!(refused(key.as_ref()).await.is_ok());
+    assert!(refused(None).await.is_err());
+
+    let _later = crate::routes::pin_london_now_for_tests(london_at(0, 13, 30));
+    assert_eq!(send(&revert, &token, Some("undo"), None).await, undone);
+    assert_eq!(
+        send(&by_number, &token, Some("miss"), Some("RP0006")).await,
+        replaced,
+        "undone since, and still answered the same"
+    );
+    let (status, body) = send(&revert, &token, None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, _) = send(&revert, &stranger, Some("undo"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(revision_count_of(&pool, journey_id).await, 3);
+
+    exec(
+        &pool,
+        &format!("DELETE FROM journeys WHERE id = {journey_id}"),
+    )
+    .await;
+    for (uri, key, uid) in [
+        (&by_number, "miss", Some("RP0006")),
+        (&revert, "undo", None),
+    ] {
+        let (status, body) = send(uri, &token, Some(key), uid).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+}
+
+async fn break_status_of(pool: &PgPool, break_id: i64) -> String {
+    sqlx::query_scalar("SELECT status FROM journey_breaks WHERE id = $1")
+        .bind(break_id)
+        .fetch_one(pool)
+        .await
+        .expect("break status")
+}
+
+/// An Undo that can't open the break again changes nothing, and works when
+/// sent again; the accept it undid still answers its key, though its break
+/// is open again and no longer has that suggestion (DS-1214).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn an_undo_opens_the_break_again_with_its_plan_or_not_at_all() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, leg_id) = create_journey(&router, &token).await;
+    let (break_id, _) = seed_open_break(&pool, journey_id, leg_id).await;
+    let send = async |path: &str, body: Option<Value>, key: Option<&str>| {
+        let uri = format!("/Journeys/{journey_id}/{path}");
+        call(&router, "POST", &uri, Some(&token), body, key).await
+    };
+    let named = serde_json::json!({ "breakId": break_id });
+    let (status, preview) = send("replan/preview", Some(named), None).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let chosen = &preview["suggestions"]["suggestions"][0]["id"];
+    let accept = serde_json::json!({ "breakId": break_id, "suggestionId": chosen });
+    let accepted = send("replan/accept", Some(accept.clone()), Some("accept")).await;
+    assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
+    assert_eq!(break_status_of(&pool, break_id).await, "accepted");
+    let legs = leg_ids_of(&pool, journey_id).await;
+
+    // The Undo waits for the break, and its statement is cancelled there.
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query("SELECT id FROM journey_breaks WHERE id = $1 FOR UPDATE")
+        .bind(break_id)
+        .execute(&mut *held)
+        .await
+        .expect("hold the break");
+    let undo = async || send("revisions/1/revert", None, Some("undo")).await;
+    let ((status, body), cancelled) = tokio::join!(undo(), async {
+        crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+        let cancelled: Vec<bool> = sqlx::query_scalar(
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+             WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        )
+        .fetch_all(&mut *held)
+        .await
+        .expect("cancel the reopen");
+        held.rollback().await.expect("let the break go");
+        cancelled
+    });
+    assert_eq!(cancelled, [true]);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(leg_ids_of(&pool, journey_id).await, legs);
+    assert_eq!(revision_count_of(&pool, journey_id).await, 2);
+    assert_eq!(break_status_of(&pool, break_id).await, "accepted");
+
+    let undone = undo().await;
+    assert_eq!(undone.0, StatusCode::OK, "{}", undone.1);
+    assert_eq!(undone.1["revisionNo"], 3, "{}", undone.1);
+    assert_eq!(break_status_of(&pool, break_id).await, "open");
+    assert_eq!(undo().await, undone);
+
+    exec(
+        &pool,
+        &format!("UPDATE journey_breaks SET suggestions = NULL WHERE id = {break_id}"),
+    )
+    .await;
+    let legs = leg_ids_of(&pool, journey_id).await;
+    let again = send("replan/accept", Some(accept.clone()), Some("accept")).await;
+    assert_eq!(again, accepted);
+    let (status, body) = send("replan/accept", Some(accept), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(leg_ids_of(&pool, journey_id).await, legs);
+    assert_eq!(revision_count_of(&pool, journey_id).await, 3);
+}
+
+/// While a slow change holds the journey, its page shows the open break it
+/// read and the sweep leaves the journey for its next tick; a wait for the
+/// break itself has no such limit.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_held_journey_does_not_hold_up_its_page_or_the_sweep() {
+    use crate::data::journey_breaks::{open_break, upsert_open};
+    use chrono::TimeZone;
+
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, _) = create_journey(&router, &token).await;
+    exec(
+        &pool,
+        &format!(
+            "INSERT INTO train_current_state (trains_id, status) \
+             SELECT id, 'cancelled' FROM trains WHERE service_date = '{DATE}' AND train_uid = 'RP0001'"
+        ),
+    )
+    .await;
+    let uri = format!("/Journeys/{journey_id}");
+    let read = async || call(&router, "GET", &uri, Some(&token), None, None).await;
+    let (_, before) = read().await;
+    assert_eq!(before["openBreak"]["cause"], "cancelled", "{before}");
+    let row = open_break(&pool, journey_id).await.unwrap().unwrap();
+
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
+        .bind(journey_id)
+        .execute(&mut *held)
+        .await
+        .expect("hold the journey");
+    let limit = std::time::Duration::from_secs(20);
+    let (status, during) = tokio::time::timeout(limit, read()).await.expect("no wait");
+    assert_eq!(status, StatusCode::OK, "{during}");
+    assert_eq!(during["openBreak"], before["openBreak"]);
+    assert_eq!(during["revisionCount"], before["revisionCount"]);
+    let app = crate::test_support::inert_app(pool.clone());
+    let now = chrono::Utc.with_ymd_and_hms(2099, 5, 5, 8, 30, 0).unwrap();
+    let sweep = crate::journey_break_sweep::run_sweep(&app, now);
+    let swept = tokio::time::timeout(limit, sweep).await.expect("no wait");
+    assert_eq!(swept.expect("sweep").breaks, 0);
+    held.rollback().await.expect("let the journey go");
+    assert_eq!(open_break(&pool, journey_id).await.unwrap().unwrap(), row);
+
+    let detected = crate::data::journey_breaks::Detected {
+        cause: crate::data::journey_breaks::Cause::Cancelled,
+        fault: "operator",
+        severity: 3,
+        trigger_leg_id: row.trigger_leg_id,
+        trigger_trains_id: row.trigger_trains_id,
+        break_position: row.break_position,
+        fingerprint: row.fingerprint.clone(),
+    };
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query("SELECT id FROM journey_breaks WHERE id = $1 FOR UPDATE")
+        .bind(row.id)
+        .execute(&mut *held)
+        .await
+        .expect("hold the break");
+    let (seen, ()) = tokio::join!(
+        upsert_open(&pool, journey_id, USER, &detected, true),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+            held.rollback().await.expect("let the break go");
+        }
+    );
+    let (seen, _) = seen.expect("waited for the break").expect("a break");
+    assert_eq!(seen.id, row.id);
+}
+
+/// A page read or the sweep opening a break while an Undo opens the last one
+/// again waits for the journey holding no break, and updates that one.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn opening_a_break_during_an_undo_updates_the_one_it_opened_again() {
+    use crate::data::journey_breaks::{Cause, Detected, Upserted, reopen, upsert_open};
+
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let (journey_id, leg_id) = create_journey(&router(pool.clone()), &token).await;
+    let (break_id, _) = seed_open_break(&pool, journey_id, leg_id).await;
+    exec(
+        &pool,
+        &format!(
+            "UPDATE journey_breaks SET status = 'accepted', resolved_at = now() \
+             WHERE id = {break_id}"
+        ),
+    )
+    .await;
+    let detected = Detected {
+        cause: Cause::Cancelled,
+        fault: "operator",
+        severity: 3,
+        trigger_leg_id: Some(leg_id),
+        trigger_trains_id: None,
+        break_position: 1,
+        fingerprint: "cancelled".to_string(),
+    };
+
+    // As a replacement does: the journey, then the break.
+    let mut undo = pool.begin().await.expect("begin");
+    sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
+        .bind(journey_id)
+        .execute(&mut *undo)
+        .await
+        .expect("lock the journey");
+    let (opened, reopened) = tokio::join!(
+        upsert_open(&pool, journey_id, USER, &detected, false),
+        async {
+            crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+            sqlx::query("SET LOCAL lock_timeout = '300ms'")
+                .execute(&mut *undo)
+                .await?;
+            let reopened = reopen(&mut undo, break_id).await?;
+            undo.commit().await?;
+            anyhow::Ok(reopened)
+        }
+    );
+    assert!(reopened.expect("the waiting break holds nothing the Undo needs"));
+    let (row, outcome) = opened.expect("no error").expect("a break");
+    assert_eq!((row.id, outcome), (break_id, Upserted::Changed));
+    assert_eq!(break_count(&pool, journey_id).await, 1);
 }
 
 async fn leg_public_id_of(pool: &PgPool, leg_id: i64) -> String {

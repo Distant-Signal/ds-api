@@ -1301,10 +1301,14 @@ async fn detail_extras_inner(
                     &timings.timings,
                 ),
             };
-            // `None`: the traveller dismissed this one; no banner.
-            open = journey_breaks::upsert_open(pool, journey_id, user_id, &detected, false)
-                .await?
-                .map(|(row, _)| row);
+            match journey_breaks::upsert_open(pool, journey_id, user_id, &detected, false).await {
+                // `None`: the traveller dismissed this one, or the journey
+                // is gone; no banner.
+                Ok(opened) => open = opened.map(|(row, _)| row),
+                // The plan is being changed: the break as read above.
+                Err(err) if err.is::<crate::unavailable::RowBusy>() => {}
+                Err(err) => return Err(err),
+            }
         } else {
             if let Some(row) = open.take() {
                 let mut conn = pool.acquire().await?;
@@ -1934,6 +1938,39 @@ pub(crate) fn idempotency(
     Ok(Some((key, hash)))
 }
 
+/// The answer the same request with this key had, if it went through: a
+/// retry gets it before any check, as the first request changed what they
+/// look at. Call it once the journey is known to be the caller's.
+async fn first_answer(
+    app: &App,
+    user_id: &str,
+    idempotency: Option<&(String, String)>,
+) -> Result<Option<Response>, RouteError> {
+    let Some((key, hash)) = idempotency else {
+        return Ok(None);
+    };
+    Ok(journey_replace::replay(&app.database, user_id, key, hash)
+        .await
+        .map_err(internal("replay the first answer"))?
+        .map(|value| Json(value).into_response()))
+}
+
+/// `answer`, unless it refuses a retry only because the first request went
+/// through since [`first_answer`] looked: then the first's answer.
+async fn or_first_answer(
+    app: &App,
+    user_id: &str,
+    idempotency: Option<&(String, String)>,
+    answer: Result<Response, RouteError>,
+) -> Result<Response, RouteError> {
+    match answer {
+        Err(refused) => first_answer(app, user_id, idempotency)
+            .await?
+            .ok_or(refused),
+        answer => answer,
+    }
+}
+
 /// The answer to a replacement: 200 with a `ReplaceResponse`, or the
 /// errors every replacement shares.
 pub(crate) fn replaced_response(outcome: Replaced) -> Result<Response, RouteError> {
@@ -2033,164 +2070,174 @@ async fn post_accept(
     headers: HeaderMap,
     Json(body): Json<AcceptBody>,
 ) -> Response {
-    render(
-        async {
-            let break_id = body
-                .break_id
-                .resolve(&app.database)
+    let named = async {
+        let break_id = body
+            .break_id
+            .resolve(&app.database)
+            .await
+            .map_err(|err| internal("resolve the break")(err.into()))?;
+        let idempotency = idempotency(
+            &headers,
+            &(
+                "accept",
+                journey_id,
+                AcceptHashBody {
+                    break_id,
+                    suggestion_id: &body.suggestion_id,
+                    fingerprint: body.fingerprint.as_deref(),
+                },
+            ),
+        )?;
+        Ok::<_, RouteError>((break_id, idempotency))
+    }
+    .await;
+    let (break_id, idempotency) = match named {
+        Ok(named) => named,
+        Err(err) => return render(Err(err)),
+    };
+    let answer = async {
+        require_owner(&app, journey_id, &user.id).await?;
+        // Before the break: the first accept closed it, and an Undo may
+        // have opened it again since.
+        if let Some(first) = first_answer(&app, &user.id, idempotency.as_ref()).await? {
+            return Ok(first);
+        }
+        let now = now_utc();
+        let row = journey_breaks::get_break(&app.database, journey_id, break_id)
+            .await
+            .map_err(internal("read break"))?
+            .ok_or_else(not_found)?;
+        if row.status != "open" {
+            return Err(RouteError::coded(
+                StatusCode::CONFLICT,
+                "break_gone",
+                "That break is no longer open; reload the journey.",
+            ));
+        }
+        let stored: Option<SuggestionSet> = row
+            .suggestions
+            .clone()
+            .and_then(|value| serde_json::from_value(value).ok());
+        let chosen = stored
+            .as_ref()
+            .and_then(|set| set.suggestions.iter().find(|s| s.id == body.suggestion_id))
+            .cloned();
+        let Some(chosen) = chosen else {
+            return Err(RouteError::coded(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "No such suggestion; reload the journey.",
+            ));
+        };
+        let fresh_enough = stored.as_ref().is_some_and(|set| {
+            !set.is_stale(&row.fingerprint, now)
+                && body
+                    .fingerprint
+                    .as_ref()
+                    .is_none_or(|f| *f == set.fingerprint)
+        }) && chosen
+            .first_train_departure()
+            .is_none_or(|departure| departure >= now - Duration::minutes(1));
+        // The leg the replacement starts from comes with the set the
+        // chosen suggestion came from: a re-plan follows the break's
+        // trigger as it is now (review J6: the stored set's could be
+        // an earlier leg's).
+        let (row, chosen, rank, from_leg_id) = if fresh_enough {
+            let rank = stored
+                .as_ref()
+                .and_then(|set| set.suggestions.iter().position(|s| s.id == chosen.id))
+                .unwrap_or(0);
+            let from_leg_id = stored
+                .as_ref()
+                .map_or(row.trigger_leg_id.unwrap_or_default(), |set| {
+                    set.from_leg_id
+                });
+            (row, chosen, rank, from_leg_id)
+        } else {
+            let analysis = analyse(&app, journey_id, now)
                 .await
-                .map_err(|err| internal("resolve the break")(err.into()))?;
-            let idempotency = idempotency(
-                &headers,
-                &(
-                    "accept",
-                    journey_id,
-                    AcceptHashBody {
-                        break_id,
-                        suggestion_id: &body.suggestion_id,
-                        fingerprint: body.fingerprint.as_deref(),
-                    },
-                ),
-            )?;
-            require_owner(&app, journey_id, &user.id).await?;
-            let now = now_utc();
-            let row = journey_breaks::get_break(&app.database, journey_id, break_id)
-                .await
-                .map_err(internal("read break"))?
-                .ok_or_else(not_found)?;
-            if row.status != "open" {
-                // A repeat of an accept that already went through.
-                if let Some((key, hash)) = &idempotency
-                    && let Some(value) = journey_replace::replay(&app.database, &user.id, key, hash)
-                        .await
-                        .map_err(internal("replay accept"))?
-                {
-                    return Ok(Json(value).into_response());
-                }
-                return Err(RouteError::coded(
-                    StatusCode::CONFLICT,
-                    "break_gone",
-                    "That break is no longer open; reload the journey.",
-                ));
-            }
-            let stored: Option<SuggestionSet> = row
+                .map_err(internal("read journey"))?;
+            let row = replan_break(&app, &row, &analysis, ReplanSlot::Request).await?;
+            let fresh: Option<SuggestionSet> = row
                 .suggestions
                 .clone()
                 .and_then(|value| serde_json::from_value(value).ok());
-            let chosen = stored
-                .as_ref()
-                .and_then(|set| set.suggestions.iter().find(|s| s.id == body.suggestion_id))
-                .cloned();
-            let Some(chosen) = chosen else {
-                return Err(RouteError::coded(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "No such suggestion; reload the journey.",
-                ));
-            };
-            let fresh_enough = stored.as_ref().is_some_and(|set| {
-                !set.is_stale(&row.fingerprint, now)
-                    && body
-                        .fingerprint
-                        .as_ref()
-                        .is_none_or(|f| *f == set.fingerprint)
-            }) && chosen
-                .first_train_departure()
-                .is_none_or(|departure| departure >= now - Duration::minutes(1));
-            // The leg the replacement starts from comes with the set the
-            // chosen suggestion came from: a re-plan follows the break's
-            // trigger as it is now (review J6: the stored set's could be
-            // an earlier leg's).
-            let (row, chosen, rank, from_leg_id) = if fresh_enough {
-                let rank = stored
-                    .as_ref()
-                    .and_then(|set| set.suggestions.iter().position(|s| s.id == chosen.id))
-                    .unwrap_or(0);
-                let from_leg_id = stored
-                    .as_ref()
-                    .map_or(row.trigger_leg_id.unwrap_or_default(), |set| {
-                        set.from_leg_id
-                    });
-                (row, chosen, rank, from_leg_id)
-            } else {
-                let analysis = analyse(&app, journey_id, now)
-                    .await
-                    .map_err(internal("read journey"))?;
-                let row = replan_break(&app, &row, &analysis, ReplanSlot::Request).await?;
-                let fresh: Option<SuggestionSet> = row
-                    .suggestions
-                    .clone()
-                    .and_then(|value| serde_json::from_value(value).ok());
-                let key = chosen.train_key();
-                let found = fresh.as_ref().and_then(|set| {
-                    set.suggestions
-                        .iter()
-                        .position(|s| s.train_key() == key)
-                        .map(|rank| (set.suggestions[rank].clone(), rank, set.from_leg_id))
+            let key = chosen.train_key();
+            let found = fresh.as_ref().and_then(|set| {
+                set.suggestions
+                    .iter()
+                    .position(|s| s.train_key() == key)
+                    .map(|rank| (set.suggestions[rank].clone(), rank, set.from_leg_id))
+            });
+            let Some((suggestion, rank, from_leg_id)) = found else {
+                // Or the first request went through meanwhile.
+                let first = first_answer(&app, &user.id, idempotency.as_ref()).await?;
+                return Ok(match first {
+                    Some(first) => first,
+                    None => stale_response(&app, row, now).await,
                 });
-                match found {
-                    Some((suggestion, rank, from_leg_id)) => (row, suggestion, rank, from_leg_id),
-                    None => return Ok(stale_response(&app, row, now).await),
-                }
             };
-            let trains = suggestion_trains(&app, &chosen).await?;
-            let Some(new_legs) = chosen.itinerary_legs(&trains) else {
-                return Err(internal("resolve suggestion legs")(anyhow::anyhow!(
-                    "a suggestion train was not resolved"
-                )));
-            };
-            let cause = Cause::parse(&row.cause).unwrap_or(Cause::ConnectionMissed);
-            let outcome = journey_replace::replace(
-                &app.database,
-                &Replacement {
-                    journey_id,
-                    user_id: &user.id,
-                    from_leg_id,
-                    through_leg_id: Some(chosen.through_leg_id),
-                    legs: &new_legs,
-                    meta: RevisionMeta {
-                        reason: Reason::Replace,
-                        cause: row.cause.clone(),
-                        fault: row.fault.clone(),
-                        break_id: Some(row.id),
-                        actor: "owner",
-                    },
-                    trigger_fate: cause.trigger_fate(),
-                    now,
-                    idempotency: idempotency
-                        .as_ref()
-                        .map(|(key, hash)| (key.as_str(), hash.as_str())),
-                    freeze: Freeze::MissWindow,
-                    regular: None,
-                    moved: None,
+            (row, suggestion, rank, from_leg_id)
+        };
+        let trains = suggestion_trains(&app, &chosen).await?;
+        let Some(new_legs) = chosen.itinerary_legs(&trains) else {
+            return Err(internal("resolve suggestion legs")(anyhow::anyhow!(
+                "a suggestion train was not resolved"
+            )));
+        };
+        let cause = Cause::parse(&row.cause).unwrap_or(Cause::ConnectionMissed);
+        let outcome = journey_replace::replace(
+            &app.database,
+            &Replacement {
+                journey_id,
+                user_id: &user.id,
+                from_leg_id,
+                through_leg_id: Some(chosen.through_leg_id),
+                legs: &new_legs,
+                meta: RevisionMeta {
+                    reason: Reason::Replace,
+                    cause: row.cause.clone(),
+                    fault: row.fault.clone(),
+                    break_id: Some(row.id),
+                    actor: "owner",
                 },
+                trigger_fate: cause.trigger_fate(),
+                now,
+                idempotency: idempotency
+                    .as_ref()
+                    .map(|(key, hash)| (key.as_str(), hash.as_str())),
+                freeze: Freeze::MissWindow,
+                regular: None,
+                moved: None,
+                reopen_break_id: None,
+            },
+        )
+        .await
+        .map_err(internal("replace legs"))?;
+        if matches!(outcome, Replaced::Done { .. }) {
+            let pick = chosen
+                .picks
+                .first()
+                .map_or("more", |pick| pick.metric_label());
+            let fit = chosen.fit.map_or("none", |fit| match fit {
+                alternative_ranking::Fit::Covered => "covered",
+                alternative_ranking::Fit::CoveredIfCancelled => "covered_if_cancelled",
+                alternative_ranking::Fit::Check => "check",
+                alternative_ranking::Fit::LikelyNewTicket => "likely_new_ticket",
+            });
+            metrics::counter!(
+                ds_runtime::metrics::metric_name("api_journey_replan_accepted_total"),
+                "via" => row.opened_via.clone().unwrap_or_else(|| "in_app".to_string()),
+                "rank" => match rank { 0 => "1", 1 => "2", 2 => "3", _ => "more" },
+                "pick" => pick,
+                "fit" => fit
             )
-            .await
-            .map_err(internal("replace legs"))?;
-            if matches!(outcome, Replaced::Done { .. }) {
-                let pick = chosen
-                    .picks
-                    .first()
-                    .map_or("more", |pick| pick.metric_label());
-                let fit = chosen.fit.map_or("none", |fit| match fit {
-                    alternative_ranking::Fit::Covered => "covered",
-                    alternative_ranking::Fit::CoveredIfCancelled => "covered_if_cancelled",
-                    alternative_ranking::Fit::Check => "check",
-                    alternative_ranking::Fit::LikelyNewTicket => "likely_new_ticket",
-                });
-                metrics::counter!(
-                    ds_runtime::metrics::metric_name("api_journey_replan_accepted_total"),
-                    "via" => row.opened_via.clone().unwrap_or_else(|| "in_app".to_string()),
-                    "rank" => match rank { 0 => "1", 1 => "2", 2 => "3", _ => "more" },
-                    "pick" => pick,
-                    "fit" => fit
-                )
-                .increment(1);
-            }
-            replaced_response(outcome)
+            .increment(1);
         }
-        .await,
-    )
+        replaced_response(outcome)
+    }
+    .await;
+    render(or_first_answer(&app, &user.id, idempotency.as_ref(), answer).await)
 }
 
 /// `POST /Journeys/{id}/legs/{legId}/replace`'s body.
@@ -2286,155 +2333,165 @@ async fn post_replace(
     headers: HeaderMap,
     Json(body): Json<ReplaceBody>,
 ) -> Response {
-    render(
-        async {
-            let through_leg_id = match &body.through_leg_id {
-                Some(through) => Some(
-                    through
-                        .resolve(&app.database)
-                        .await
-                        .map_err(|err| internal("resolve the through leg")(err.into()))?,
-                ),
-                None => None,
-            };
-            let (leg_id, through_leg_id) = replaced_by_this_key(
-                &app,
-                &user.id,
-                &headers,
-                (leg_id, &raw_leg_id),
-                (through_leg_id, body.through_leg_id.as_ref()),
-            )
-            .await?;
-            let idempotency = idempotency(
-                &headers,
-                &(
-                    "replace",
-                    journey_id,
-                    leg_id,
-                    ReplaceHashBody {
-                        cause: body.cause,
-                        legs: &body.legs,
-                        through_leg_id,
-                    },
-                ),
-            )?;
-            if body.legs.is_empty()
-                || i64::try_from(body.legs.len()).unwrap_or(i64::MAX)
-                    > journeys::MAX_LEGS_PER_JOURNEY
-            {
-                return Err(RouteError::coded(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_itinerary",
-                    format!(
-                        "Replace with between 1 and {} legs.",
-                        journeys::MAX_LEGS_PER_JOURNEY
-                    ),
-                ));
-            }
-            let today = crate::routes::london_today();
-            let mut valid = Vec::with_capacity(body.legs.len());
-            for leg in &body.legs {
-                valid.push(crate::routes::journey_itinerary::validate_leg(leg, today)?);
-            }
-            require_owner(&app, journey_id, &user.id).await?;
-            crate::routes::journey_itinerary::check_legs_call(&app, &mut valid).await?;
-            let resolved = crate::routes::journey_itinerary::resolve_legs(&app, &valid).await?;
-            let open = journey_breaks::open_break(&app.database, journey_id)
-                .await
-                .map_err(internal("read break"))?
-                .filter(|row| row.trigger_leg_id == Some(leg_id));
-            let freeze = if open.is_none() && body.cause == AskCause::Choice {
-                Freeze::Arrived
-            } else {
-                Freeze::MissWindow
-            };
-            let mut missed_state = None;
-            let (meta, fate) = if let Some(row) = &open {
-                (
-                    RevisionMeta {
-                        reason: Reason::Replace,
-                        cause: row.cause.clone(),
-                        fault: row.fault.clone(),
-                        break_id: Some(row.id),
-                        actor: "owner",
-                    },
-                    Cause::parse(&row.cause).map_or("not_used", Cause::trigger_fate),
-                )
-            } else {
-                let (cause, fault) = plan_cause(body.cause, None, leg_id);
-                let fault = if body.cause == AskCause::Missed {
-                    // Taking another train after "I missed this train" is
-                    // what records the leg as missed; the data decides
-                    // whose fault it was, as for a break (§4.2).
-                    let analysis = analyse(&app, journey_id, now_utc())
-                        .await
-                        .map_err(internal("read journey"))?;
-                    let index = analysis
-                        .legs
-                        .iter()
-                        .position(|leg| leg.id == leg_id)
-                        .ok_or_else(not_found)?;
-                    missed_state = Some(missed_state_of(&analysis, index));
-                    missed_fault(&analysis, index).to_string()
-                } else if fault == "user" {
-                    fault
-                } else {
-                    "none".to_string()
-                };
-                let fate = match body.cause {
-                    AskCause::Missed | AskCause::Connection => "missed",
-                    AskCause::Cancelled => "cancelled",
-                    AskCause::Choice => "not_used",
-                };
-                (
-                    RevisionMeta {
-                        reason: Reason::Replace,
-                        cause: if cause == "user_missed" || cause == "user_choice" {
-                            cause
-                        } else {
-                            // A cause with no break open is the
-                            // traveller's own call.
-                            "user_choice".to_string()
-                        },
-                        fault,
-                        break_id: None,
-                        actor: "owner",
-                    },
-                    fate,
-                )
-            };
-            let outcome = journey_replace::replace(
-                &app.database,
-                &Replacement {
-                    journey_id,
-                    user_id: &user.id,
-                    from_leg_id: leg_id,
+    let idempotency = async {
+        let through_leg_id = match &body.through_leg_id {
+            Some(through) => Some(
+                through
+                    .resolve(&app.database)
+                    .await
+                    .map_err(|err| internal("resolve the through leg")(err.into()))?,
+            ),
+            None => None,
+        };
+        let (leg_id, through_leg_id) = replaced_by_this_key(
+            &app,
+            &user.id,
+            &headers,
+            (leg_id, &raw_leg_id),
+            (through_leg_id, body.through_leg_id.as_ref()),
+        )
+        .await?;
+        let key = idempotency(
+            &headers,
+            &(
+                "replace",
+                journey_id,
+                leg_id,
+                ReplaceHashBody {
+                    cause: body.cause,
+                    legs: &body.legs,
                     through_leg_id,
-                    legs: &resolved,
-                    meta,
-                    trigger_fate: fate,
-                    now: now_utc(),
-                    idempotency: idempotency
-                        .as_ref()
-                        .map(|(key, hash)| (key.as_str(), hash.as_str())),
-                    freeze,
-                    regular: None,
-                    moved: None,
                 },
-            )
-            .await
-            .map_err(internal("replace legs"))?;
-            if let (Replaced::Done { .. }, Some(state)) = (&outcome, missed_state) {
-                metrics::counter!(
-                    ds_runtime::metrics::metric_name(MISSED_METRIC),
-                    "state" => state
-                )
-                .increment(1);
-            }
-            replaced_response(outcome)
+            ),
+        )?;
+        Ok::<_, RouteError>((key, leg_id, through_leg_id))
+    }
+    .await;
+    let (idempotency, leg_id, through_leg_id) = match idempotency {
+        Ok(settled) => settled,
+        Err(err) => return render(Err(err)),
+    };
+    let answer = async {
+        require_owner(&app, journey_id, &user.id).await?;
+        if let Some(first) = first_answer(&app, &user.id, idempotency.as_ref()).await? {
+            return Ok(first);
         }
-        .await,
-    )
+        if body.legs.is_empty()
+            || i64::try_from(body.legs.len()).unwrap_or(i64::MAX) > journeys::MAX_LEGS_PER_JOURNEY
+        {
+            return Err(RouteError::coded(
+                StatusCode::BAD_REQUEST,
+                "invalid_itinerary",
+                format!(
+                    "Replace with between 1 and {} legs.",
+                    journeys::MAX_LEGS_PER_JOURNEY
+                ),
+            ));
+        }
+        let today = crate::routes::london_today();
+        let mut valid = Vec::with_capacity(body.legs.len());
+        for leg in &body.legs {
+            valid.push(crate::routes::journey_itinerary::validate_leg(leg, today)?);
+        }
+        crate::routes::journey_itinerary::check_legs_call(&app, &mut valid).await?;
+        let resolved = crate::routes::journey_itinerary::resolve_legs(&app, &valid).await?;
+        let open = journey_breaks::open_break(&app.database, journey_id)
+            .await
+            .map_err(internal("read break"))?
+            .filter(|row| row.trigger_leg_id == Some(leg_id));
+        let freeze = if open.is_none() && body.cause == AskCause::Choice {
+            Freeze::Arrived
+        } else {
+            Freeze::MissWindow
+        };
+        let mut missed_state = None;
+        let (meta, fate) = if let Some(row) = &open {
+            (
+                RevisionMeta {
+                    reason: Reason::Replace,
+                    cause: row.cause.clone(),
+                    fault: row.fault.clone(),
+                    break_id: Some(row.id),
+                    actor: "owner",
+                },
+                Cause::parse(&row.cause).map_or("not_used", Cause::trigger_fate),
+            )
+        } else {
+            let (cause, fault) = plan_cause(body.cause, None, leg_id);
+            let fault = if body.cause == AskCause::Missed {
+                // Taking another train after "I missed this train" is
+                // what records the leg as missed; the data decides
+                // whose fault it was, as for a break (§4.2).
+                let analysis = analyse(&app, journey_id, now_utc())
+                    .await
+                    .map_err(internal("read journey"))?;
+                let index = analysis
+                    .legs
+                    .iter()
+                    .position(|leg| leg.id == leg_id)
+                    .ok_or_else(not_found)?;
+                missed_state = Some(missed_state_of(&analysis, index));
+                missed_fault(&analysis, index).to_string()
+            } else if fault == "user" {
+                fault
+            } else {
+                "none".to_string()
+            };
+            let fate = match body.cause {
+                AskCause::Missed | AskCause::Connection => "missed",
+                AskCause::Cancelled => "cancelled",
+                AskCause::Choice => "not_used",
+            };
+            (
+                RevisionMeta {
+                    reason: Reason::Replace,
+                    cause: if cause == "user_missed" || cause == "user_choice" {
+                        cause
+                    } else {
+                        // A cause with no break open is the
+                        // traveller's own call.
+                        "user_choice".to_string()
+                    },
+                    fault,
+                    break_id: None,
+                    actor: "owner",
+                },
+                fate,
+            )
+        };
+        let outcome = journey_replace::replace(
+            &app.database,
+            &Replacement {
+                journey_id,
+                user_id: &user.id,
+                from_leg_id: leg_id,
+                through_leg_id,
+                legs: &resolved,
+                meta,
+                trigger_fate: fate,
+                now: now_utc(),
+                idempotency: idempotency
+                    .as_ref()
+                    .map(|(key, hash)| (key.as_str(), hash.as_str())),
+                freeze,
+                regular: None,
+                moved: None,
+                reopen_break_id: None,
+            },
+        )
+        .await
+        .map_err(internal("replace legs"))?;
+        if let (Replaced::Done { .. }, Some(state)) = (&outcome, missed_state) {
+            metrics::counter!(
+                ds_runtime::metrics::metric_name(MISSED_METRIC),
+                "state" => state
+            )
+            .increment(1);
+        }
+        replaced_response(outcome)
+    }
+    .await;
+    render(or_first_answer(&app, &user.id, idempotency.as_ref(), answer).await)
 }
 
 /// `GET /Journeys/{id}/revisions`'s body: every plan, newest first.
@@ -2566,165 +2623,154 @@ async fn post_revert(
     Path(RevisionParam { revision_no }): Path<RevisionParam>,
     headers: HeaderMap,
 ) -> Response {
-    render(
-        async {
-            let idempotency = idempotency(&headers, &("revert", journey_id, revision_no))?;
-            require_owner(&app, journey_id, &user.id).await?;
-            let now = now_utc();
-            let revisions = journey_revisions::list_revisions(&app.database, journey_id)
-                .await
-                .map_err(internal("list revisions"))?;
-            let latest = revisions.first().ok_or_else(not_found)?;
-            let target = revisions
-                .iter()
-                .find(|r| r.revision_no == revision_no && r.revision_no != latest.revision_no)
-                .ok_or_else(not_found)?;
-            if !revert_allowed(target, latest, now) {
-                return Err(RouteError::coded(
-                    StatusCode::CONFLICT,
-                    "revision_gone",
-                    "That plan no longer works.",
-                ));
-            }
-            let current = journeys::list_legs_for_journey(&app.database, journey_id)
-                .await
-                .map_err(internal("list legs"))?;
-            // The first position where the plans differ; legs before it stay.
-            let first_diff = current
-                .iter()
-                .zip(&target.legs)
-                .position(|(leg, old)| old.source_leg_id != Some(leg.id))
-                .unwrap_or(current.len().min(target.legs.len()));
-            // That plan is this one with more legs after it (one deleted
-            // since, say): a replacement needs a leg to replace, so the
-            // last leg is rebuilt as that plan had it, followed by the rest
-            // (review J4: this was a 409).
-            let first_diff = if first_diff == current.len() && target.legs.len() > current.len() {
-                first_diff.saturating_sub(1)
-            } else {
-                first_diff
-            };
-            let (Some(from), Some(through)) = (current.get(first_diff), current.last()) else {
-                return Err(RouteError::coded(
-                    StatusCode::CONFLICT,
-                    "revision_gone",
-                    "That plan no longer works.",
-                ));
-            };
-            let mut legs = Vec::new();
-            for old in &target.legs[first_diff.min(target.legs.len())..] {
-                if old.kind == journeys::LEG_KIND_TRAIN {
-                    let Some(uid) = &old.train_uid else {
-                        return Err(RouteError::coded(
-                            StatusCode::CONFLICT,
-                            "revision_gone",
-                            "That plan has a leg with no train.",
-                        ));
-                    };
-                    let trains_id = crate::data::trains::find_or_create_train(
-                        &app.database,
-                        uid,
-                        old.service_date,
-                    )
-                    .await
-                    .map_err(internal("find or create train"))?;
-                    legs.push(journeys::ItineraryLeg::Train {
-                        trains_id,
-                        service_date: old.service_date,
-                        origin_crs: old.origin_crs.clone(),
-                        destination_crs: old.destination_crs.clone(),
-                        // A revision's booked times may be the api's own
-                        // reading, not the calls picked, and it doesn't say.
-                        booked: BookedCall::default(),
-                    });
-                } else {
-                    let (Some(departure), Some(arrival), Some(mode)) = (
-                        old.planned_departure,
-                        old.planned_arrival,
-                        &old.transit_mode,
-                    ) else {
-                        // Refused, never left out: the plan gone back to
-                        // would silently lose a leg (review J4).
-                        return Err(RouteError::coded(
-                            StatusCode::CONFLICT,
-                            "revision_gone",
-                            "That plan has a leg with no times.",
-                        ));
-                    };
-                    // Its stops and network ride as that plan had them
-                    // (DS-237; a revision from before keeps none). The
-                    // timetable CHECK wants both stops with a network.
-                    let timetable = match (&old.transit_network, &old.transit_line_id) {
-                        (Some(network), Some(line_id))
-                            if old.origin_stop_id.is_some()
-                                && old.destination_stop_id.is_some() =>
-                        {
-                            Some(Box::new(journeys::LegTimetableFields {
-                                network: network.clone(),
-                                line_id: line_id.clone(),
-                                headsign: old.headsign.clone(),
-                                hint: None,
-                            }))
-                        }
-                        _ => None,
-                    };
-                    legs.push(journeys::ItineraryLeg::Untracked(journeys::UntrackedLeg {
-                        transit_mode: mode.clone(),
-                        origin_place: old.origin_place.clone(),
-                        destination_place: old.destination_place.clone(),
-                        line_name: old.line_name.clone(),
-                        planned_departure: departure,
-                        planned_arrival: arrival,
-                        origin_stop_id: old.origin_stop_id.clone(),
-                        destination_stop_id: old.destination_stop_id.clone(),
-                        timetable,
-                    }));
-                }
-            }
-            let reopen = latest.break_id;
-            let outcome = journey_replace::replace(
-                &app.database,
-                &Replacement {
-                    journey_id,
-                    user_id: &user.id,
-                    from_leg_id: from.id,
-                    through_leg_id: Some(through.id),
-                    legs: &legs,
-                    meta: RevisionMeta {
-                        reason: Reason::Revert,
-                        cause: "user_choice".to_string(),
-                        fault: "none".to_string(),
-                        break_id: None,
-                        actor: "owner",
-                    },
-                    trigger_fate: "not_used",
-                    now,
-                    idempotency: idempotency
-                        .as_ref()
-                        .map(|(key, hash)| (key.as_str(), hash.as_str())),
-                    freeze: Freeze::Arrived,
-                    regular: None,
-                    moved: None,
-                },
-            )
-            .await
-            .map_err(internal("revert"))?;
-            if matches!(outcome, Replaced::Done { .. })
-                && let Some(break_id) = reopen
-            {
-                let mut conn = app
-                    .database
-                    .acquire()
-                    .await
-                    .map_err(|err| internal("reopen break")(err.into()))?;
-                journey_breaks::reopen(&mut conn, break_id)
-                    .await
-                    .map_err(internal("reopen break"))?;
-            }
-            replaced_response(outcome)
+    let idempotency = match idempotency(&headers, &("revert", journey_id, revision_no)) {
+        Ok(idempotency) => idempotency,
+        Err(err) => return render(Err(err)),
+    };
+    let answer = async {
+        require_owner(&app, journey_id, &user.id).await?;
+        if let Some(first) = first_answer(&app, &user.id, idempotency.as_ref()).await? {
+            return Ok(first);
         }
-        .await,
-    )
+        let now = now_utc();
+        let revisions = journey_revisions::list_revisions(&app.database, journey_id)
+            .await
+            .map_err(internal("list revisions"))?;
+        let latest = revisions.first().ok_or_else(not_found)?;
+        let target = revisions
+            .iter()
+            .find(|r| r.revision_no == revision_no && r.revision_no != latest.revision_no)
+            .ok_or_else(not_found)?;
+        if !revert_allowed(target, latest, now) {
+            return Err(RouteError::coded(
+                StatusCode::CONFLICT,
+                "revision_gone",
+                "That plan no longer works.",
+            ));
+        }
+        let current = journeys::list_legs_for_journey(&app.database, journey_id)
+            .await
+            .map_err(internal("list legs"))?;
+        // The first position where the plans differ; legs before it stay.
+        let first_diff = current
+            .iter()
+            .zip(&target.legs)
+            .position(|(leg, old)| old.source_leg_id != Some(leg.id))
+            .unwrap_or(current.len().min(target.legs.len()));
+        // That plan is this one with more legs after it (one deleted
+        // since, say): a replacement needs a leg to replace, so the
+        // last leg is rebuilt as that plan had it, followed by the rest
+        // (review J4: this was a 409).
+        let first_diff = if first_diff == current.len() && target.legs.len() > current.len() {
+            first_diff.saturating_sub(1)
+        } else {
+            first_diff
+        };
+        let (Some(from), Some(through)) = (current.get(first_diff), current.last()) else {
+            return Err(RouteError::coded(
+                StatusCode::CONFLICT,
+                "revision_gone",
+                "That plan no longer works.",
+            ));
+        };
+        let mut legs = Vec::new();
+        for old in &target.legs[first_diff.min(target.legs.len())..] {
+            if old.kind == journeys::LEG_KIND_TRAIN {
+                let Some(uid) = &old.train_uid else {
+                    return Err(RouteError::coded(
+                        StatusCode::CONFLICT,
+                        "revision_gone",
+                        "That plan has a leg with no train.",
+                    ));
+                };
+                let trains_id =
+                    crate::data::trains::find_or_create_train(&app.database, uid, old.service_date)
+                        .await
+                        .map_err(internal("find or create train"))?;
+                legs.push(journeys::ItineraryLeg::Train {
+                    trains_id,
+                    service_date: old.service_date,
+                    origin_crs: old.origin_crs.clone(),
+                    destination_crs: old.destination_crs.clone(),
+                    // A revision's booked times may be the api's own
+                    // reading, not the calls picked, and it doesn't say.
+                    booked: BookedCall::default(),
+                });
+            } else {
+                let (Some(departure), Some(arrival), Some(mode)) = (
+                    old.planned_departure,
+                    old.planned_arrival,
+                    &old.transit_mode,
+                ) else {
+                    // Refused, never left out: the plan gone back to
+                    // would silently lose a leg (review J4).
+                    return Err(RouteError::coded(
+                        StatusCode::CONFLICT,
+                        "revision_gone",
+                        "That plan has a leg with no times.",
+                    ));
+                };
+                // Its stops and network ride as that plan had them
+                // (DS-237; a revision from before keeps none). The
+                // timetable CHECK wants both stops with a network.
+                let timetable = match (&old.transit_network, &old.transit_line_id) {
+                    (Some(network), Some(line_id))
+                        if old.origin_stop_id.is_some() && old.destination_stop_id.is_some() =>
+                    {
+                        Some(Box::new(journeys::LegTimetableFields {
+                            network: network.clone(),
+                            line_id: line_id.clone(),
+                            headsign: old.headsign.clone(),
+                            hint: None,
+                        }))
+                    }
+                    _ => None,
+                };
+                legs.push(journeys::ItineraryLeg::Untracked(journeys::UntrackedLeg {
+                    transit_mode: mode.clone(),
+                    origin_place: old.origin_place.clone(),
+                    destination_place: old.destination_place.clone(),
+                    line_name: old.line_name.clone(),
+                    planned_departure: departure,
+                    planned_arrival: arrival,
+                    origin_stop_id: old.origin_stop_id.clone(),
+                    destination_stop_id: old.destination_stop_id.clone(),
+                    timetable,
+                }));
+            }
+        }
+        let outcome = journey_replace::replace(
+            &app.database,
+            &Replacement {
+                journey_id,
+                user_id: &user.id,
+                from_leg_id: from.id,
+                through_leg_id: Some(through.id),
+                legs: &legs,
+                meta: RevisionMeta {
+                    reason: Reason::Revert,
+                    cause: "user_choice".to_string(),
+                    fault: "none".to_string(),
+                    break_id: None,
+                    actor: "owner",
+                },
+                trigger_fate: "not_used",
+                now,
+                idempotency: idempotency
+                    .as_ref()
+                    .map(|(key, hash)| (key.as_str(), hash.as_str())),
+                freeze: Freeze::Arrived,
+                regular: None,
+                moved: None,
+                reopen_break_id: latest.break_id,
+            },
+        )
+        .await
+        .map_err(internal("revert"))?;
+        replaced_response(outcome)
+    }
+    .await;
+    render(or_first_answer(&app, &user.id, idempotency.as_ref(), answer).await)
 }
 
 #[derive(Debug, Deserialize)]

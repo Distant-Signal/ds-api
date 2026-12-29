@@ -150,6 +150,7 @@ async fn post_accept(
                         sweep: false,
                     }),
                     moved: None,
+                    reopen_break_id: None,
                 },
             )
             .await
