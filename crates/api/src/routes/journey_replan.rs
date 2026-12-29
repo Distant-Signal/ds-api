@@ -40,7 +40,9 @@ use crate::data::booked_call::BookedCall;
 use crate::data::journey_alternatives::{
     self, AlternativesLegFacts, Planned, SetInputs, Suggestion, SuggestionSet, TriggerTrain,
 };
-use crate::data::journey_breaks::{self, BreakRow, Cause, Detected, LegFacts};
+use crate::data::journey_breaks::{
+    self, BreakRow, Cause, Detected, JudgedPlan, LegFacts, PlanChanged,
+};
 use crate::data::journey_feasibility::{self, JourneyTimings, LegTiming, TrainLegTiming};
 use crate::data::journey_replace::{self, Freeze, Replaced, Replacement};
 use crate::data::journey_revisions::{self, Reason, RevisionMeta};
@@ -161,6 +163,8 @@ pub(crate) struct Analysis {
     pub timings: Option<JourneyTimings>,
     pub facts: Vec<LegFacts>,
     pub now: DateTime<Utc>,
+    /// The plan judged, for what is written from this analysis.
+    pub judged: JudgedPlan,
 }
 
 impl Analysis {
@@ -421,6 +425,7 @@ pub(crate) async fn analyse(
         })
         .collect();
     Ok(Analysis {
+        judged: JudgedPlan::new(&legs, extra),
         legs,
         states: leg_states,
         timings,
@@ -1230,20 +1235,29 @@ pub(crate) struct DetailLeg {
     pub skipped: bool,
 }
 
+/// What a journey page read before it judged the plan.
+pub(crate) struct PageRead {
+    /// The open break, read before anything live: one opened since is about
+    /// something this read may not have seen, so it isn't this read's to end.
+    pub open: anyhow::Result<Option<BreakRow>>,
+    pub judged: JudgedPlan,
+}
+
 /// [`DetailExtras`] for a journey page read. For the owner
 /// (`owner_user_id`), the page's own judgement opens a break (or ends one
 /// the plan has recovered from) so the in-app banner never waits for the
-/// sweep; nobody else's read writes anything. Best effort: a failure logs
-/// and leaves the fields empty.
+/// sweep; nobody else's read writes anything. Best effort: a failure logs and
+/// leaves the fields empty.
 pub(crate) async fn detail_extras(
     app: &App,
     journey_id: i64,
     owner_user_id: Option<&str>,
+    read: PageRead,
     legs: &[DetailLeg],
     timings: Option<&JourneyTimings>,
     now: DateTime<Utc>,
 ) -> DetailExtras {
-    match detail_extras_inner(app, journey_id, owner_user_id, legs, timings, now).await {
+    match detail_extras_inner(app, journey_id, owner_user_id, read, legs, timings, now).await {
         Ok(extras) => extras,
         Err(err) => {
             tracing::warn!(error = ?err, journey_id, "could not read the journey's breaks or revisions");
@@ -1256,12 +1270,14 @@ async fn detail_extras_inner(
     app: &App,
     journey_id: i64,
     owner_user_id: Option<&str>,
+    read: PageRead,
     legs: &[DetailLeg],
     timings: Option<&JourneyTimings>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<DetailExtras> {
     let pool = &app.database;
-    let mut open = journey_breaks::open_break(pool, journey_id).await?;
+    let PageRead { open, judged } = read;
+    let mut open = open?;
     if let Some(user_id) = owner_user_id
         && let Some(timings) = timings
         && open.as_ref().is_none_or(|b| b.cause != "user_missed")
@@ -1286,7 +1302,8 @@ async fn detail_extras_inner(
                     .any(|arrival| arrival.id == leg.id && arrival.train_ran()),
             })
             .collect();
-        if let Some(found) = journey_breaks::detect(&facts, &timings.timings, &timings.connections)
+        let written = if let Some(found) =
+            journey_breaks::detect(&facts, &timings.timings, &timings.connections)
         {
             let detected = Detected {
                 cause: found.cause,
@@ -1301,22 +1318,28 @@ async fn detail_extras_inner(
                     &timings.timings,
                 ),
             };
-            match journey_breaks::upsert_open(pool, journey_id, user_id, &detected, false).await {
-                // `None`: the traveller dismissed this one, or the journey
-                // is gone; no banner.
-                Ok(opened) => open = opened.map(|(row, _)| row),
-                // The plan is being changed: the break as read above.
-                Err(err) if err.is::<crate::unavailable::RowBusy>() => {}
-                Err(err) => return Err(err),
-            }
+            // `None`: the traveller dismissed this one, or the journey is
+            // gone; no banner.
+            journey_breaks::upsert_open(pool, journey_id, user_id, &judged, &detected, false)
+                .await
+                .map(|opened| opened.map(|(row, _)| row))
         } else {
-            if let Some(row) = open.take() {
-                let mut conn = pool.acquire().await?;
-                journey_breaks::resolve(&mut conn, row.id, "recovered", None, None).await?;
-            }
             // Healthy: a dismissed break the leg has recovered from no
-            // longer holds a repeat back.
-            journey_breaks::clear_dismissed(pool, journey_id).await?;
+            // longer holds a repeat back either.
+            let open_id = open.as_ref().map(|row| row.id);
+            journey_breaks::plan_works(pool, journey_id, user_id, &judged, open_id)
+                .await
+                .map(|_| None)
+        };
+        match written {
+            Ok(now_open) => open = now_open,
+            // The plan is being changed: the break as read above.
+            Err(err) if err.is::<crate::unavailable::RowBusy>() => {}
+            // It has changed since the page read it: the break it has now.
+            Err(err) if err.is::<PlanChanged>() => {
+                open = journey_breaks::open_break(pool, journey_id).await?;
+            }
+            Err(err) => return Err(err),
         }
     }
     let summary = journey_revisions::summary(pool, journey_id).await?;
@@ -1678,7 +1701,7 @@ pub(crate) async fn replan_break(
     let severity = journey_breaks::severity(cause, set.best_delay());
     let value =
         serde_json::to_value(&set).map_err(|err| internal("encode suggestions")(err.into()))?;
-    journey_breaks::store_suggestions(&app.database, row.id, &value, severity)
+    journey_breaks::store_suggestions(&app.database, row.id, row.trigger_leg_id, &value, severity)
         .await
         .map_err(internal("store suggestions"))?;
     journey_breaks::get_break(&app.database, row.journey_id, row.id)

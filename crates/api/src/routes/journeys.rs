@@ -2608,6 +2608,8 @@ async fn build_journey_detail_response(
         .map_err(internal_error("read journey"))?
         .ok_or((StatusCode::NOT_FOUND, "no journey with that id".to_string()))?;
 
+    // Before the legs and their live state (`journey_replan::PageRead`).
+    let open_break = crate::data::journey_breaks::open_break(&app.database, journey_id).await;
     let leg_rows = journeys::list_legs_for_journey(&app.database, journey_id)
         .await
         .map_err(internal_error("list journey legs"))?;
@@ -2808,6 +2810,10 @@ async fn build_journey_detail_response(
     )
     .await;
 
+    let read = super::journey_replan::PageRead {
+        open: open_break,
+        judged: crate::data::journey_breaks::JudgedPlan::new(&leg_rows, extra),
+    };
     let mut legs = Vec::with_capacity(leg_rows.len());
     for (leg_index, (((leg, tracked_train_state), connection), timetable)) in leg_rows
         .into_iter()
@@ -2970,6 +2976,7 @@ async fn build_journey_detail_response(
         app,
         journey_id,
         is_owner.then_some(summary.user_id.as_str()),
+        read,
         &detail_legs,
         timings.as_ref(),
         now,

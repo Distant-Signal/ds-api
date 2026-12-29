@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 
+use crate::data::journeys::{LegEnd, leg_crs_sql};
 use crate::unavailable::RowBusy;
 
 /// `journey_breaks.cause`.
@@ -163,6 +164,104 @@ pub async fn get_break(
     .await?)
 }
 
+/// A plan as a judgement of it read the plan: what a change to it changes, and
+/// nothing live. A judgement takes a while (boards, live times), and the
+/// traveller can take another plan, or undo that, meanwhile. What it found is
+/// then about a plan that is gone, so it is written only while the journey is
+/// held and still has this one ([`PlanChanged`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgedPlan {
+    legs: Vec<JudgedLeg>,
+    /// The owner's own extra minutes to change trains.
+    change_extra_minutes: u32,
+}
+
+impl JudgedPlan {
+    pub fn new(
+        legs: &[crate::data::journeys::JourneyLegWithNamesRow],
+        change_extra_minutes: u32,
+    ) -> Self {
+        Self {
+            legs: legs.iter().map(JudgedLeg::from).collect(),
+            change_extra_minutes,
+        }
+    }
+}
+
+/// One leg of a [`JudgedPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+struct JudgedLeg {
+    id: i64,
+    train_subscription_id: Option<i64>,
+    origin_crs: Option<String>,
+    destination_crs: Option<String>,
+    booked_departure: Option<DateTime<Utc>>,
+    booked_arrival: Option<DateTime<Utc>>,
+    planned_departure: Option<DateTime<Utc>>,
+    planned_arrival: Option<DateTime<Utc>>,
+}
+
+impl From<&crate::data::journeys::JourneyLegWithNamesRow> for JudgedLeg {
+    fn from(leg: &crate::data::journeys::JourneyLegWithNamesRow) -> Self {
+        Self {
+            id: leg.id,
+            train_subscription_id: leg.train_subscription_id,
+            origin_crs: leg.origin_crs.clone(),
+            destination_crs: leg.destination_crs.clone(),
+            booked_departure: leg.booked_departure,
+            booked_arrival: leg.booked_arrival,
+            planned_departure: leg.planned_departure,
+            planned_arrival: leg.planned_arrival,
+        }
+    }
+}
+
+/// A journey's plan as it is now.
+pub async fn judged_plan(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+) -> anyhow::Result<JudgedPlan> {
+    let legs = sqlx::query_as(JUDGED_LEGS_SQL.as_str())
+        .bind(journey_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(JudgedPlan {
+        legs,
+        change_extra_minutes: crate::data::preferences::journey_owner_change_extra_minutes(
+            conn, journey_id,
+        )
+        .await?,
+    })
+}
+
+/// The stations as `journeys::list_legs_for_journey` reads them.
+static JUDGED_LEGS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT jl.id, jl.train_subscription_id, {origin} AS origin_crs, \
+                {destination} AS destination_crs, jl.booked_departure, jl.booked_arrival, \
+                jl.planned_departure, jl.planned_arrival \
+         FROM journey_legs jl \
+         LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
+         LEFT JOIN trains tr ON tr.id = ts.trains_id \
+         WHERE jl.journey_id = $1 ORDER BY jl.leg_order",
+        origin = leg_crs_sql(LegEnd::Origin, "jl", "ts", "tr"),
+        destination = leg_crs_sql(LegEnd::Destination, "jl", "ts", "tr"),
+    )
+});
+
+/// The journey's plan is not the one judged ([`JudgedPlan`]): nothing was
+/// written, and the next read or sweep judges the plan there is now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanChanged;
+
+impl std::fmt::Display for PlanChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the journey's plan changed while it was judged")
+    }
+}
+
+impl std::error::Error for PlanChanged {}
+
 /// What [`upsert_open`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upserted {
@@ -202,16 +301,18 @@ type LatestBreak = (String, String, Option<i64>, Option<DateTime<Utc>>);
 ///
 /// [`RowBusy`] when something else holds the journey or its owner for two
 /// seconds, as a slow move or Undo can: a page read shouldn't wait it out
-/// on a pooled connection. Nothing was written.
+/// on a pooled connection. [`PlanChanged`] when its plan is no longer
+/// `judged`. Nothing was written.
 pub async fn upsert_open(
     pool: &PgPool,
     journey_id: i64,
     user_id: &str,
+    judged: &JudgedPlan,
     detected: &Detected,
     confirm: bool,
 ) -> anyhow::Result<Option<(BreakRow, Upserted)>> {
     let mut tx = pool.begin().await?;
-    let held = hold_journey(&mut tx, user_id, journey_id).await;
+    let held = hold_plan(&mut tx, user_id, journey_id, judged).await;
     if !matches!(held, Ok(true)) {
         tx.rollback().await?;
         return held.map(|_| None);
@@ -307,8 +408,25 @@ pub async fn upsert_open(
     Ok(Some((row, outcome)))
 }
 
+/// [`hold_journey`], and that the journey's plan is still `judged`
+/// ([`PlanChanged`]).
+async fn hold_plan(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    journey_id: i64,
+    judged: &JudgedPlan,
+) -> anyhow::Result<bool> {
+    if !hold_journey(&mut *tx, user_id, journey_id).await? {
+        return Ok(false);
+    }
+    if judged_plan(&mut *tx, journey_id).await? != *judged {
+        return Err(PlanChanged.into());
+    }
+    Ok(true)
+}
+
 /// Keeps `user_id`'s account from being deleted, and `journey_id` from being
-/// changed or deleted, until `tx` ends, for [`upsert_open`]: `false` when
+/// changed or deleted, until `tx` ends: `false` when
 /// either is gone. Waits two seconds at most for each ([`RowBusy`]); the
 /// limit is for these locks only.
 async fn hold_journey(
@@ -338,12 +456,62 @@ async fn hold_journey(
     Ok(journey.is_some())
 }
 
+/// The journey was judged on `judged` and its plan works: ends the open break
+/// the caller read before it judged (`open`) as recovered, and clears a dismissed one
+/// ([`clear_dismissed`]). Whether it ended one. A journey with neither is not
+/// locked.
+///
+/// A break an Undo has just opened again keeps its row, so what the notifier
+/// already told the traveller about it (`notified_severity`) still holds; ended
+/// here by a judgement of the plan before the Undo, it would come back as a new
+/// break and be pushed a second time.
+///
+/// # Errors
+///
+/// [`RowBusy`] and [`PlanChanged`], as [`upsert_open`].
+pub async fn plan_works(
+    pool: &PgPool,
+    journey_id: i64,
+    user_id: &str,
+    judged: &JudgedPlan,
+    open: Option<i64>,
+) -> anyhow::Result<bool> {
+    if open.is_none() {
+        let dismissed: Option<bool> = sqlx::query_scalar(
+            "SELECT status = 'dismissed' AND cleared_at IS NULL FROM journey_breaks \
+             WHERE journey_id = $1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(journey_id)
+        .fetch_optional(pool)
+        .await?;
+        if dismissed != Some(true) {
+            return Ok(false);
+        }
+    }
+    let mut tx = pool.begin().await?;
+    let held = hold_plan(&mut tx, user_id, journey_id, judged).await;
+    if !matches!(held, Ok(true)) {
+        tx.rollback().await?;
+        return held;
+    }
+    let ended = match open {
+        Some(break_id) => resolve(&mut tx, break_id, "recovered", None, None).await?,
+        None => false,
+    };
+    clear_dismissed(&mut *tx, journey_id).await?;
+    tx.commit().await?;
+    Ok(ended)
+}
+
 /// Marks a journey's latest break cleared when it is a dismissed one not
 /// yet marked: the caller has just judged the journey's plan working again
 /// (no break detected), so a repeat of that break is a new problem, not
 /// the one the traveller dismissed. Idempotent; a page read and the sweep
 /// may both call it. `true` when this call set the marker.
-pub async fn clear_dismissed(pool: &PgPool, journey_id: i64) -> anyhow::Result<bool> {
+pub async fn clear_dismissed(
+    executor: impl sqlx::PgExecutor<'_>,
+    journey_id: i64,
+) -> anyhow::Result<bool> {
     let result = sqlx::query(
         "UPDATE journey_breaks SET cleared_at = now() \
          WHERE id = (SELECT id FROM journey_breaks WHERE journey_id = $1 \
@@ -351,7 +519,7 @@ pub async fn clear_dismissed(pool: &PgPool, journey_id: i64) -> anyhow::Result<b
            AND status = 'dismissed' AND cleared_at IS NULL",
     )
     .bind(journey_id)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(result.rows_affected() == 1)
 }
@@ -375,21 +543,24 @@ fn dismissed_alike(
 }
 
 /// Stores freshly planned suggestions on an open break, and raises its
-/// severity to `severity` if higher.
+/// severity to `severity` if higher. Only while it is still about leg
+/// `trigger_leg_id`: they name that leg, which a replan and its Undo replace.
 pub async fn store_suggestions(
     pool: &PgPool,
     break_id: i64,
+    trigger_leg_id: Option<i64>,
     suggestions: &serde_json::Value,
     severity: i16,
 ) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE journey_breaks SET suggestions = $2, suggestions_at = now(), \
              severity = GREATEST(severity, $3) \
-         WHERE id = $1 AND status = 'open'",
+         WHERE id = $1 AND status = 'open' AND trigger_leg_id IS NOT DISTINCT FROM $4",
     )
     .bind(break_id)
     .bind(suggestions)
     .bind(severity)
+    .bind(trigger_leg_id)
     .execute(pool)
     .await?;
     Ok(())

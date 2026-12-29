@@ -6,7 +6,8 @@
 //! 1. expires open breaks of journeys that are over;
 //! 2. picks today's and yesterday's journeys with a train leg leaving
 //!    inside the live window (or under way), at most
-//!    `JOURNEY_BREAKS_MAX_JOURNEYS_PER_TICK`;
+//!    `JOURNEY_BREAKS_MAX_JOURNEYS_PER_TICK`, starting after the last one the
+//!    tick before took, so with more than that they take turns;
 //! 3. judges each on live times (`journey_feasibility`, the same rule as
 //!    the journey page) and opens, updates or ends its break;
 //! 4. plans suggestions for a new or changed break, or one whose stored
@@ -17,13 +18,15 @@
 //! api never pushes. Off unless `JOURNEY_BREAKS_ENABLED` (the chart's
 //! `api.journeyBreaks.enabled`, default false): the kill switch.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Utc};
 
 use crate::app::App;
 use crate::data::journey_alternatives::SuggestionSet;
-use crate::data::journey_breaks::{self, Detected, Upserted};
+use crate::data::journey_breaks::{self, Detected, PlanChanged, Upserted};
 use crate::routes::journey_replan;
 use crate::routes::trips::ReplanSlot;
 use crate::unavailable::RowBusy;
@@ -70,22 +73,34 @@ impl SweepConfig {
     }
 }
 
-/// The sweep as a `ds_store::loops` loop, under its advisory lock.
+/// The sweep as a `ds_store::loops` loop, under its advisory lock. Where the
+/// last tick got to is kept here: the replica that has the lock keeps it, and
+/// one that takes it over (or a restart) begins with the oldest journey.
 pub fn loop_spec(app: App, config: &SweepConfig) -> ds_store::loops::LoopSpec {
+    let config = config.clone();
+    let last_journey_id = Arc::new(AtomicI64::new(0));
     ds_store::loops::LoopSpec::new(
         ds_runtime::advisory_locks::JOURNEY_BREAKS_SWEEP,
         StdDuration::from_secs(config.interval_secs),
         move |_pool| {
             let app = app.clone();
+            let config = config.clone();
+            let last_journey_id = Arc::clone(&last_journey_id);
             async move {
                 let started = Instant::now();
-                let result = run_sweep(&app, Utc::now()).await;
+                let after = last_journey_id.load(Ordering::Relaxed);
+                let result = run_sweep_after(&app, &config, after, Utc::now()).await;
                 metrics::histogram!(ds_runtime::metrics::metric_name(
                     "api_journey_breaks_sweep_seconds"
                 ))
                 .record(started.elapsed().as_secs_f64());
                 match result {
                     Ok(swept) => {
+                        last_journey_id.store(swept.last_journey_id, Ordering::Relaxed);
+                        metrics::gauge!(ds_runtime::metrics::metric_name(
+                            "api_journey_breaks_sweep_left_over"
+                        ))
+                        .set(f64::from(swept.left_over));
                         if swept.breaks > 0 || swept.recovered > 0 || swept.expired > 0 {
                             tracing::info!(
                                 journeys = swept.journeys,
@@ -116,14 +131,29 @@ pub struct Swept {
     pub planned: usize,
     pub recovered: usize,
     pub expired: u64,
+    /// The last journey it took, which the next tick starts after.
+    pub last_journey_id: i64,
+    /// Live journeys beyond the limit, left for the next ticks.
+    pub left_over: u32,
 }
 
-/// One tick (see the module doc). A journey that fails is logged and
-/// skipped; the tick goes on.
+/// [`run_sweep_after`] from the oldest journey, as configured.
 pub async fn run_sweep(app: &App, now: DateTime<Utc>) -> anyhow::Result<Swept> {
-    let config = SweepConfig::from_env();
+    run_sweep_after(app, &SweepConfig::from_env(), 0, now).await
+}
+
+/// One tick (see the module doc): the live journeys after `last_journey_id`,
+/// in id order, then from the oldest again, up to the limit. A journey that
+/// fails is logged and skipped; the tick goes on.
+pub async fn run_sweep_after(
+    app: &App,
+    config: &SweepConfig,
+    last_journey_id: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Swept> {
     let mut swept = Swept {
         expired: journey_breaks::expire_finished(&app.database).await?,
+        last_journey_id,
         ..Swept::default()
     };
     let departs = crate::data::travel_order::scheduled_departure_sql(
@@ -133,7 +163,8 @@ pub async fn run_sweep(app: &App, now: DateTime<Utc>) -> anyhow::Result<Swept> {
     );
     let horizon = crate::data::trip_plan_live::LiveConfig::from_env();
     let sql = format!(
-        "SELECT DISTINCT j.id, j.user_id FROM journeys j \
+        "SELECT id, user_id, COUNT(*) OVER () FROM ( \
+         SELECT DISTINCT j.id, j.user_id FROM journeys j \
          JOIN journey_legs jl ON jl.journey_id = j.id \
          JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
          JOIN trains tr ON tr.id = ts.trains_id \
@@ -143,17 +174,23 @@ pub async fn run_sweep(app: &App, now: DateTime<Utc>) -> anyhow::Result<Swept> {
                                    AND ($1 AT TIME ZONE 'Europe/London')::date \
            AND COALESCE({departs}, ts.pin_scheduled_departure) \
                BETWEEN $1 - make_interval(mins => $2) AND $1 + make_interval(mins => $3) \
-         ORDER BY j.id LIMIT $4"
+         ) live ORDER BY id <= $5, id LIMIT $4"
     );
-    let candidates: Vec<(i64, String)> = sqlx::query_as(&sql)
+    let candidates: Vec<(i64, String, i64)> = sqlx::query_as(&sql)
         .bind(now)
         .bind(i32::try_from(horizon.lookback_minutes).unwrap_or(120))
         .bind(i32::try_from(horizon.horizon_minutes).unwrap_or(180))
         .bind(config.max_journeys_per_tick)
+        .bind(last_journey_id)
         .fetch_all(&app.database)
         .await?;
-    for (journey_id, user_id) in candidates {
+    if let Some((_, _, live)) = candidates.first() {
+        let taken = i64::try_from(candidates.len())?;
+        swept.left_over = u32::try_from(live - taken)?;
+    }
+    for (journey_id, user_id, _) in candidates {
         swept.journeys += 1;
+        swept.last_journey_id = journey_id;
         if let Err(err) = sweep_journey(app, journey_id, &user_id, now, &mut swept).await {
             tracing::warn!(error = ?err, journey_id, "journey break sweep: one journey failed");
         }
@@ -168,11 +205,13 @@ async fn sweep_journey(
     now: DateTime<Utc>,
     swept: &mut Swept,
 ) -> anyhow::Result<()> {
+    // Before the live state: a break opened since is about something this
+    // judgement may not have seen, so it isn't this one's to end.
+    let open = journey_breaks::open_break(&app.database, journey_id).await?;
     let analysis = journey_replan::analyse(app, journey_id, now).await?;
     if analysis.facts.iter().all(|leg| leg.travelled) {
         return Ok(());
     }
-    let open = journey_breaks::open_break(&app.database, journey_id).await?;
     // A `user_missed` break (the traveller's own word, from before
     // "I missed this train" stopped opening breaks, or reopened by an
     // Undo) stands until they act on it or it expires.
@@ -182,18 +221,23 @@ async fn sweep_journey(
     let Some(timings) = analysis.timings.as_ref() else {
         return Ok(());
     };
+    let judged = &analysis.judged;
     let Some(found) =
         journey_breaks::detect(&analysis.facts, &timings.timings, &timings.connections)
     else {
-        if let Some(row) = open {
-            let mut conn = app.database.acquire().await?;
-            journey_breaks::resolve(&mut conn, row.id, "recovered", None, None).await?;
-            swept.recovered += 1;
-        }
         // Healthy: a dismissed break the leg has recovered from no longer
-        // holds a repeat back.
-        journey_breaks::clear_dismissed(&app.database, journey_id).await?;
-        return Ok(());
+        // holds a repeat back either.
+        let open_id = open.map(|row| row.id);
+        let ended =
+            journey_breaks::plan_works(&app.database, journey_id, user_id, judged, open_id).await;
+        return match ended {
+            Ok(ended) => {
+                swept.recovered += usize::from(ended);
+                Ok(())
+            }
+            Err(err) if judged_too_late(&err) => Ok(()),
+            Err(err) => Err(err),
+        };
     };
     let detected = Detected {
         cause: found.cause,
@@ -208,6 +252,7 @@ async fn sweep_journey(
         &app.database,
         journey_id,
         user_id,
+        judged,
         &detected,
         true,
     )
@@ -217,8 +262,7 @@ async fn sweep_journey(
         // The traveller dismissed this one, and it stays dismissed; or
         // the journey was deleted since it was read.
         Ok(None) => return Ok(()),
-        // Its plan is being changed: judged again on the next tick.
-        Err(err) if err.is::<RowBusy>() => return Ok(()),
+        Err(err) if judged_too_late(&err) => return Ok(()),
         Err(err) => return Err(err),
     };
     swept.breaks += 1;
@@ -245,6 +289,12 @@ async fn sweep_journey(
         }
     }
     Ok(())
+}
+
+/// Whether the journey's plan is being changed, or has changed since it was
+/// read: judged again on a later tick.
+fn judged_too_late(err: &anyhow::Error) -> bool {
+    err.is::<RowBusy>() || err.is::<PlanChanged>()
 }
 
 #[cfg(test)]
