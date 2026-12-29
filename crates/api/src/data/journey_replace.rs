@@ -403,6 +403,9 @@ async fn replace_on(
         }
         new_subscriptions.extend(tracking_id);
     }
+    // The only write to the journey's row here: on a second one Postgres checks
+    // its reference to the regular journey again, and waits for a pause, which
+    // waits for the journey.
     if let Some(regular) = regular {
         let mut plan = regular.plan.clone();
         if regular.sweep {
@@ -423,17 +426,15 @@ async fn replace_on(
             now,
         )
         .await?;
-    }
-
-    if moved.is_some() {
-        sqlx::query(
+    } else {
+        let sql = if moved.is_some() {
             "UPDATE journeys SET regular_plan = NULL, regular_plan_status = NULL, \
-                    regular_plan_marker = NULL, regular_planned_at = NULL \
-             WHERE id = $1 AND regular_plan_status IS NOT NULL",
-        )
-        .bind(journey_id)
-        .execute(&mut *tx)
-        .await?;
+                    regular_plan_marker = NULL, regular_planned_at = NULL, updated_at = now() \
+             WHERE id = $1"
+        } else {
+            "UPDATE journeys SET updated_at = now() WHERE id = $1"
+        };
+        sqlx::query(sql).bind(journey_id).execute(&mut *tx).await?;
     }
 
     // Each replaced train's subscription is released; its tickets go to
@@ -484,10 +485,6 @@ async fn replace_on(
     if let Some(break_id) = reopen_break_id {
         crate::data::journey_breaks::reopen(&mut *tx, break_id).await?;
     }
-    sqlx::query("UPDATE journeys SET updated_at = now() WHERE id = $1")
-        .bind(journey_id)
-        .execute(&mut *tx)
-        .await?;
     let journey_public_id: String =
         sqlx::query_scalar("SELECT public_id FROM journeys WHERE id = $1")
             .bind(journey_id)
