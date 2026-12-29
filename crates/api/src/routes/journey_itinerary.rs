@@ -27,8 +27,8 @@
 //! but not in the data now is saved without its timetable link, and without
 //! an unknown stop's id (with or without a network). Its leg in the answer
 //! has `timetableNotSaved`
-//! (`journeys::attach_ride_or_leave_out`). `POST .../replace` and `POST
-//! .../move`, which take the same legs, still refuse it.
+//! (`journeys::attach_ride_or_leave_out`). `POST .../move` does the same;
+//! `POST .../replace`, which takes the same legs, refuses it.
 //!
 //! Optional `"operatorFilter": {"mode": "only", "entries": ["VT", "LT"]}`
 //! (2026-10-31): the `/plan` operator filter the route was planned with
@@ -55,7 +55,8 @@
 //! allowed for a delegated client too. A repeat with the same key and the
 //! same body returns the first response (200); the same key with a
 //! different body is 409 `idempotency_conflict`. Keys are remembered per
-//! user for 24 hours.
+//! user for 24 hours, or until the journey they saved is deleted: after
+//! that the key counts as unused.
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -63,19 +64,17 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::app::App;
 use crate::auth::delegated::{DelegatedOrSessionUser, WriteScope, error_response};
 use crate::data::booked_call::{self, BookedCall};
-use crate::data::delegated::IdempotencyClaim;
+use crate::data::delegated::{IdempotencyClaim, peek_idempotency_key};
 use crate::data::{journeys, leg_validation, train_tracking};
+use crate::routes::idempotency;
 
 /// Legs one itinerary may have, for every caller: the journey's own cap,
 /// [`journeys::MAX_LEGS_PER_JOURNEY`] (a test keeps the two equal).
 pub const MAX_ITINERARY_LEGS: usize = 20;
-/// The longest `Idempotency-Key` accepted (the column's own limit).
-pub const MAX_IDEMPOTENCY_KEY_LENGTH: usize = 200;
 
 /// The request body. `Serialize` too: its canonical JSON is what the
 /// idempotency hash covers, so key order and whitespace never matter.
@@ -589,23 +588,9 @@ pub(crate) async fn check_legs_call(app: &App, legs: &mut [ValidLeg]) -> Result<
 /// The `Idempotency-Key` header: `Ok(None)` when absent, refused when
 /// present but empty, too long or not visible ASCII.
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, RouteError> {
-    let Some(value) = headers.get("idempotency-key") else {
-        return Ok(None);
-    };
-    let key = value.to_str().unwrap_or_default().trim();
-    if key.is_empty()
-        || key.len() > MAX_IDEMPOTENCY_KEY_LENGTH
-        || !key.bytes().all(|b| b.is_ascii_graphic())
-    {
-        return Err(RouteError::coded(
-            StatusCode::BAD_REQUEST,
-            "idempotency_key_required",
-            format!(
-                "Idempotency-Key must be 1 to {MAX_IDEMPOTENCY_KEY_LENGTH} visible ASCII characters."
-            ),
-        ));
-    }
-    Ok(Some(key.to_string()))
+    idempotency::key_of(headers).map_err(|message| {
+        RouteError::coded(StatusCode::BAD_REQUEST, "idempotency_key_required", message)
+    })
 }
 
 /// Maps a quota refusal from a check made on the save's transaction to the
@@ -622,9 +607,7 @@ fn quota_error(operation: &'static str) -> impl Fn(anyhow::Error) -> RouteError 
 /// routes). The same key sent to another route, or with another body, is
 /// a `409 idempotency_conflict`.
 fn itinerary_request_hash(request: &ItineraryRequest) -> Result<String, RouteError> {
-    let canonical = serde_json::to_vec(&("itinerary", request))
-        .map_err(|err| internal("hash request")(err.into()))?;
-    Ok(format!("{:x}", Sha256::digest(&canonical)))
+    idempotency::hash(&("itinerary", request)).map_err(|err| internal("hash request")(err.into()))
 }
 
 /// The 409 for an `Idempotency-Key` already used with another itinerary.
@@ -636,44 +619,19 @@ fn idempotency_conflict() -> RouteError {
     )
 }
 
-/// What an earlier request with `key` left, read without claiming it:
-/// `Replay` with its answer for the same request, `Conflict` for another,
-/// `None` when the key is unused (or past its 24 hours, when the claim
-/// will take it over). `claim_idempotency_key` still decides, in the
-/// write's transaction.
-async fn peek_idempotency_key(
-    pool: &sqlx::PgPool,
-    user_id: &str,
-    key: &str,
-    request_hash: &str,
-) -> anyhow::Result<Option<IdempotencyClaim>> {
-    let existing: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
-        "SELECT request_hash, response FROM journey_idempotency_keys \
-         WHERE user_id = $1 AND idempotency_key = $2 \
-           AND created_at >= now() - make_interval(hours => $3)",
+/// The 401 for an account deleted while its save ran.
+fn no_account() -> RouteError {
+    RouteError::coded(
+        StatusCode::UNAUTHORIZED,
+        "invalid_token",
+        idempotency::NO_ACCOUNT,
     )
-    .bind(user_id)
-    .bind(key)
-    .bind(i32::try_from(
-        crate::data::delegated::IDEMPOTENCY_RETENTION_HOURS,
-    )?)
-    .fetch_optional(pool)
-    .await?;
-    Ok(match existing {
-        Some((hash, Some(response))) if hash == request_hash => {
-            Some(IdempotencyClaim::Replay(response))
-        }
-        Some((hash, _)) if hash != request_hash => Some(IdempotencyClaim::Conflict),
-        // Unused, or the same request with no answer yet (the claim waits
-        // for it).
-        _ => None,
-    })
 }
 
 /// Each validated leg ready to save: a train leg's shared `trains` row
 /// found or created, an untracked leg's `TfL` stops checked. For `POST
-/// /Journeys/{id}/legs/{legId}/replace` and `POST /Journeys/{id}/move`,
-/// which refuse a ride that isn't in the timetable now.
+/// /Journeys/{id}/legs/{legId}/replace`, which refuses a ride that isn't in
+/// the timetable now.
 pub(crate) async fn resolve_legs(
     app: &App,
     legs: &[ValidLeg],
@@ -692,8 +650,24 @@ enum UnusableRide {
     LeaveOut,
 }
 
-/// [`resolve_legs`], each leg with why its ride's timetable link was left
-/// out, if it was.
+/// [`resolve_legs`] for the routes that save such a ride without its link
+/// (`POST /Journeys/itinerary` and `POST /Journeys/{id}/move`): the legs,
+/// and for each why its ride's link was left out, if it was.
+pub(crate) async fn resolve_legs_or_leave_out(
+    app: &App,
+    legs: &[ValidLeg],
+) -> Result<
+    (
+        Vec<journeys::ItineraryLeg>,
+        Vec<Option<journeys::TimetableNotSaved>>,
+    ),
+    RouteError,
+> {
+    let resolved = resolve_legs_with(app, legs, UnusableRide::LeaveOut).await?;
+    Ok(resolved.into_iter().unzip())
+}
+
+/// Each leg with why its ride's timetable link was left out, if it was.
 async fn resolve_legs_with(
     app: &App,
     legs: &[ValidLeg],
@@ -815,11 +789,12 @@ async fn save_itinerary(
             .await
             .map_err(internal("read idempotency key"))?
         {
-            Some(IdempotencyClaim::Replay(response)) => {
+            IdempotencyClaim::Replay(response) => {
                 return Ok(axum::Json(response).into_response());
             }
-            Some(IdempotencyClaim::Conflict) => return Err(idempotency_conflict()),
-            Some(IdempotencyClaim::Fresh) | None => {}
+            IdempotencyClaim::Conflict => return Err(idempotency_conflict()),
+            IdempotencyClaim::NoAccount => return Err(no_account()),
+            IdempotencyClaim::Fresh => {}
         }
     }
 
@@ -895,11 +870,7 @@ async fn save_itinerary(
     }
 
     check_legs_call(app, &mut legs).await?;
-    let (resolved, not_saved): (Vec<_>, Vec<_>) =
-        resolve_legs_with(app, &legs, UnusableRide::LeaveOut)
-            .await?
-            .into_iter()
-            .unzip();
+    let (resolved, not_saved) = resolve_legs_or_leave_out(app, &legs).await?;
 
     // From here on, only the transaction's own connection.
     let mut tx = app
@@ -918,10 +889,16 @@ async fn save_itinerary(
         .map_err(internal("claim idempotency key"))?
         {
             IdempotencyClaim::Fresh => {}
-            IdempotencyClaim::Replay(response) => {
-                return Ok(axum::Json(response).into_response());
+            answered => {
+                tx.rollback()
+                    .await
+                    .map_err(|err| internal("release idempotency key")(err.into()))?;
+                return match answered {
+                    IdempotencyClaim::Replay(response) => Ok(axum::Json(response).into_response()),
+                    IdempotencyClaim::NoAccount => Err(no_account()),
+                    _ => Err(idempotency_conflict()),
+                };
             }
-            IdempotencyClaim::Conflict => return Err(idempotency_conflict()),
         }
     }
 
@@ -1228,7 +1205,7 @@ mod tests {
         let request: ItineraryRequest = serde_json::from_slice(body).unwrap();
         let bare = format!(
             "{:x}",
-            Sha256::digest(serde_json::to_vec(&request).unwrap())
+            <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&request).unwrap())
         );
         assert_ne!(itinerary_request_hash(&request).unwrap(), bare);
         assert_eq!(
@@ -1334,7 +1311,7 @@ mod tests {
         );
         headers.insert("idempotency-key", HeaderValue::from_static("   "));
         assert!(idempotency_key(&headers).is_err());
-        let long = "k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1);
+        let long = "k".repeat(idempotency::MAX_KEY_LENGTH + 1);
         headers.insert("idempotency-key", HeaderValue::from_str(&long).unwrap());
         assert!(idempotency_key(&headers).is_err());
     }

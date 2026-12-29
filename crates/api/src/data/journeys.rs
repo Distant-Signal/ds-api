@@ -548,6 +548,19 @@ pub enum AddLegOutcome<T> {
     Added(T),
 }
 
+/// Commits a leg added on `tx`, or rolls back the attempt.
+pub async fn end_add<T>(
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    added: AddLegOutcome<T>,
+) -> anyhow::Result<AddLegOutcome<T>> {
+    if matches!(added, AddLegOutcome::Added(_)) {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(added)
+}
+
 impl<T> AddLegOutcome<T> {
     /// `Some` only for [`AddLegOutcome::Added`].
     pub fn into_added(self) -> Option<T> {
@@ -602,11 +615,25 @@ pub async fn create_journey_with_pin_leg(
     // (`journey_templates.rs`) already established this pattern for its own
     // multi-statement write -- same `pool.begin()`/`tx.commit()` shape here.
     let mut tx = pool.begin().await?;
+    let created = create_journey_with_pin_leg_on(&mut tx, user_id, custom_name, pin).await?;
+    tx.commit().await?;
+    Ok(created)
+}
+
+/// [`create_journey_with_pin_leg`] on the caller's transaction, which must
+/// have written nothing but an `Idempotency-Key` yet (the quota locks come
+/// first). So are the other `create_journey_with_*_on`.
+pub async fn create_journey_with_pin_leg_on(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    custom_name: Option<&str>,
+    pin: &common::TrackPinRequest,
+) -> anyhow::Result<(i64, i64, i64)> {
     // The journey and pin caps, counted under the user's quota locks so
     // concurrent creates cannot all pass them (crate::data::quota).
-    crate::data::quota::lock_user(&mut tx, user_id, true, true).await?;
-    crate::data::quota::ensure_journey_room(&mut tx, user_id).await?;
-    crate::data::quota::ensure_future_pin_room(&mut tx, user_id).await?;
+    crate::data::quota::lock_user(&mut *tx, user_id, true, true).await?;
+    crate::data::quota::ensure_journey_room(&mut *tx, user_id).await?;
+    crate::data::quota::ensure_future_pin_room(&mut *tx, user_id).await?;
     let journey_id = insert_journey(&mut *tx, user_id, custom_name).await?;
     let tracking_id = crate::data::train_tracking::create_pin(&mut *tx, pin, user_id).await?;
     let leg_id = insert_leg(
@@ -625,8 +652,7 @@ pub async fn create_journey_with_pin_leg(
         false,
     )
     .await?;
-    crate::data::journey_revisions::record_plan_change(&mut tx, journey_id, Utc::now()).await?;
-    tx.commit().await?;
+    crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok((journey_id, leg_id, tracking_id))
 }
 
@@ -708,13 +734,7 @@ pub async fn create_journey_with_known_train_call(
     // via `/Train/{trackingId}`/`GET /Train/mine`, but never linked from
     // any journey). Wrapping the whole sequence rolls that back as well.
     let mut tx = pool.begin().await?;
-    // The journey and pin caps, counted under the user's quota locks so
-    // concurrent creates cannot all pass them (crate::data::quota); a train the user
-    // already tracks reuses its subscription and adds no pin.
-    crate::data::quota::lock_user(&mut tx, user_id, true, true).await?;
-    crate::data::quota::ensure_journey_room(&mut tx, user_id).await?;
-    crate::data::quota::ensure_pin_room_for_train(&mut tx, user_id, trains_id).await?;
-    let created = insert_known_train_journey(
+    let created = create_journey_with_known_train_call_on(
         &mut tx,
         user_id,
         custom_name,
@@ -726,6 +746,35 @@ pub async fn create_journey_with_known_train_call(
     .await?;
     tx.commit().await?;
     Ok(created)
+}
+
+/// [`create_journey_with_known_train_call`] on the caller's transaction
+/// (see [`create_journey_with_pin_leg_on`]).
+pub async fn create_journey_with_known_train_call_on(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    custom_name: Option<&str>,
+    trains_id: i64,
+    service_date: NaiveDate,
+    ends: (Option<&str>, Option<&str>),
+    booked: BookedCall,
+) -> anyhow::Result<(i64, i64, i64)> {
+    // The journey and pin caps, counted under the user's quota locks so
+    // concurrent creates cannot all pass them (crate::data::quota); a train the user
+    // already tracks reuses its subscription and adds no pin.
+    crate::data::quota::lock_user(&mut *tx, user_id, true, true).await?;
+    crate::data::quota::ensure_journey_room(&mut *tx, user_id).await?;
+    crate::data::quota::ensure_pin_room_for_train(&mut *tx, user_id, trains_id).await?;
+    insert_known_train_journey(
+        tx,
+        user_id,
+        custom_name,
+        trains_id,
+        service_date,
+        ends,
+        booked,
+    )
+    .await
 }
 
 /// The body of [`create_journey_with_known_train_leg`] on the caller's
@@ -1110,8 +1159,9 @@ pub async fn add_known_train_leg_to_journey(
     origin_crs_override: Option<&str>,
     destination_crs_override: Option<&str>,
 ) -> anyhow::Result<AddLegOutcome<(i64, i64)>> {
-    add_known_train_leg_to_journey_at(
-        pool,
+    let mut tx = pool.begin().await?;
+    let added = add_known_train_leg_to_journey_at(
+        &mut tx,
         journey_id,
         user_id,
         trains_id,
@@ -1121,18 +1171,20 @@ pub async fn add_known_train_leg_to_journey(
         None,
         BookedCall::default(),
     )
-    .await
+    .await?;
+    end_add(tx, added).await
 }
 
-/// [`add_known_train_leg_to_journey`], placed before `before_leg_id` when
-/// given (see [`owned_leg_order_at`]), else at the end, storing the calls
-/// picked (`booked`, checked by `booked_call::check`).
+/// [`add_known_train_leg_to_journey`] on the caller's transaction (to be
+/// committed only when the leg was `Added`), placed before `before_leg_id`
+/// when given (see [`owned_leg_order_at`]), else at the end, storing the
+/// calls picked (`booked`, checked by `booked_call::check`).
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input from the single caller; a struct would only wrap them"
 )]
 pub async fn add_known_train_leg_to_journey_at(
-    pool: &PgPool,
+    tx: &mut sqlx::PgConnection,
     journey_id: i64,
     user_id: &str,
     trains_id: i64,
@@ -1142,18 +1194,17 @@ pub async fn add_known_train_leg_to_journey_at(
     before_leg_id: Option<i64>,
     booked: BookedCall,
 ) -> anyhow::Result<AddLegOutcome<(i64, i64)>> {
-    let mut tx = pool.begin().await?;
     // The pin cap, counted under the user's quota lock, which comes before
     // the journey's row lock (crate::data::quota).
-    crate::data::quota::lock_user(&mut tx, user_id, false, true).await?;
+    crate::data::quota::lock_user(&mut *tx, user_id, false, true).await?;
     let next_leg_order =
-        match owned_leg_order_at(&mut tx, journey_id, user_id, before_leg_id).await? {
+        match owned_leg_order_at(&mut *tx, journey_id, user_id, before_leg_id).await? {
             AddLegOutcome::Added(next) => next,
             AddLegOutcome::NotFound => return Ok(AddLegOutcome::NotFound),
             AddLegOutcome::AtCap => return Ok(AddLegOutcome::AtCap),
             AddLegOutcome::NoSuchLeg => return Ok(AddLegOutcome::NoSuchLeg),
         };
-    crate::data::quota::ensure_pin_room_for_train(&mut tx, user_id, trains_id).await?;
+    crate::data::quota::ensure_pin_room_for_train(&mut *tx, user_id, trains_id).await?;
     // 2026-09 Signal Box Audit Low finding: `create_subscription_for_train`
     // used to run as its own bare statement against `pool`, committed
     // immediately, BEFORE the `insert_leg` call below that actually
@@ -1176,7 +1227,7 @@ pub async fn add_known_train_leg_to_journey_at(
     let tracking_id =
         crate::data::train_tracking::create_subscription_for_train(&mut *tx, trains_id, user_id)
             .await?;
-    let (pin_origin_crs, pin_destination_crs) = subscription_route(&mut tx, tracking_id).await?;
+    let (pin_origin_crs, pin_destination_crs) = subscription_route(&mut *tx, tracking_id).await?;
     let origin_crs = origin_crs_override.map(str::to_string).or(pin_origin_crs);
     let destination_crs = destination_crs_override
         .map(str::to_string)
@@ -1197,9 +1248,8 @@ pub async fn add_known_train_leg_to_journey_at(
         false,
     )
     .await?;
-    set_booked_call(&mut tx, leg_id, booked).await?;
-    crate::data::journey_revisions::record_plan_change(&mut tx, journey_id, Utc::now()).await?;
-    tx.commit().await?;
+    set_booked_call(&mut *tx, leg_id, booked).await?;
+    crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok(AddLegOutcome::Added((leg_id, tracking_id)))
 }
 
@@ -1423,8 +1473,39 @@ pub async fn create_journey_with_window_leg(
     // the full reasoning (a mid-sequence failure used to leave a zero-leg
     // `journeys` row behind).
     let mut tx = pool.begin().await?;
-    crate::data::quota::lock_user(&mut tx, user_id, true, false).await?;
-    crate::data::quota::ensure_journey_room(&mut tx, user_id).await?;
+    let created = create_journey_with_window_leg_on(
+        &mut tx,
+        user_id,
+        custom_name,
+        origin_crs,
+        destination_crs,
+        service_date,
+        depart_window,
+        arrive_window,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(created)
+}
+
+/// [`create_journey_with_window_leg`] on the caller's transaction (see
+/// [`create_journey_with_pin_leg_on`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input from the single caller; a struct would only wrap them"
+)]
+pub async fn create_journey_with_window_leg_on(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    custom_name: Option<&str>,
+    origin_crs: &str,
+    destination_crs: &str,
+    service_date: NaiveDate,
+    depart_window: TimeWindow,
+    arrive_window: TimeWindow,
+) -> anyhow::Result<(i64, i64)> {
+    crate::data::quota::lock_user(&mut *tx, user_id, true, false).await?;
+    crate::data::quota::ensure_journey_room(&mut *tx, user_id).await?;
     let journey_id = insert_journey(&mut *tx, user_id, custom_name).await?;
     let leg_id = insert_leg(
         &mut *tx,
@@ -1444,8 +1525,7 @@ pub async fn create_journey_with_window_leg(
         true,
     )
     .await?;
-    crate::data::journey_revisions::record_plan_change(&mut tx, journey_id, Utc::now()).await?;
-    tx.commit().await?;
+    crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok((journey_id, leg_id))
 }
 
@@ -1477,8 +1557,9 @@ pub async fn add_window_leg_to_journey(
     depart_window: TimeWindow,
     arrive_window: TimeWindow,
 ) -> anyhow::Result<AddLegOutcome<i64>> {
-    add_window_leg_to_journey_at(
-        pool,
+    let mut tx = pool.begin().await?;
+    let added = add_window_leg_to_journey_at(
+        &mut tx,
         journey_id,
         user_id,
         origin_crs,
@@ -1489,17 +1570,19 @@ pub async fn add_window_leg_to_journey(
         None,
         None,
     )
-    .await
+    .await?;
+    end_add(tx, added).await
 }
 
-/// [`add_window_leg_to_journey`], placed before `before_leg_id` when given,
-/// with its search's `filters` (already checked by the route) when any.
+/// [`add_window_leg_to_journey`] on the caller's transaction (to be
+/// committed only when the leg was `Added`), placed before `before_leg_id`
+/// when given, with its search's `filters` (already checked by the route) when any.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input from the single caller; a struct would only wrap them"
 )]
 pub async fn add_window_leg_to_journey_at(
-    pool: &PgPool,
+    tx: &mut sqlx::PgConnection,
     journey_id: i64,
     user_id: &str,
     origin_crs: &str,
@@ -1510,9 +1593,8 @@ pub async fn add_window_leg_to_journey_at(
     before_leg_id: Option<i64>,
     filters: Option<&LegSearchFilters>,
 ) -> anyhow::Result<AddLegOutcome<i64>> {
-    let mut tx = pool.begin().await?;
     let next_leg_order =
-        match owned_leg_order_at(&mut tx, journey_id, user_id, before_leg_id).await? {
+        match owned_leg_order_at(&mut *tx, journey_id, user_id, before_leg_id).await? {
             AddLegOutcome::Added(next) => next,
             AddLegOutcome::NotFound => return Ok(AddLegOutcome::NotFound),
             AddLegOutcome::AtCap => return Ok(AddLegOutcome::AtCap),
@@ -1541,8 +1623,7 @@ pub async fn add_window_leg_to_journey_at(
             .execute(&mut *tx)
             .await?;
     }
-    crate::data::journey_revisions::record_plan_change(&mut tx, journey_id, Utc::now()).await?;
-    tx.commit().await?;
+    crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok(AddLegOutcome::Added(leg_id))
 }
 
@@ -2359,12 +2440,24 @@ pub async fn create_journey_with_untracked_leg(
     leg: &UntrackedLeg,
 ) -> anyhow::Result<(i64, i64)> {
     let mut tx = pool.begin().await?;
-    crate::data::quota::lock_user(&mut tx, user_id, true, false).await?;
-    crate::data::quota::ensure_journey_room(&mut tx, user_id).await?;
+    let created = create_journey_with_untracked_leg_on(&mut tx, user_id, custom_name, leg).await?;
+    tx.commit().await?;
+    Ok(created)
+}
+
+/// [`create_journey_with_untracked_leg`] on the caller's transaction (see
+/// [`create_journey_with_pin_leg_on`]).
+pub async fn create_journey_with_untracked_leg_on(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    custom_name: Option<&str>,
+    leg: &UntrackedLeg,
+) -> anyhow::Result<(i64, i64)> {
+    crate::data::quota::lock_user(&mut *tx, user_id, true, false).await?;
+    crate::data::quota::ensure_journey_room(&mut *tx, user_id).await?;
     let journey_id = insert_journey(&mut *tx, user_id, custom_name).await?;
     let leg_id = insert_untracked_leg(&mut *tx, journey_id, 1, leg).await?;
-    crate::data::journey_revisions::record_plan_change(&mut tx, journey_id, Utc::now()).await?;
-    tx.commit().await?;
+    crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok((journey_id, leg_id))
 }
 
@@ -2377,29 +2470,30 @@ pub async fn add_untracked_leg_to_journey(
     user_id: &str,
     leg: &UntrackedLeg,
 ) -> anyhow::Result<AddLegOutcome<i64>> {
-    add_untracked_leg_to_journey_at(pool, journey_id, user_id, leg, None).await
+    let mut tx = pool.begin().await?;
+    let added = add_untracked_leg_to_journey_at(&mut tx, journey_id, user_id, leg, None).await?;
+    end_add(tx, added).await
 }
 
-/// [`add_untracked_leg_to_journey`], placed before `before_leg_id` when
-/// given.
+/// [`add_untracked_leg_to_journey`] on the caller's transaction (to be
+/// committed only when the leg was `Added`), placed before `before_leg_id`
+/// when given.
 pub async fn add_untracked_leg_to_journey_at(
-    pool: &PgPool,
+    tx: &mut sqlx::PgConnection,
     journey_id: i64,
     user_id: &str,
     leg: &UntrackedLeg,
     before_leg_id: Option<i64>,
 ) -> anyhow::Result<AddLegOutcome<i64>> {
-    let mut tx = pool.begin().await?;
     let next_leg_order =
-        match owned_leg_order_at(&mut tx, journey_id, user_id, before_leg_id).await? {
+        match owned_leg_order_at(&mut *tx, journey_id, user_id, before_leg_id).await? {
             AddLegOutcome::Added(next) => next,
             AddLegOutcome::NotFound => return Ok(AddLegOutcome::NotFound),
             AddLegOutcome::AtCap => return Ok(AddLegOutcome::AtCap),
             AddLegOutcome::NoSuchLeg => return Ok(AddLegOutcome::NoSuchLeg),
         };
     let leg_id = insert_untracked_leg(&mut *tx, journey_id, next_leg_order, leg).await?;
-    crate::data::journey_revisions::record_plan_change(&mut tx, journey_id, Utc::now()).await?;
-    tx.commit().await?;
+    crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok(AddLegOutcome::Added(leg_id))
 }
 

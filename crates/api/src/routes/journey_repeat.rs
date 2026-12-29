@@ -20,7 +20,7 @@
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDate, NaiveTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -496,21 +496,66 @@ fn started() -> RouteError {
 /// (`ReplaceResponse`). A day the regular plan sweep planned is no longer
 /// that day: its plan is cleared, and the new legs are the owner's pick,
 /// which the sweep never replaces.
+///
+/// A ride that isn't in the timetable now is saved without its link, as
+/// `POST /Journeys/itinerary` does, and named in `timetableNotSaved`.
+///
+/// Takes an `Idempotency-Key`, as `.../replace` does. A move sent twice
+/// without one ends with the same legs, but writes over what was changed
+/// in between, and after a break is a second revision whose Undo goes back
+/// to the first move.
 async fn post_move(
     State(app): State<App>,
     user: AuthenticatedUser,
     JourneyId(journey_id): JourneyId,
+    headers: HeaderMap,
     Json(body): Json<MoveBody>,
 ) -> Response {
-    crate::routes::journey_replan::render(move_journey(&app, &user.id, journey_id, body).await)
+    crate::routes::journey_replan::render(
+        move_journey(&app, &user.id, journey_id, &headers, body).await,
+    )
+}
+
+/// Whether one of the journey's legs has left, at `now`. A 404 when the
+/// journey was deleted since its owner was checked.
+async fn has_started(app: &App, journey_id: i64, now: DateTime<Utc>) -> Result<bool, RouteError> {
+    let started_sql = format!(
+        "SELECT {} FROM journeys j WHERE j.id = $1",
+        regular_journeys::occurrence_started_sql("j", "$2", "$3")
+    );
+    let started: Option<(bool,)> = sqlx::query_as(&started_sql)
+        .bind(journey_id)
+        .bind(now)
+        .bind(journey_repeat::london_clock(now).0)
+        .fetch_optional(&app.database)
+        .await
+        .map_err(|err| internal("read journey")(err.into()))?;
+    let (started,) = started.ok_or_else(not_found)?;
+    Ok(started)
 }
 
 async fn move_journey(
     app: &App,
     user_id: &str,
     journey_id: i64,
+    headers: &HeaderMap,
     body: MoveBody,
 ) -> Result<Response, RouteError> {
+    let idempotency =
+        crate::routes::journey_replan::idempotency(headers, &("move", journey_id, &body))?;
+    let idempotency = idempotency
+        .as_ref()
+        .map(|(key, hash)| (key.as_str(), hash.as_str()));
+    require_owner(app, journey_id, user_id).await?;
+    // Before the other checks: a retry gets the first answer even when the
+    // journey has started since. `replace` claims the key and decides.
+    if let Some((key, hash)) = idempotency
+        && let Some(answer) = journey_replace::replay(&app.database, user_id, key, hash)
+            .await
+            .map_err(internal("replay move"))?
+    {
+        return Ok(Json(answer).into_response());
+    }
     if body.legs.is_empty()
         || i64::try_from(body.legs.len()).unwrap_or(i64::MAX) > journeys::MAX_LEGS_PER_JOURNEY
     {
@@ -528,31 +573,20 @@ async fn move_journey(
     for leg in &body.legs {
         valid.push(crate::routes::journey_itinerary::validate_leg(leg, today)?);
     }
-    require_owner(app, journey_id, user_id).await?;
     let now = now_utc();
-    let started_sql = format!(
-        "SELECT {} FROM journeys j WHERE j.id = $1",
-        regular_journeys::occurrence_started_sql("j", "$2", "$3")
-    );
-    let (has_started,): (bool,) = sqlx::query_as(&started_sql)
-        .bind(journey_id)
-        .bind(now)
-        .bind(journey_repeat::london_clock(now).0)
-        .fetch_one(&app.database)
-        .await
-        .map_err(|err| internal("read journey")(err.into()))?;
-    if has_started {
+    if has_started(app, journey_id, now).await? {
         return Err(started());
     }
     crate::routes::journey_itinerary::check_legs_call(app, &mut valid).await?;
-    let resolved = crate::routes::journey_itinerary::resolve_legs(app, &valid).await?;
-    let leg_ids: Vec<(i64,)> =
-        sqlx::query_as("SELECT id FROM journey_legs WHERE journey_id = $1 ORDER BY leg_order")
+    let (resolved, not_saved) =
+        crate::routes::journey_itinerary::resolve_legs_or_leave_out(app, &valid).await?;
+    let leg_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM journey_legs WHERE journey_id = $1 ORDER BY leg_order")
             .bind(journey_id)
             .fetch_all(&app.database)
             .await
             .map_err(|err| internal("read journey legs")(err.into()))?;
-    let (Some((first,)), Some((last,))) = (leg_ids.first(), leg_ids.last()) else {
+    let (Some(first), Some(last)) = (leg_ids.first(), leg_ids.last()) else {
         return Err(not_found());
     };
     let open = journey_breaks::open_break(&app.database, journey_id)
@@ -579,9 +613,13 @@ async fn move_journey(
             meta,
             trigger_fate: "not_used",
             now,
-            idempotency: None,
+            idempotency,
             freeze: journey_replace::Freeze::Arrived,
             regular: None,
+            moved: Some(journey_replace::Move {
+                read_leg_ids: &leg_ids,
+                not_saved: &not_saved,
+            }),
         },
     )
     .await
@@ -591,15 +629,6 @@ async fn move_journey(
             return Err(started());
         }
         journey_replace::Replaced::Done { .. } => {
-            sqlx::query(
-                "UPDATE journeys SET regular_plan = NULL, regular_plan_status = NULL, \
-                        regular_plan_marker = NULL, regular_planned_at = NULL \
-                 WHERE id = $1 AND regular_plan_status IS NOT NULL",
-            )
-            .bind(journey_id)
-            .execute(&app.database)
-            .await
-            .map_err(|err| internal("clear regular plan")(err.into()))?;
             metrics::counter!(ds_runtime::metrics::metric_name("api_journey_moved_total"))
                 .increment(1);
         }

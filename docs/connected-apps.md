@@ -220,13 +220,15 @@ app gets the same message as plain text.
 |---|---|---|
 | 400 | `idempotency_key_required` | No, or a malformed, `Idempotency-Key` |
 | 400 | `invalid_itinerary` | Bad JSON, 0 or more than 20 legs, no train, Tube, DLR or tram leg, a bad UID, CRS code or name, a date past the tracking horizon, the journey or tracked-train cap |
-| 409 | `idempotency_conflict` | The key was used for a different body |
+| 401 | `invalid_token` | The user's account was deleted while the save ran. Nothing was saved, and a retry won't work either. No `reason`, as for any later request |
+| 409 | `idempotency_conflict` | The key was used for a different body, and the journey it saved is still there. Once that journey is deleted the key is unused again, so a retry saves a new one |
 | 422 | `train_does_not_call_at_origin` | The train doesn't stop at `originCrs` on that date (a pass is not a stop) |
 | 422 | `train_does_not_call_at_destination` | The train doesn't stop at `destinationCrs` on that date |
 | 422 | `destination_before_origin` | It stops at both, but reaches `destinationCrs` first |
 | 422 | `boarding_not_allowed` | `originCrs` is set-down only for this train, or its terminus |
 | 422 | `alighting_not_allowed` | `destinationCrs` is pick-up only for this train (a sleeper's `U` stops) |
 | 429 | `daily_limit`, `rate_limited` | With `Retry-After` |
+| 503 | `service_unavailable` | With `Retry-After` and `retryable: true`: the database is away, or another request held the same key or journey for about two seconds. Send it again with the same key |
 
 The 422 checks run only on train legs with `originCrs` or `destinationCrs` and
 only when the timetable has the train (`schedule_calling_points_full` for

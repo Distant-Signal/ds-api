@@ -3,6 +3,63 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: a save sent again is safe (DS-1204, DS-1207)
+
+For a client that didn't get the answer to a save and sends it again. All
+additive: a request without an `Idempotency-Key` works as before.
+
+- **More routes take an `Idempotency-Key`**: `POST /Journeys`, `POST
+  /Journeys/{id}/legs`, `POST /JourneyTemplates` and `POST /Journeys/{id}/move`,
+  with the rules of `POST /Journeys/itinerary`. It is optional, 1 to 200 visible
+  ASCII characters, the user's own across every route, and kept for 24 hours. The
+  same request again gets the first answer and makes nothing more. When the first
+  is still running, the second waits for it and gets its answer. The same key with
+  another body, or on another route, is a `409` (a sentence, as these routes'
+  errors are). A refused request leaves its key unused.
+- "The same body" on the first three routes means the same JSON. The order of the
+  fields doesn't matter, but a field left out is not the same as one sent as
+  `null`. For `POST /Journeys/{id}/legs` the journey and `before` count too.
+- **A retry after a delete saves the journey again.** A key whose journey was
+  deleted is unused again. `POST /Journeys/itinerary` answered a retry with the id
+  of a journey that no longer existed. It now saves a new one, for a delegated
+  client too, with this body or another. The same goes for `POST /Journeys`, for a
+  regular journey, and for a leg that was deleted or replaced (`POST
+  /Journeys/{id}/legs`). So drop a key once its answer has arrived, and don't send
+  it again after the user deletes what it saved. A new save counts towards the
+  caps like any other. A move or a leg for a journey that was deleted is a `404`.
+- **A regular journey with a return** is never made twice by a retry, and the
+  answer never names a half that is gone. When only the return was deleted, the
+  answer has the outbound one, with `returnTemplateId` and
+  `returnTemplatePublicId` `null`, and the return is not made again. When only the
+  outbound one was deleted, it alone is made again. It is linked to the return
+  that is still there when that has no other pair by now and still runs the other
+  way on the same days, dates and bank holidays. When it differs, or is paused,
+  the two are not linked, and changing one leaves the other as it is. The answer
+  names the return either way. The key with another body is a `409` while either is
+  there.
+- **`503` when the wait is too long.** A request with a key waits about two
+  seconds for another one that holds the same key or journey. After that it is the
+  usual `503`, with `"error": "service_unavailable"`, `"retryable": true` and
+  `Retry-After`. This request saved nothing, but the one it waited for may have, so
+  send it again with the same key. It applies to `POST /Journeys/itinerary` and
+  the replan routes too, which waited without such a limit.
+- A request with a key whose account is deleted while it runs is a `401`, or a
+  `404` for a move or a replan, not a `500`.
+- **A move keeps a ride the timetable doesn't have.** `POST /Journeys/{id}/move`
+  answered `400` for a Tube, DLR or tram leg whose `transitNetwork`,
+  `transitLineId` or stop ids are well formed but not in our data. It now saves
+  the leg without its timetable, by the same rules as `POST
+  /Journeys/itinerary` (below), and its answer has `timetableNotSaved`: a list of
+  `{legPublicId, reason}`, with the reasons given there. It is absent when there
+  are none. `POST /Journeys/{id}/legs/{legId}/replace` still refuses such a ride.
+- A retried move without a key still works, but it writes over anything changed
+  since the first one, and once a journey has had a break it adds a second
+  revision, whose Undo goes back to the first move. After the new plan has started
+  it is a `409`. With a key, none of that happens.
+- Of two different moves of a journey at once, the second is a `409` ("This
+  journey's plan changed; reload the journey."), as the plan it would replace is
+  no longer there. It was often a `404`.
+
 ## 2026-12-29: repeat and move a journey with a Tube, DLR or tram ride (DS-1195)
 
 `GET /Journeys/{id}/repeat` now plans a journey that has a train and a ride
@@ -74,7 +131,7 @@ the same answer.
   be sent again with a corrected body.
 - `POST /Journeys`, `POST /Journeys/{id}/legs`, `POST
   /Journeys/{id}/legs/{legId}/replace` and `POST /Journeys/{id}/move` still
-  answer `400` for such a ride or stop.
+  answer `400` for such a ride or stop (a move no longer does, see above).
 - The calendar event of a journey with no train ends when its last leg does.
   Before, it had an end only with a single leg.
 

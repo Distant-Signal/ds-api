@@ -3018,6 +3018,12 @@ notices: Array<TransitLegNotice>,
  */
 liveArrivals?: LiveArrivalsFilter, };
 
+/**
+ * A leg a move saved without its timetable link, as `POST
+ * /Journeys/itinerary` says it in a leg's `timetableNotSaved`.
+ */
+export type LegWithoutTimetable = { legPublicId: string, reason: TimetableNotSaved, };
+
 export type LineCatalogueStation = { crs: string, name: string | null, role: string, };
 
 /**
@@ -4429,7 +4435,8 @@ export type ReplaceRequest = { cause: AlternativesCause, legs: Array<ItineraryLe
 
 /**
  * What a replacement answers (`POST .../replan/accept`, `.../replace`,
- * `.../revert`), and what an `Idempotency-Key` replays.
+ * `.../revert`, `POST /Journeys/{id}/move`), and what an `Idempotency-Key`
+ * replays.
  */
 export type ReplaceResponse = { journeyId: number, journeyPublicId: string, 
 /**
@@ -4440,7 +4447,13 @@ revisionNo: number, newLegIds: Array<number>, newLegPublicIds: Array<string>,
  * The revision an Undo goes back to; `None` when the change refreshed
  * the booked plan (nothing to undo to).
  */
-undoRevisionNo: number | null, };
+undoRevisionNo: number | null, 
+/**
+ * The new legs whose Tube, DLR or tram ride was saved without its
+ * timetable, as the timetable doesn't have it now. Absent when there
+ * are none; only a move has it (additive, 2026-12-29).
+ */
+timetableNotSaved?: Array<LegWithoutTimetable>, };
 
 /**
  * One ranked alternative.

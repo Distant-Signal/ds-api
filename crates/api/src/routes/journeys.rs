@@ -18,6 +18,7 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use common::TimeWindow;
 use serde::{Deserialize, Serialize};
@@ -26,10 +27,12 @@ use crate::app::{App, Router};
 use crate::auth::AuthenticatedUser;
 use crate::auth::delegated::{DelegatedOrSessionUser, DeleteScope, ReadScope};
 use crate::data::booked_call::{self, BookedCall};
+use crate::data::public_id::LegRef;
 use crate::data::{
     journey_feasibility, journey_follows, journeys, leg_validation, schedule_matching,
     train_tracking, unlisted_links,
 };
+use crate::routes::idempotency::{self, Begun, Keyed, KeyedJson};
 use crate::routes::journey_itinerary::RouteError;
 use crate::routes::journey_ref::{JourneyId, LegId};
 
@@ -360,6 +363,14 @@ pub(crate) struct CreateJourneyRequest {
     #[serde(default)]
     custom_name: Option<String>,
     leg: CreateJourneyLegRequest,
+}
+
+impl Keyed for CreateJourneyRequest {
+    const ROUTE: &'static str = "journey";
+}
+
+impl Keyed for AddJourneyLegRequest {
+    const ROUTE: &'static str = "leg";
 }
 
 /// Two of `CreateJourneyLegRequest`'s three shapes (no `Pin` -- spec §3's
@@ -911,6 +922,68 @@ pub(crate) struct CreateJourneyResponse {
     resolution_status: Option<&'static str>,
 }
 
+impl CreateJourneyResponse {
+    /// The answer for the journey, first leg and tracked train just made on
+    /// `conn`'s transaction, its opaque ids read there too.
+    async fn read(
+        conn: &mut sqlx::PgConnection,
+        (journey_id, leg_id, tracking_id): (i64, i64, Option<i64>),
+        resolution_status: Option<&'static str>,
+    ) -> Result<Self, (StatusCode, String)> {
+        use crate::data::public_id::{Journey, Leg, Tracking, public_id};
+        let failed = internal_error("read the new journey's public ids");
+        let tracking_public_id = match tracking_id {
+            Some(id) => Some(
+                public_id::<Tracking, _>(&mut *conn, id)
+                    .await
+                    .map_err(&failed)?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            journey_id,
+            journey_public_id: public_id::<Journey, _>(&mut *conn, journey_id)
+                .await
+                .map_err(&failed)?,
+            leg_id,
+            leg_public_id: public_id::<Leg, _>(&mut *conn, leg_id)
+                .await
+                .map_err(&failed)?,
+            tracking_id,
+            tracking_public_id,
+            resolution_status,
+        })
+    }
+}
+
+impl AddLegResponse {
+    /// The answer for the leg and tracked train just added on `conn`'s
+    /// transaction, their opaque ids read there too.
+    async fn read(
+        conn: &mut sqlx::PgConnection,
+        leg_id: i64,
+        tracking_id: Option<i64>,
+    ) -> Result<Self, (StatusCode, String)> {
+        use crate::data::public_id::{Leg, Tracking, public_id};
+        let failed = internal_error("read the new leg's public ids");
+        Ok(Self {
+            leg_id,
+            leg_public_id: public_id::<Leg, _>(&mut *conn, leg_id)
+                .await
+                .map_err(&failed)?,
+            tracking_id,
+            tracking_public_id: match tracking_id {
+                Some(id) => Some(
+                    public_id::<Tracking, _>(&mut *conn, id)
+                        .await
+                        .map_err(&failed)?,
+                ),
+                None => None,
+            },
+        })
+    }
+}
+
 /// 400 once `user_id` has [`journeys::MAX_JOURNEYS_PER_USER`] hand-made
 /// journeys. Every route that makes a journey checks it: `POST /Journeys`
 /// and, since a train tracked on its own is a journey (DS-124), the two
@@ -938,8 +1011,13 @@ pub(crate) async fn enforce_journey_cap(
 async fn post_journey(
     State(app): State<App>,
     user: AuthenticatedUser,
-    Json(body): Json<CreateJourneyRequest>,
-) -> Result<Json<CreateJourneyResponse>, (StatusCode, String)> {
+    KeyedJson { body, key }: KeyedJson<CreateJourneyRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    let key = key.as_ref();
+    // A retry gets its first answer before anything else is checked.
+    if let Some(answer) = idempotency::earlier_answer(&app.database, &user.id, key).await? {
+        return Ok(answer);
+    }
     // 2026-09 Signal Box Audit Low finding: `body.custom_name` used to be
     // passed straight through to `create_journey_with_*` (`as_deref()`,
     // unvalidated) -- unlike every other custom-name write path in this
@@ -996,14 +1074,25 @@ async fn post_journey(
                 .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
             crate::routes::train::enforce_pin_cap(&app, &user.id).await?;
 
-            let (journey_id, leg_id, tracking_id) = journeys::create_journey_with_pin_leg(
-                &app.database,
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
+            let (journey_id, leg_id, tracking_id) = journeys::create_journey_with_pin_leg_on(
+                &mut tx,
                 &user.id,
                 custom_name.as_deref(),
                 &pin,
             )
             .await
             .map_err(internal_error("create journey (pin leg)"))?;
+            let mut answer = CreateJourneyResponse::read(
+                &mut tx,
+                (journey_id, leg_id, Some(tracking_id)),
+                Some("pending"),
+            )
+            .await?;
+            idempotency::commit(tx, &user.id, key, &answer).await?;
 
             // Same best-effort synchronous match attempts
             // `routes::train::post_track` already makes for the exact same
@@ -1075,15 +1164,18 @@ async fn post_journey(
                 tracing::warn!(error = ?err, tracking_id, "backlog match attempt failed; leg remains pending");
             }
 
-            Ok(Json(CreateJourneyResponse {
-                journey_id,
-                journey_public_id: journey_public_id(&app, journey_id).await?,
-                leg_id,
-                leg_public_id: leg_public_id(&app, leg_id).await?,
-                tracking_id: Some(tracking_id),
-                tracking_public_id: Some(tracking_public_id(&app, tracking_id).await?),
-                resolution_status: Some(resolution_status),
-            }))
+            if resolution_status != "pending" {
+                idempotency::keep_resolution_status(
+                    &app.database,
+                    &user.id,
+                    key,
+                    journey_id,
+                    resolution_status,
+                )
+                .await;
+            }
+            answer.resolution_status = Some(resolution_status);
+            Ok(Json(answer).into_response())
         }
         CreateJourneyLegRequest::KnownTrain {
             train_uid,
@@ -1156,17 +1248,26 @@ async fn post_journey(
             let destination_override = destination_crs
                 .as_deref()
                 .map(|s| s.trim().to_ascii_uppercase());
-            let (journey_id, leg_id, tracking_id) = journeys::create_journey_with_known_train_call(
-                &app.database,
-                &user.id,
-                custom_name.as_deref(),
-                trains_id,
-                service_date,
-                (origin_override.as_deref(), destination_override.as_deref()),
-                booked,
-            )
-            .await
-            .map_err(internal_error("create journey (known-train leg)"))?;
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
+            let (journey_id, leg_id, tracking_id) =
+                journeys::create_journey_with_known_train_call_on(
+                    &mut tx,
+                    &user.id,
+                    custom_name.as_deref(),
+                    trains_id,
+                    service_date,
+                    (origin_override.as_deref(), destination_override.as_deref()),
+                    booked,
+                )
+                .await
+                .map_err(internal_error("create journey (known-train leg)"))?;
+            let answer =
+                CreateJourneyResponse::read(&mut tx, (journey_id, leg_id, Some(tracking_id)), None)
+                    .await?;
+            idempotency::commit(tx, &user.id, key, &answer).await?;
 
             // Same best-effort enrichment `routes::train::post_track_by_uid`
             // already makes for the exact same `create_subscription_for_train`
@@ -1180,15 +1281,7 @@ async fn post_journey(
             )
             .await;
 
-            Ok(Json(CreateJourneyResponse {
-                journey_id,
-                journey_public_id: journey_public_id(&app, journey_id).await?,
-                leg_id,
-                leg_public_id: leg_public_id(&app, leg_id).await?,
-                tracking_id: Some(tracking_id),
-                tracking_public_id: Some(tracking_public_id(&app, tracking_id).await?),
-                resolution_status: None,
-            }))
+            Ok(Json(answer).into_response())
         }
         CreateJourneyLegRequest::Window {
             origin_crs,
@@ -1209,8 +1302,12 @@ async fn post_journey(
             crate::routes::train::enforce_tracking_horizon(service_date)?;
             crate::routes::train::enforce_pin_cap(&app, &user.id).await?;
 
-            let (journey_id, leg_id) = journeys::create_journey_with_window_leg(
-                &app.database,
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
+            let (journey_id, leg_id) = journeys::create_journey_with_window_leg_on(
+                &mut tx,
                 &user.id,
                 custom_name.as_deref(),
                 &origin_crs.trim().to_ascii_uppercase(),
@@ -1221,37 +1318,30 @@ async fn post_journey(
             )
             .await
             .map_err(internal_error("create journey (window leg)"))?;
-
-            Ok(Json(CreateJourneyResponse {
-                journey_id,
-                journey_public_id: journey_public_id(&app, journey_id).await?,
-                leg_id,
-                leg_public_id: leg_public_id(&app, leg_id).await?,
-                tracking_id: None,
-                tracking_public_id: None,
-                resolution_status: None,
-            }))
+            let answer =
+                CreateJourneyResponse::read(&mut tx, (journey_id, leg_id, None), None).await?;
+            idempotency::commit(tx, &user.id, key, &answer).await?;
+            Ok(Json(answer).into_response())
         }
         CreateJourneyLegRequest::Untracked(request) => {
             // No tracked-train cap: an untracked leg tracks nothing.
             let leg = request.validate(&app.database).await?;
-            let (journey_id, leg_id) = journeys::create_journey_with_untracked_leg(
-                &app.database,
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
+            let (journey_id, leg_id) = journeys::create_journey_with_untracked_leg_on(
+                &mut tx,
                 &user.id,
                 custom_name.as_deref(),
                 &leg,
             )
             .await
             .map_err(internal_error("create journey (untracked leg)"))?;
-            Ok(Json(CreateJourneyResponse {
-                journey_id,
-                journey_public_id: journey_public_id(&app, journey_id).await?,
-                leg_id,
-                leg_public_id: leg_public_id(&app, leg_id).await?,
-                tracking_id: None,
-                tracking_public_id: None,
-                resolution_status: None,
-            }))
+            let answer =
+                CreateJourneyResponse::read(&mut tx, (journey_id, leg_id, None), None).await?;
+            idempotency::commit(tx, &user.id, key, &answer).await?;
+            Ok(Json(answer).into_response())
         }
     }
 }
@@ -1262,7 +1352,8 @@ async fn post_journey(
 /// as `max(leg_order) + 1` for this journey, never supplied by the caller.
 /// Same 404-never-403 ownership convention as every other route in this
 /// app: "journey doesn't exist" and "journey exists but isn't yours" are
-/// indistinguishable to the caller.
+/// indistinguishable to the caller. With an `Idempotency-Key` it is added
+/// once: the key is bound to the journey and `before` as well as the body.
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per leg mode; long but linear"
@@ -1272,8 +1363,21 @@ async fn post_journey_leg(
     user: AuthenticatedUser,
     JourneyId(journey_id): JourneyId,
     Query(query): Query<AddLegQuery>,
-    Json(request): Json<AddJourneyLegRequest>,
-) -> Result<Json<AddLegResponse>, (StatusCode, String)> {
+    KeyedJson { body, key }: KeyedJson<AddJourneyLegRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    let before_named = query.before.as_ref().map(|before| match before {
+        LegRef::Legacy(id) => id.to_string(),
+        LegRef::Public(id, _) => id.clone(),
+    });
+    let key = match key {
+        Some(key) => Some(key.bound_to(&(journey_id, before_named))?),
+        None => None,
+    };
+    let key = key.as_ref();
+    // A retry gets its first answer before anything else is checked.
+    if let Some(answer) = idempotency::earlier_answer(&app.database, &user.id, key).await? {
+        return Ok(answer);
+    }
     let before = match &query.before {
         Some(before) => Some(
             before
@@ -1283,7 +1387,7 @@ async fn post_journey_leg(
         ),
         None => None,
     };
-    match request {
+    match body {
         AddJourneyLegRequest::KnownTrain {
             train_uid,
             service_date,
@@ -1353,8 +1457,12 @@ async fn post_journey_leg(
             let destination_override = destination_crs
                 .as_deref()
                 .map(|s| s.trim().to_ascii_uppercase());
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
             let added = journeys::add_known_train_leg_to_journey_at(
-                &app.database,
+                &mut tx,
                 journey_id,
                 &user.id,
                 trains_id,
@@ -1366,7 +1474,9 @@ async fn post_journey_leg(
             )
             .await
             .map_err(internal_error("add leg to journey (known-train)"))?;
-            let (leg_id, tracking_id) = added_leg_or_error(added)?;
+            let (mut tx, (leg_id, tracking_id)) = added_or_undone(tx, added).await?;
+            let answer = AddLegResponse::read(&mut tx, leg_id, Some(tracking_id)).await?;
+            idempotency::commit(tx, &user.id, key, &answer).await?;
 
             // Same best-effort enrichment `post_journey`'s own `KnownTrain`
             // arm and `post_leg_train` already make for the exact same
@@ -1380,12 +1490,7 @@ async fn post_journey_leg(
             )
             .await;
 
-            Ok(Json(AddLegResponse {
-                leg_id,
-                leg_public_id: leg_public_id(&app, leg_id).await?,
-                tracking_id: Some(tracking_id),
-                tracking_public_id: Some(tracking_public_id(&app, tracking_id).await?),
-            }))
+            Ok(Json(answer).into_response())
         }
         AddJourneyLegRequest::Window {
             origin_crs,
@@ -1424,8 +1529,12 @@ async fn post_journey_leg(
                 None => None,
             };
 
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
             let added = journeys::add_window_leg_to_journey_at(
-                &app.database,
+                &mut tx,
                 journey_id,
                 &user.id,
                 &origin_crs,
@@ -1438,33 +1547,44 @@ async fn post_journey_leg(
             )
             .await
             .map_err(internal_error("add leg to journey (window)"))?;
-            let leg_id = added_leg_or_error(added)?;
+            let (mut tx, leg_id) = added_or_undone(tx, added).await?;
+            let answer = AddLegResponse::read(&mut tx, leg_id, None).await?;
+            idempotency::commit(tx, &user.id, key, &answer).await?;
 
-            Ok(Json(AddLegResponse {
-                leg_id,
-                leg_public_id: leg_public_id(&app, leg_id).await?,
-                tracking_id: None,
-                tracking_public_id: None,
-            }))
+            Ok(Json(answer).into_response())
         }
         AddJourneyLegRequest::Untracked(request) => {
             let leg = request.validate(&app.database).await?;
+            let mut tx = match idempotency::begin(&app.database, &user.id, key).await? {
+                Begun::Fresh(tx) => tx,
+                Begun::Answered(answer) => return Ok(answer),
+            };
             let added = journeys::add_untracked_leg_to_journey_at(
-                &app.database,
-                journey_id,
-                &user.id,
-                &leg,
-                before,
+                &mut tx, journey_id, &user.id, &leg, before,
             )
             .await
             .map_err(internal_error("add leg to journey (untracked)"))?;
-            let leg_id = added_leg_or_error(added)?;
-            Ok(Json(AddLegResponse {
-                leg_id,
-                leg_public_id: leg_public_id(&app, leg_id).await?,
-                tracking_id: None,
-                tracking_public_id: None,
-            }))
+            let (mut tx, leg_id) = added_or_undone(tx, added).await?;
+            let answer = AddLegResponse::read(&mut tx, leg_id, None).await?;
+            idempotency::commit(tx, &user.id, key, &answer).await?;
+            Ok(Json(answer).into_response())
+        }
+    }
+}
+
+/// The transaction a leg was added on, and the leg; or, the transaction
+/// rolled back, why not.
+async fn added_or_undone<T>(
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    added: journeys::AddLegOutcome<T>,
+) -> Result<(sqlx::Transaction<'_, sqlx::Postgres>, T), (StatusCode, String)> {
+    match added_leg_or_error(added) {
+        Ok(leg) => Ok((tx, leg)),
+        Err(refused) => {
+            tx.rollback()
+                .await
+                .map_err(|err| internal_error("undo adding a leg")(err.into()))?;
+            Err(refused)
         }
     }
 }
@@ -1503,7 +1623,7 @@ fn added_leg_or_error<T>(outcome: journeys::AddLegOutcome<T>) -> Result<T, (Stat
 #[serde(deny_unknown_fields)]
 struct AddLegQuery {
     #[serde(default)]
-    before: Option<crate::data::public_id::LegRef>,
+    before: Option<LegRef>,
 }
 
 /// `PUT /Journeys/{journeyId}/legs/{legId}`: replaces an untracked leg's
@@ -1582,36 +1702,6 @@ async fn check_booked_call(
         .map_err(|refused| (StatusCode::UNPROCESSABLE_ENTITY, refused.message))
 }
 
-/// A journey's opaque id for a response (DS-534).
-pub(crate) async fn journey_public_id(
-    app: &App,
-    journey_id: i64,
-) -> Result<String, (StatusCode, String)> {
-    crate::data::journey_public_id::public_id(&app.database, journey_id)
-        .await
-        .map_err(internal_error("read the journey's public id"))
-}
-
-/// A leg's opaque id for a response (DS-534).
-pub(crate) async fn leg_public_id(app: &App, leg_id: i64) -> Result<String, (StatusCode, String)> {
-    crate::data::public_id::public_id::<crate::data::public_id::Leg, _>(&app.database, leg_id)
-        .await
-        .map_err(internal_error("read the leg's public id"))
-}
-
-/// A tracked train's opaque id for a response (DS-534).
-pub(crate) async fn tracking_public_id(
-    app: &App,
-    tracking_id: i64,
-) -> Result<String, (StatusCode, String)> {
-    crate::data::public_id::public_id::<crate::data::public_id::Tracking, _>(
-        &app.database,
-        tracking_id,
-    )
-    .await
-    .map_err(internal_error("read the tracked train's public id"))
-}
-
 fn internal_error(operation: &'static str) -> impl Fn(anyhow::Error) -> (StatusCode, String) {
     move |err| {
         if let Some(unavailable) = crate::unavailable::response_for(&err) {
@@ -1673,8 +1763,7 @@ pub(crate) async fn get_my_journeys(
     State(app): State<App>,
     user: DelegatedOrSessionUser<ReadScope>,
     Query(params): Query<MyJourneysParams>,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
+) -> Response {
     let Some(mut include) = parse_my_journeys_include(params.include.as_deref()) else {
         return RouteError::from((
             StatusCode::BAD_REQUEST,
@@ -2029,8 +2118,7 @@ pub(crate) async fn get_journey(
     State(app): State<App>,
     user: DelegatedOrSessionUser<ReadScope>,
     JourneyId(journey_id): JourneyId,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
+) -> Response {
     let delegated = user.is_bearer();
     match get_journey_inner(&app, &user, journey_id).await {
         Ok(response) => Json(response).into_response(),
@@ -4242,10 +4330,9 @@ async fn delete_journey(
     State(app): State<App>,
     user: DelegatedOrSessionUser<DeleteScope>,
     JourneyId(journey_id): JourneyId,
-) -> axum::response::Response {
+) -> Response {
     use crate::auth::delegated::Via;
     use crate::data::delegated::DelegatedDeleteOutcome;
-    use axum::response::IntoResponse;
     let not_found = || {
         RouteError::coded(
             StatusCode::NOT_FOUND,

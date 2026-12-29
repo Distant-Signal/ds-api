@@ -32,7 +32,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::app::{App, Router};
 use crate::auth::AuthenticatedUser;
@@ -1920,30 +1919,19 @@ struct AcceptHashBody<'a> {
 /// user's, across routes and journeys, so `request` names the route and its
 /// path ids as well as the body (review J5: the same key sent to another
 /// journey replayed the first journey's answer and changed nothing).
-fn idempotency(
+pub(crate) fn idempotency(
     headers: &HeaderMap,
     request: &impl Serialize,
 ) -> Result<Option<(String, String)>, RouteError> {
-    let Some(value) = headers.get("idempotency-key") else {
+    let key = crate::routes::idempotency::key_of(headers).map_err(|message| {
+        RouteError::coded(StatusCode::BAD_REQUEST, "idempotency_key_required", message)
+    })?;
+    let Some(key) = key else {
         return Ok(None);
     };
-    let key = value.to_str().unwrap_or_default().trim();
-    if key.is_empty()
-        || key.len() > crate::routes::journey_itinerary::MAX_IDEMPOTENCY_KEY_LENGTH
-        || !key.bytes().all(|b| b.is_ascii_graphic())
-    {
-        return Err(RouteError::coded(
-            StatusCode::BAD_REQUEST,
-            "idempotency_key_required",
-            "Idempotency-Key must be 1 to 200 visible ASCII characters.",
-        ));
-    }
-    let canonical =
-        serde_json::to_vec(request).map_err(|err| internal("hash request")(err.into()))?;
-    Ok(Some((
-        key.to_string(),
-        format!("{:x}", Sha256::digest(&canonical)),
-    )))
+    let hash = crate::routes::idempotency::hash(request)
+        .map_err(|err| internal("hash request")(err.into()))?;
+    Ok(Some((key, hash)))
 }
 
 /// The answer to a replacement: 200 with a `ReplaceResponse`, or the
@@ -2174,6 +2162,7 @@ async fn post_accept(
                         .map(|(key, hash)| (key.as_str(), hash.as_str())),
                     freeze: Freeze::MissWindow,
                     regular: None,
+                    moved: None,
                 },
             )
             .await
@@ -2430,6 +2419,7 @@ async fn post_replace(
                         .map(|(key, hash)| (key.as_str(), hash.as_str())),
                     freeze,
                     regular: None,
+                    moved: None,
                 },
             )
             .await
@@ -2714,6 +2704,7 @@ async fn post_revert(
                         .map(|(key, hash)| (key.as_str(), hash.as_str())),
                     freeze: Freeze::Arrived,
                     regular: None,
+                    moved: None,
                 },
             )
             .await
@@ -2896,6 +2887,7 @@ mod wire_tests {
             new_leg_ids: vec![9],
             new_leg_public_ids: vec!["l_00000000000000000000000000000009".to_string()],
             undo_revision_no: Some(2),
+            timetable_not_saved: None,
         })
         .unwrap();
         assert_eq!(

@@ -478,38 +478,74 @@ pub async fn create_plan_templates(
     return_journey: Option<&PlanTemplateInput>,
 ) -> anyhow::Result<CreatePlanOutcome> {
     let mut tx = pool.begin().await?;
-    crate::data::quota::lock(&mut tx, crate::data::quota::Kind::Templates, user_id).await?;
+    let outcome =
+        create_plan_templates_on(&mut tx, user_id, recurrence, outbound, return_journey, None)
+            .await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// [`create_plan_templates`] on the caller's transaction, which must have
+/// written nothing but an `Idempotency-Key` yet (the quota lock comes
+/// first). `OverCap` has written nothing. With `kept_return`, a return
+/// journey already there, only the outbound one is made. They are linked
+/// only if that return has no other pair by now and still runs when the new
+/// one does, from its end to its start: a pair shares its recurrence.
+pub async fn create_plan_templates_on(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &str,
+    recurrence: &PlanRecurrence,
+    outbound: &PlanTemplateInput,
+    return_journey: Option<&PlanTemplateInput>,
+    kept_return: Option<i64>,
+) -> anyhow::Result<CreatePlanOutcome> {
+    let return_journey = return_journey.filter(|_| kept_return.is_none());
+    crate::data::quota::lock(&mut *tx, crate::data::quota::Kind::Templates, user_id).await?;
     let owned: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM journey_templates WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
     let adding = if return_journey.is_some() { 2 } else { 1 };
     if owned + adding > journey_templates::MAX_JOURNEY_TEMPLATES_PER_USER {
-        tx.rollback().await?;
         return Ok(CreatePlanOutcome::OverCap);
     }
-    let id = insert_plan_template(&mut tx, user_id, recurrence, outbound).await?;
-    let return_id = match return_journey {
-        Some(input) => {
-            let return_id = insert_plan_template(&mut tx, user_id, recurrence, input).await?;
-            sqlx::query(
-                "UPDATE journey_templates SET paired_template_id = CASE id WHEN $1 THEN $2 ELSE $1 END \
-                 WHERE id IN ($1, $2)",
-            )
-            .bind(id)
-            .bind(return_id)
-            .execute(&mut *tx)
-            .await?;
-            Some(return_id)
-        }
+    let id = insert_plan_template(tx, user_id, recurrence, outbound).await?;
+    let new_return = match return_journey {
+        Some(input) => Some(insert_plan_template(tx, user_id, recurrence, input).await?),
         None => None,
     };
+    let return_id = new_return.or(kept_return);
     if let Some(pattern) = &recurrence.pattern {
-        let ids: Vec<i64> = std::iter::once(id).chain(return_id).collect();
-        crate::data::recurrence_pattern::store(&mut tx, &ids, pattern).await?;
+        let ids: Vec<i64> = std::iter::once(id).chain(new_return).collect();
+        crate::data::recurrence_pattern::store(tx, &ids, pattern).await?;
     }
-    tx.commit().await?;
+    if let Some(return_id) = return_id {
+        sqlx::query(
+            "WITH back AS ( \
+                 UPDATE journey_templates b SET paired_template_id = $1 \
+                 FROM journey_templates o \
+                 WHERE o.id = $1 AND b.id = $2 AND b.paired_template_id IS NULL \
+                   AND (b.origin_crs, b.destination_crs, b.active, b.paused_until, \
+                        b.days_of_week, b.starts_on, b.ends_on, b.skip_bank_holidays, \
+                        b.recurrence_kind, b.interval_weeks, b.anchor_week) \
+                       IS NOT DISTINCT FROM \
+                       (o.destination_crs, o.origin_crs, o.active, o.paused_until, \
+                        o.days_of_week, o.starts_on, o.ends_on, o.skip_bank_holidays, \
+                        o.recurrence_kind, o.interval_weeks, o.anchor_week) \
+                   AND ARRAY(SELECT service_date FROM journey_template_extra_dates \
+                             WHERE template_id = b.id ORDER BY service_date) \
+                     = ARRAY(SELECT service_date FROM journey_template_extra_dates \
+                             WHERE template_id = o.id ORDER BY service_date) \
+                 RETURNING b.id) \
+             UPDATE journey_templates SET paired_template_id = back.id \
+             FROM back WHERE journey_templates.id = $1",
+        )
+        .bind(id)
+        .bind(return_id)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(CreatePlanOutcome::Created { id, return_id })
 }
 
@@ -613,13 +649,33 @@ fn occurrence_untouched_sql(journey: &str) -> String {
 
 /// The template `template_id` of `user_id` and its pair (if the pair is
 /// also theirs), locked `FOR UPDATE` in id order. Empty when the template
-/// isn't theirs.
+/// isn't theirs. The user's row is locked first, as account deletion locks
+/// it before it deletes the pair in an order of its own.
 pub(crate) async fn lock_with_pair(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     template_id: i64,
     user_id: &str,
 ) -> anyhow::Result<Vec<i64>> {
-    let ids: Vec<i64> = sqlx::query_scalar(
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    let ids = lock_pair_rows(tx, template_id, user_id).await?;
+    if ids.len() == 1 {
+        // On its own when the statement began; a retried create may have
+        // linked its outbound half while this waited for the row
+        // (`create_plan_templates_on`). That half has the higher id.
+        return lock_pair_rows(tx, template_id, user_id).await;
+    }
+    Ok(ids)
+}
+
+async fn lock_pair_rows(
+    conn: &mut sqlx::PgConnection,
+    template_id: i64,
+    user_id: &str,
+) -> anyhow::Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
         "SELECT id FROM journey_templates \
          WHERE user_id = $2 \
            AND (id = $1 OR id = (SELECT paired_template_id FROM journey_templates \
@@ -629,9 +685,8 @@ pub(crate) async fn lock_with_pair(
     )
     .bind(template_id)
     .bind(user_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok(ids)
+    .fetch_all(conn)
+    .await?)
 }
 
 /// Deletes `user_id`'s untouched occurrences (journeys made from a

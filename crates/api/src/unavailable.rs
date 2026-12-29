@@ -94,6 +94,38 @@ pub fn sqlx_error_is_unavailable(err: &sqlx::Error) -> bool {
     }
 }
 
+/// Another request held a row for longer than this one was willing to wait
+/// (SQLSTATE 55P03, `lock_not_available`), where that is worth a retry
+/// rather than a 500. For the caller that set a `lock_timeout` to say so:
+/// 55P03 alone doesn't mean it.
+#[derive(Debug)]
+pub struct RowBusy(sqlx::Error);
+
+impl RowBusy {
+    /// `err` as a `RowBusy` if it is a lock timeout, else unchanged.
+    pub fn or_other(err: anyhow::Error) -> anyhow::Error {
+        match err.downcast::<sqlx::Error>() {
+            Ok(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03") => {
+                Self(sqlx::Error::Database(db)).into()
+            }
+            Ok(err) => err.into(),
+            Err(err) => err,
+        }
+    }
+}
+
+impl std::fmt::Display for RowBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another request holds the row")
+    }
+}
+
+impl std::error::Error for RowBusy {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// An I/O error kind that means a peer could not be reached. Narrower than
 /// "any I/O error": a bare `NotFound` or `UnexpectedEof` from reading a
 /// file is a bug, not an outage.
@@ -111,6 +143,9 @@ fn io_error_is_unavailable(err: &std::io::Error) -> bool {
 
 /// Whether one error in a chain means a dependency could not be reached.
 pub fn cause_is_unavailable(cause: &(dyn std::error::Error + 'static)) -> bool {
+    if cause.is::<RowBusy>() {
+        return true;
+    }
     if let Some(err) = cause.downcast_ref::<sqlx::Error>() {
         return sqlx_error_is_unavailable(err);
     }

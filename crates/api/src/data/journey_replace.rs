@@ -51,6 +51,21 @@ pub struct Replacement<'a> {
     /// A regular journey's day planned by the plan sweep, or picked by its
     /// accept route: written in the same transaction (see [`RegularWrite`]).
     pub regular: Option<RegularWrite<'a>>,
+    /// `POST /Journeys/{id}/move`: see [`Move`].
+    pub moved: Option<Move<'a>>,
+}
+
+/// What moving a journey adds to replacing its legs. The regular plan
+/// sweep's plan for its old day is cleared in the same transaction, and the
+/// new legs are the owner's pick, which the sweep never replaces.
+#[derive(Debug, Clone, Copy)]
+pub struct Move<'a> {
+    /// The journey's legs as the caller read them, all of which are
+    /// replaced. [`Replaced::Changed`] when they are others by now.
+    pub read_leg_ids: &'a [i64],
+    /// For each of the new legs, why its ride's timetable link was left
+    /// out, if it was ([`ReplaceResponse::timetable_not_saved`]).
+    pub not_saved: &'a [Option<journeys::TimetableNotSaved>],
 }
 
 /// What a replacement may not touch (§11, amended DS-534).
@@ -92,7 +107,8 @@ pub struct RegularWrite<'a> {
 }
 
 /// What a replacement answers (`POST .../replan/accept`, `.../replace`,
-/// `.../revert`), and what an `Idempotency-Key` replays.
+/// `.../revert`, `POST /Journeys/{id}/move`), and what an `Idempotency-Key`
+/// replays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceResponse {
@@ -113,6 +129,21 @@ pub struct ReplaceResponse {
     /// The revision an Undo goes back to; `None` when the change refreshed
     /// the booked plan (nothing to undo to).
     pub undo_revision_no: Option<i32>,
+    /// The new legs whose Tube, DLR or tram ride was saved without its
+    /// timetable, as the timetable doesn't have it now. Absent when there
+    /// are none; only a move has it (additive, 2026-12-29).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timetable_not_saved: Option<Vec<LegWithoutTimetable>>,
+}
+
+/// A leg a move saved without its timetable link, as `POST
+/// /Journeys/itinerary` says it in a leg's `timetableNotSaved`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LegWithoutTimetable {
+    pub leg_public_id: String,
+    pub reason: journeys::TimetableNotSaved,
 }
 
 /// What [`replace`] did.
@@ -134,7 +165,8 @@ pub enum Replaced {
     Replay(serde_json::Value),
     /// A regular journey's plan changed since it was read, the journey is
     /// no longer being planned, or (for the sweep) its owner picked a
-    /// train ([`RegularWrite`]). Nothing was changed.
+    /// train ([`RegularWrite`]); or a journey to move has other legs by now
+    /// ([`Move`]). Nothing was changed.
     Changed,
     Done {
         /// The revision written; `None` when revision 1 was refreshed.
@@ -153,11 +185,29 @@ struct LegRow {
 
 /// Replaces `from_leg_id ..= through_leg_id` of the journey with `legs`.
 /// See the module doc.
+pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Result<Replaced> {
+    let mut tx = pool.begin().await?;
+    let outcome = replace_on(&mut tx, replacement).await?;
+    // Not left to the drop: sqlx rolls a dropped transaction back later, on
+    // a task of its own, and it holds the key's and the journey's rows.
+    if matches!(outcome, Replaced::Done { .. }) {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(outcome)
+}
+
+/// [`replace`] on `tx`, to be committed only when this is
+/// [`Replaced::Done`].
 #[expect(
     clippy::too_many_lines,
     reason = "long but linear: one transaction, step by step as the module doc lists"
 )]
-pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Result<Replaced> {
+async fn replace_on(
+    tx: &mut sqlx::PgConnection,
+    replacement: &Replacement<'_>,
+) -> anyhow::Result<Replaced> {
     let Replacement {
         journey_id,
         user_id,
@@ -170,10 +220,10 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
         idempotency,
         freeze,
         ref regular,
+        moved,
     } = *replacement;
-    let mut tx = pool.begin().await?;
     if let Some((key, hash)) = idempotency {
-        match crate::data::delegated::claim_idempotency_key(&mut tx, user_id, key, hash).await? {
+        match crate::data::delegated::claim_idempotency_key(&mut *tx, user_id, key, hash).await? {
             crate::data::delegated::IdempotencyClaim::Fresh => {}
             crate::data::delegated::IdempotencyClaim::Replay(response) => {
                 return Ok(Replaced::Replay(without_replaced_legs(response)));
@@ -181,6 +231,8 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
             crate::data::delegated::IdempotencyClaim::Conflict => {
                 return Ok(Replaced::IdempotencyConflict);
             }
+            // The journey went with the account.
+            crate::data::delegated::IdempotencyClaim::NoAccount => return Ok(Replaced::NotFound),
         }
     }
     let owned: Option<(i64,)> =
@@ -212,6 +264,14 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
     .bind(journey_id)
     .fetch_all(&mut *tx)
     .await?;
+    if let Some(moved) = moved
+        && !current
+            .iter()
+            .map(|leg| &leg.id)
+            .eq(moved.read_leg_ids.iter())
+    {
+        return Ok(Replaced::Changed);
+    }
     let Some(from) = current.iter().position(|leg| leg.id == from_leg_id) else {
         return Ok(Replaced::NotFound);
     };
@@ -227,7 +287,7 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
     let replaced_ids: Vec<i64> = replaced.iter().map(|leg| leg.id).collect();
     match freeze {
         Freeze::Arrived => {
-            if !crate::data::journey_breaks::travelled_legs(&mut tx, &replaced_ids, now)
+            if !crate::data::journey_breaks::travelled_legs(&mut *tx, &replaced_ids, now)
                 .await?
                 .is_empty()
             {
@@ -247,7 +307,7 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
 
     // A journey an older release made may have no revision: its plan is kept
     // as revision 1 first, whose booked times also say whether it has started.
-    journey_revisions::ensure_booked(&mut tx, journey_id).await?;
+    journey_revisions::ensure_booked(&mut *tx, journey_id).await?;
 
     // Still being planned (no break, not started, not a missed train): this
     // is a planning edit and refreshes revision 1. Otherwise record the
@@ -256,14 +316,14 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
     // the missed leg kept, even before the journey's first departure.
     let planning = meta.break_id.is_none()
         && meta.cause != "user_missed"
-        && journey_revisions::still_planning(&mut tx, journey_id, now).await?;
+        && journey_revisions::still_planning(&mut *tx, journey_id, now).await?;
     if regular.is_some() && !planning {
         return Ok(Replaced::Changed);
     }
     let trigger_position = if planning {
         None
     } else {
-        let (previous_id, _) = journey_revisions::prepare_replacement(&mut tx, journey_id).await?;
+        let (previous_id, _) = journey_revisions::prepare_replacement(&mut *tx, journey_id).await?;
         let position: Option<(i32,)> = sqlx::query_as(
             "SELECT position FROM journey_revision_legs \
              WHERE revision_id = $1 AND source_leg_id = $2",
@@ -321,7 +381,7 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
     let mut new_subscriptions: Vec<i64> = Vec::new();
     for (offset, leg) in legs.iter().enumerate() {
         let (leg_id, tracking_id) = journeys::insert_itinerary_leg(
-            &mut tx,
+            &mut *tx,
             journey_id,
             user_id,
             from_order + i32::try_from(offset)?,
@@ -346,13 +406,24 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
             plan.sweep_leg_ids.clear();
         }
         crate::data::regular_plan::write(
-            &mut tx,
+            &mut *tx,
             journey_id,
             &plan,
             regular.status,
             regular.marker,
             now,
         )
+        .await?;
+    }
+
+    if moved.is_some() {
+        sqlx::query(
+            "UPDATE journeys SET regular_plan = NULL, regular_plan_status = NULL, \
+                    regular_plan_marker = NULL, regular_planned_at = NULL \
+             WHERE id = $1 AND regular_plan_status IS NOT NULL",
+        )
+        .bind(journey_id)
+        .execute(&mut *tx)
         .await?;
     }
 
@@ -364,10 +435,10 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
             continue;
         }
         released.push(old);
-        let move_to = same_operator_subscription(&mut tx, old, &new_subscriptions)
+        let move_to = same_operator_subscription(&mut *tx, old, &new_subscriptions)
             .await?
             .or_else(|| new_subscriptions.first().copied());
-        journeys::release_leg_subscription(&mut tx, user_id, old, move_to, true).await?;
+        journeys::release_leg_subscription(&mut *tx, user_id, old, move_to, true).await?;
     }
 
     let previous_no: i32 =
@@ -377,7 +448,7 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
             .await?;
     let (revision_id, revision_no) = if let Some(position) = trigger_position {
         let id = journey_revisions::append_revision(
-            &mut tx,
+            &mut *tx,
             journey_id,
             meta,
             Some((position, trigger_fate)),
@@ -391,11 +462,11 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
                 .await?;
         (Some(id), no)
     } else {
-        journey_revisions::record_plan_change(&mut tx, journey_id, now).await?;
+        journey_revisions::record_plan_change(&mut *tx, journey_id, now).await?;
         (None, 1)
     };
     if let Some(break_id) = meta.break_id {
-        crate::data::journey_breaks::resolve(&mut tx, break_id, "accepted", revision_id, None)
+        crate::data::journey_breaks::resolve(&mut *tx, break_id, "accepted", revision_id, None)
             .await?;
     }
     sqlx::query("UPDATE journeys SET updated_at = now() WHERE id = $1")
@@ -412,6 +483,17 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
         &new_leg_ids,
     )
     .await?;
+    let not_saved: Vec<LegWithoutTimetable> = moved
+        .map_or(&[][..], |moved| moved.not_saved)
+        .iter()
+        .zip(&new_leg_ids)
+        .filter_map(|(reason, &leg_id)| {
+            Some(LegWithoutTimetable {
+                leg_public_id: crate::data::public_id::lookup(&leg_public_ids, leg_id),
+                reason: (*reason)?,
+            })
+        })
+        .collect();
     let response = ReplaceResponse {
         journey_id,
         journey_public_id,
@@ -419,6 +501,7 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
         new_leg_public_ids: crate::data::public_id::lookup_all(&leg_public_ids, &new_leg_ids),
         new_leg_ids,
         undo_revision_no: revision_id.map(|_| previous_no),
+        timetable_not_saved: (!not_saved.is_empty()).then_some(not_saved),
     };
     if let Some((key, _)) = idempotency {
         let mut stored = serde_json::to_value(&response)?;
@@ -433,9 +516,8 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
                 ),
             );
         }
-        crate::data::delegated::record_idempotent_response(&mut tx, user_id, key, &stored).await?;
+        crate::data::delegated::record_idempotent_response(&mut *tx, user_id, key, &stored).await?;
     }
-    tx.commit().await?;
     Ok(Replaced::Done {
         revision_id,
         response,
@@ -443,26 +525,22 @@ pub async fn replace(pool: &PgPool, replacement: &Replacement<'_>) -> anyhow::Re
 }
 
 /// The stored response of an earlier request with the same
-/// `Idempotency-Key` and body, if any (an accept retried after it went
-/// through).
+/// `Idempotency-Key` and body, if any (an accept or a move retried after it
+/// went through).
 pub async fn replay(
     pool: &PgPool,
     user_id: &str,
     key: &str,
     request_hash: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
-    let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
-        "SELECT response FROM journey_idempotency_keys \
-         WHERE user_id = $1 AND idempotency_key = $2 AND request_hash = $3",
-    )
-    .bind(user_id)
-    .bind(key)
-    .bind(request_hash)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row
-        .and_then(|(response,)| response)
-        .map(without_replaced_legs))
+    let claim =
+        crate::data::delegated::peek_idempotency_key(pool, user_id, key, request_hash).await?;
+    Ok(match claim {
+        crate::data::delegated::IdempotencyClaim::Replay(response) => {
+            Some(without_replaced_legs(response))
+        }
+        _ => None,
+    })
 }
 
 /// The key, inside a stored replace response, of the replaced legs' opaque
