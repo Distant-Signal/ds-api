@@ -368,9 +368,12 @@ impl<'a> Forward<'a> {
         self.targets.len()
     }
 
-    fn initial_labels(&self) -> Labels {
+    /// Walks from `from_tiplocs` in the caller's order, which settles which of
+    /// two equal ones is kept. The order of `origin`, a hashed set, can differ
+    /// from one process to the next.
+    fn initial_labels(&self, from_tiplocs: &[String]) -> Labels {
         let mut labels = Labels::new();
-        for &stop in &self.origin {
+        for stop in from_tiplocs.iter().map(|t| code(t)) {
             let mut queue = LinkQueue::new();
             self.expand_links(&mut labels, 0, stop, self.departure_min, &mut queue);
             self.drain_links(&mut labels, &mut queue);
@@ -1020,7 +1023,7 @@ pub fn scan_staged(
     restrictions: Option<&Restrictions>,
 ) -> Option<StagedJourney> {
     let forward = Forward::new(options, departure_min, restrictions);
-    let mut labels = forward.initial_labels();
+    let mut labels = forward.initial_labels(options.from_tiplocs);
     let mut arena = Vec::new();
     forward.sweep(
         crate::overlay::connections_from(options.connections, overlay, departure_min),
@@ -1069,7 +1072,8 @@ fn pareto(
     max_rounds: u32,
     overlay: Option<&ConnectionOverlay>,
 ) -> Vec<StagedJourney> {
-    let mut rounds: Vec<(Labels, Vec<Boarding>)> = vec![(forward.initial_labels(), Vec::new())];
+    let mut rounds: Vec<(Labels, Vec<Boarding>)> =
+        vec![(forward.initial_labels(options.from_tiplocs), Vec::new())];
     for round in 1..=max_rounds as usize {
         let previous = &rounds[round - 1].0;
         let mut current = previous.clone();
@@ -3360,5 +3364,56 @@ mod tests {
             }
         }
         assert!(found > 10, "the networks exercise the group ({found})");
+    }
+
+    /// `csa`'s `a_walk_starts_from_the_first_origin_tiploc_given`, here.
+    #[test]
+    fn a_walk_starts_from_the_first_origin_tiploc_given() {
+        let mut ic = interchange(&[]);
+        for (tiploc, crs) in [("ORGA", "ORG"), ("ORGB", "ORG"), ("MID", "MID")] {
+            ic.tiploc_to_crs.insert(tiploc.to_string(), crs.to_string());
+            ic.crs_to_tiplocs
+                .entry(crs.to_string())
+                .or_default()
+                .push(tiploc.to_string());
+        }
+        ic.fixed_links_from_crs.insert(
+            "ORG".to_string(),
+            vec![FixedLink {
+                only_without: schedule_query::OperatorId::UNKNOWN,
+                operator: schedule_query::OperatorId::UNKNOWN,
+                mode: "WALK".to_string(),
+                to_crs: "MID".to_string(),
+                minutes: 5,
+                valid_from: "0000".to_string(),
+                valid_to: "2359".to_string(),
+                days_mask: "1111111".to_string(),
+            }],
+        );
+        let connections = sorted(vec![
+            conn("U1", "MID", "WAY", 500, 530),
+            conn("U1", "WAY", "END", 532, 560),
+        ]);
+        let (waypoints, to) = (vec![s("WAY")], s("END"));
+        for origin in [["ORGA", "ORGB"], ["ORGB", "ORGA"]] {
+            let from = origin.map(str::to_string);
+            let options = StagedOptions {
+                connections: &connections,
+                interchange: &ic,
+                from_tiplocs: &from,
+                waypoints: &waypoints,
+                to_tiplocs: &to,
+                vias: None,
+                date: date(),
+            };
+            let scan = scan_staged(&options, 480, None, None).expect("the walk, then the train");
+            let raptor = raptor_staged(&options, 480, 3, None, None);
+            for journey in [&scan, &raptor[0]] {
+                let JourneyLeg::Transfer(walk) = &journey.parts[0].legs[0] else {
+                    panic!("expected the walk first");
+                };
+                assert_eq!(walk.from_tiploc, origin[0]);
+            }
+        }
     }
 }

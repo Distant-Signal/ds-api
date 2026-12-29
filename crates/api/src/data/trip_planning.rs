@@ -427,7 +427,11 @@ pub fn apply_station_groups(
     if station_of_crs.is_empty() {
         return;
     }
-    for (member, station) in &station_of_crs {
+    // In one order every time, not the map's: the order of a station's TIPLOCs
+    // settles which of two equal walks a journey starts with.
+    let mut members: Vec<(&String, &String)> = station_of_crs.iter().collect();
+    members.sort_unstable();
+    for (member, station) in members {
         if member == station {
             continue;
         }
@@ -2262,6 +2266,18 @@ mod station_group_tests {
         apply_station_groups(&mut data, &groups());
         data.sort_fixed_links();
         data
+    }
+
+    /// Which of a group's TIPLOCs a walk starts from follows their order.
+    #[test]
+    fn a_groups_tiplocs_are_in_the_same_order_every_time() {
+        // Often enough to meet both orders of a randomly seeded map.
+        for _ in 0..20 {
+            assert_eq!(
+                grouped().crs_to_tiplocs["STP"],
+                ["STPX", "STPXBOX", "STPANCI"]
+            );
+        }
     }
 
     fn network() -> Vec<Connection> {

@@ -665,7 +665,7 @@ pub(crate) fn scan<'a>(
         restrictions,
         date: options.date,
         goal,
-        origin: origin.clone(),
+        origin,
         destinations,
         departure_min: options.departure_min,
         labels: Vec::new(),
@@ -682,8 +682,9 @@ pub(crate) fn scan<'a>(
     // -- a passenger may need to walk before ever boarding a first train.
     // Deliberately records no label at the origin TIPLOCs themselves --
     // ready_source_at's own origin branch must stay authoritative for
-    // them (csa.ts:361-370).
-    for tiploc in origin {
+    // them (csa.ts:361-370). In the caller's order, not the set's, which is
+    // random: it settles which of two equal walks is kept.
+    for tiploc in options.from_tiplocs.iter().map(|t| normalize_tiploc(t)) {
         let mut queue = LinkQueue::new();
         let from = Walker {
             from: None,
@@ -1374,5 +1375,54 @@ mod tests {
     #[test]
     fn a_saturday_only_walk_is_not_usable_after_midnight_on_a_saturday_service() {
         assert!(after_midnight_walk("0000010").is_none());
+    }
+
+    /// A station's TIPLOCs all reach the same walks: which one a walk starts
+    /// from must not change from one search to the next.
+    #[test]
+    fn a_walk_starts_from_the_first_origin_tiploc_given() {
+        let mut interchange = empty_interchange();
+        for (tiploc, crs) in [("ORGA", "ORG"), ("ORGB", "ORG"), ("MID", "MID")] {
+            interchange
+                .tiploc_to_crs
+                .insert(tiploc.to_string(), crs.to_string());
+            interchange
+                .crs_to_tiplocs
+                .entry(crs.to_string())
+                .or_default()
+                .push(tiploc.to_string());
+        }
+        interchange.fixed_links_from_crs.insert(
+            "ORG".to_string(),
+            vec![schedule_query::FixedLink {
+                only_without: schedule_query::OperatorId::UNKNOWN,
+                operator: schedule_query::OperatorId::UNKNOWN,
+                mode: "WALK".to_string(),
+                to_crs: "MID".to_string(),
+                minutes: 5,
+                valid_from: "0000".to_string(),
+                valid_to: "2359".to_string(),
+                days_mask: "1111111".to_string(),
+            }],
+        );
+        let connections = vec![conn("U1", "MID", "END", 500, 530)];
+        // Often enough to meet both orders of a randomly seeded set.
+        for _ in 0..20 {
+            for origin in [["ORGA", "ORGB"], ["ORGB", "ORGA"]] {
+                let journey = scan_connections(ScanOptions {
+                    connections: &connections,
+                    interchange: &interchange,
+                    from_tiplocs: &origin.map(str::to_string),
+                    to_tiplocs: &["END".to_string()],
+                    departure_min: 480,
+                    date: date(),
+                })
+                .expect("the walk, then the train");
+                let JourneyLeg::Transfer(walk) = &journey.legs[0] else {
+                    panic!("expected the walk first");
+                };
+                assert_eq!(walk.from_tiploc, origin[0]);
+            }
+        }
     }
 }
