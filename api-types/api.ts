@@ -1333,7 +1333,8 @@ export type IncidentLineRef = { id: string, name: string, };
  */
 export type IncidentSearchResponse = { results: Array<IncidentSummary>, 
 /**
- * Pass back as `after` for the next page; `null` on the last.
+ * Pass back as `after` for the next page; `null` on the last. A search
+ * by a saved line can have one with a short or empty page.
  */
 nextCursor: string | null, 
 /**
@@ -1343,9 +1344,15 @@ total: number | null,
 /**
  * With `cause`: how many incidents match the other filters but have no
  * known cause, so aren't in the results. First page only; `null` with
- * `after`, without `cause`, or when `cause` includes `none`.
+ * `after`, without `cause`, when `cause` includes `none`, or beside
+ * `totalAtLeast`, when they are not all counted.
  */
-withoutCause: number | null, };
+withoutCause: number | null, 
+/**
+ * In place of `total`, when a search by a saved line stopped before the
+ * end of the archive: there are this many matches or more.
+ */
+totalAtLeast: number | null, };
 
 /**
  * Where an incident stands: `queries::IncidentState::as_str`.
@@ -1361,7 +1368,13 @@ export type IncidentSummary = { incidentId: string, summary: string, operators: 
  * What caused it, read by software from the operator's text; `null`
  * when that isn't known.
  */
-cause: IncidentCause | null, isPlanned: boolean, isCleared: boolean, firstSeenAt: string, fetchedAt: string, sourceRemovedAt: string | null, state: IncidentState, startsAt: string | null, validityEndedAt: string | null, };
+cause: IncidentCause | null, isPlanned: boolean, isCleared: boolean, firstSeenAt: string, fetchedAt: string, sourceRemovedAt: string | null, 
+/**
+ * Why it is on the saved line searched for: `places` when it names
+ * places on the line, `operator` when it is about the operator as a
+ * whole or doesn't say where it is. `null` in any other search.
+ */
+savedLineMatch: SavedLineMatch | null, state: IncidentState, startsAt: string | null, validityEndedAt: string | null, };
 
 /**
  * `state`, `startsAt` and `validityEndedAt` (2026-10-20), shared by a list
@@ -4702,6 +4715,12 @@ export type SampleAvailability = { "state": "no-coverage" } | { "state": "below-
  * A status's sample: `common::SampleStats` on the wire.
  */
 export type SampleStats = { total: number, delayed: number, cancelled: number, skipped: number, avgDelayMinutes: number, };
+
+/**
+ * Why an incident is on the saved line searched for:
+ * `data::saved_line_incidents::SavedLineMatch::as_str`.
+ */
+export type SavedLineMatch = "places" | "operator";
 
 /**
  * One row of `GET /public/stations/{crs}/schedule-departures`

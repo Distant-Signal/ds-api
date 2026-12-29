@@ -3,6 +3,35 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: past incidents on a saved line (DS-1257)
+
+Additive, on `GET /public/incidents`. `line` also takes the id of a line the caller
+saved, or one shared with a group they are in (`custom-...`), with their session.
+
+- Incidents are matched by the rules that decide the line's status, against its
+  stations and operators as they are now. So incidents from before it was saved or
+  edited count too.
+- Each result has `savedLineMatch`: `places` when the incident names places on the
+  line, `operator` when it is about one of its operators as a whole or doesn't say
+  where it is. It is `null` in any other search.
+- A line without operators only has the incidents whose own operator is unknown, or
+  that name two or more places on it.
+- A search examines at most 20,000 incidents at a time, and fewer when many are near
+  the line. If it stops before the end of the archive, `total` is `null`, the new
+  `totalAtLeast` has the matches found so far, and the page can be short or empty but
+  still have a `nextCursor`: go on until that is `null`. `totalAtLeast` is `null`
+  otherwise.
+- `cause` works with it, and `withoutCause` then only counts incidents on the line. It
+  is `null` when `totalAtLeast` is set, as they are not all counted.
+- Any line the caller may not use is a `400` (`unknown line`), whether or not it
+  exists. Answers for a `custom-...` id are `Cache-Control: private, no-store`.
+- Each page is matched against the line as it is then. If the line is edited between
+  pages, the next page is the edited line's, so start again to have a list and `total`
+  that agree. If it is deleted or no longer shared, the next page is the `400`.
+- One search by a saved line runs at a time for each person, and a few in all. A request
+  that waits three seconds for its turn is a `503` with a `Retry-After`, like
+  `/Trips/plan`'s: try again.
+
 ## 2026-12-29: a line's timetable opens on last night's service day after midnight (DS-14)
 
 `GET /public/transit/{network}/lines/{line}/timetable` with no `date` used the
