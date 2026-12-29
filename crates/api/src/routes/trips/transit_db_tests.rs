@@ -937,6 +937,9 @@ async fn an_expired_graph_cache_does_not_rebuild_the_snapshot() {
         planner_snapshot::DEFAULT_MAX_AGE_SECS,
     ));
     let prewarm = || super::prewarm_once(&cache, &app, today(), &slots, Some(&settings));
+    // The count is the whole process's, the recorder this test's.
+    let before = planner_snapshot::date_loads();
+    let loads_since = || planner_snapshot::date_loads() - before;
 
     assert_eq!(
         prewarm().await.unwrap(),
@@ -945,7 +948,7 @@ async fn an_expired_graph_cache_does_not_rebuild_the_snapshot() {
             (tomorrow(), BuildReason::Absent)
         ]
     );
-    let loads = planner_snapshot::date_loads();
+    let loads = loads_since();
     assert!(loads > 0);
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     assert_eq!(
@@ -955,7 +958,7 @@ async fn an_expired_graph_cache_does_not_rebuild_the_snapshot() {
             (tomorrow(), BuildReason::Expired)
         ]
     );
-    assert_eq!(planner_snapshot::date_loads(), loads, "no date read again");
+    assert_eq!(loads_since(), loads, "no date read again");
 
     let rendered = handle.render();
     for series in [

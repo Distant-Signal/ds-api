@@ -402,7 +402,8 @@ async fn set_booked_call(
 /// reads the first's leg, gets the next `leg_order` and sees the true
 /// count. Before, both computed the same `leg_order` on the pool, and the
 /// loser hit `UNIQUE (journey_id, leg_order)` as a 500 (and the cap could
-/// be overshot). Callers must insert the leg on the same transaction.
+/// be overshot). Callers must insert the leg on the same transaction. The
+/// user's row comes before it ([`hold_account`](crate::data::account::hold_account)).
 ///
 /// A journey with no revision gets its first here, before the leg is added.
 async fn owned_next_leg_order(
@@ -410,6 +411,9 @@ async fn owned_next_leg_order(
     journey_id: i64,
     user_id: &str,
 ) -> anyhow::Result<AddLegOutcome<i32>> {
+    if !crate::data::account::hold_account(&mut *tx, user_id).await? {
+        return Ok(AddLegOutcome::NotFound);
+    }
     let owned: Option<(i64,)> =
         sqlx::query_as("SELECT id FROM journeys WHERE id = $1 AND user_id = $2 FOR UPDATE")
             .bind(journey_id)
@@ -490,6 +494,10 @@ async fn lock_owned_journey(
     journey_id: i64,
     user_id: &str,
 ) -> anyhow::Result<()> {
+    // Before the journey, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut *tx, user_id).await? {
+        return Ok(());
+    }
     let owned: Option<(i64,)> =
         sqlx::query_as("SELECT id FROM journeys WHERE id = $1 AND user_id = $2 FOR UPDATE")
             .bind(journey_id)
@@ -1063,14 +1071,18 @@ pub async fn track_irish_train_on_its_own(
 ///
 /// Returns `false` when no subscription with that id is the caller's (the
 /// route's `404`), `true` otherwise, whether or not the row itself went.
-/// Locks the journeys first, then the `(user_id, trains_id)` pair, the
-/// order [`delete_journey`] takes them in.
+/// Locks the user's row, then the journeys, then the `(user_id, trains_id)`
+/// pair, the order [`delete_journey`] takes them in.
 pub async fn stop_tracking_train(
     pool: &PgPool,
     tracking_id: i64,
     user_id: &str,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let owned: Option<(Option<i64>,)> =
         sqlx::query_as("SELECT trains_id FROM train_subscriptions WHERE id = $1 AND user_id = $2")
             .bind(tracking_id)
@@ -3057,6 +3069,11 @@ pub async fn delete_leg(
     user_id: &str,
 ) -> anyhow::Result<Option<bool>> {
     let mut tx = pool.begin().await?;
+    // Before the journey, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(None);
+    }
 
     // Locks the journey row (if it exists) for the rest of this
     // transaction -- see this function's own doc comment above. A
@@ -3221,6 +3238,11 @@ pub(crate) async fn record_template_occurrence_skips(
 /// `404`, never `403`, matching [`delete_leg`]'s own convention).
 pub async fn delete_journey(pool: &PgPool, journey_id: i64, user_id: &str) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    // Before anything of the user's, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
 
     // Ownership-scoped read FIRST, so the tombstone write below can never
     // record a skip for a journey this caller doesn't own (the tombstone
@@ -3258,6 +3280,8 @@ pub async fn delete_journey(pool: &PgPool, journey_id: i64, user_id: &str) -> an
 /// [`release_leg_subscription`] (no `move_to`), all on the caller's
 /// transaction: [`delete_journey`] and the delegated delete
 /// (`delegated::delete_journey_delegated`) both end this way (DS-93).
+/// The caller holds the user's row already
+/// ([`hold_account`](crate::data::account::hold_account)).
 /// With `record_web`, the user's own delete (Recently deleted is on), what
 /// the journey was is recorded first, under the locks below
 /// (`recently_deleted::record_web_deletion`). Returns whether the journey
@@ -4741,6 +4765,231 @@ mod db_tests {
                 .execute(pool)
                 .await
                 .expect("cleanup fixture user");
+        }
+    }
+
+    // --- account deletion (concurrency) ------------------------------
+
+    /// Every change to a journey made while the account is being deleted
+    /// waits for the deletion holding nothing it needs, then finds nothing
+    /// (DS-1213).
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn a_change_during_account_deletion_holds_nothing_it_needs() {
+        const CHANGES: [&str; 15] = [
+            "add a window leg",
+            "add a known train leg",
+            "add an untracked leg",
+            "edit an untracked leg",
+            "bind a leg to a train",
+            "pick a train for a leg",
+            "delete a leg",
+            "delete the journey",
+            "untrack a train",
+            "delete the journey for an app",
+            "rename a train",
+            "save a ticket",
+            "open a break",
+            "change time away",
+            "prune a regular journey's past day",
+        ];
+        let pool = connect().await;
+        let _trains = crate::test_support::fixture_trains_cleanup(&pool).await;
+        let user_id = "TEST-CHANGE-DURING-DELETION";
+        let date: NaiveDate = "2026-09-22".parse().unwrap();
+        let departure: DateTime<Utc> = "2026-09-22T09:00:00Z".parse().unwrap();
+        let ride = UntrackedLeg {
+            transit_mode: "bus".to_string(),
+            origin_place: None,
+            destination_place: None,
+            line_name: None,
+            planned_departure: departure,
+            planned_arrival: departure + chrono::Duration::minutes(20),
+            origin_stop_id: None,
+            destination_stop_id: None,
+            timetable: None,
+        };
+        for change in CHANGES {
+            cleanup_user(&pool, user_id).await;
+            seed_user(&pool, user_id).await;
+            let (journey_id, train_leg, tracking_id) =
+                bound_leg(&pool, user_id, "TEST-TRAIN-DELETION").await;
+            let AddLegOutcome::Added(ride_leg) =
+                add_untracked_leg_to_journey(&pool, journey_id, user_id, &ride)
+                    .await
+                    .unwrap()
+            else {
+                panic!("the untracked leg was not added");
+            };
+            let trains_id: i64 =
+                sqlx::query_scalar("SELECT trains_id FROM train_subscriptions WHERE id = $1")
+                    .bind(tracking_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            sqlx::query(
+                "WITH t AS (INSERT INTO journey_templates (user_id) VALUES ($2) RETURNING id) \
+                 UPDATE journeys SET created_via = 'ds-mcp', source_template_id = t.id \
+                 FROM t WHERE journeys.id = $1",
+            )
+            .bind(journey_id)
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            // So the prune takes the journey.
+            sqlx::query("UPDATE journey_legs SET final_recorded_at = now() WHERE id = $1")
+                .bind(train_leg)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let away: i64 = sqlx::query_scalar(
+                "INSERT INTO user_away_periods (user_id, starts_on, ends_on) \
+                 VALUES ($1, $2, $2) RETURNING id",
+            )
+            .bind(user_id)
+            .bind(date)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+            // Whether the change found nothing to change.
+            let (pool, ride) = (&pool, &ride);
+            let run = Box::pin(async {
+                let none = TimeWindow::default();
+                anyhow::Ok(match change {
+                    "add a window leg" => {
+                        add_window_leg_to_journey(
+                            pool, journey_id, user_id, "WAT", "RDG", date, none, none,
+                        )
+                        .await?
+                            == AddLegOutcome::NotFound
+                    }
+                    "add a known train leg" => {
+                        add_known_train_leg_to_journey(
+                            pool, journey_id, user_id, trains_id, date, None, None,
+                        )
+                        .await?
+                            == AddLegOutcome::NotFound
+                    }
+                    "add an untracked leg" => {
+                        add_untracked_leg_to_journey(pool, journey_id, user_id, ride).await?
+                            == AddLegOutcome::NotFound
+                    }
+                    "edit an untracked leg" => {
+                        update_untracked_leg(pool, journey_id, ride_leg, user_id, ride).await?
+                            == UpdateUntrackedOutcome::NotFound
+                    }
+                    "bind a leg to a train" => {
+                        !set_leg_train_subscription(
+                            pool,
+                            journey_id,
+                            train_leg,
+                            user_id,
+                            tracking_id,
+                        )
+                        .await?
+                    }
+                    "pick a train for a leg" => create_subscription_and_bind_leg(
+                        pool, journey_id, train_leg, user_id, trains_id,
+                    )
+                    .await?
+                    .is_none(),
+                    "delete a leg" => delete_leg(pool, journey_id, ride_leg, user_id)
+                        .await?
+                        .is_none(),
+                    "delete the journey" => !delete_journey(pool, journey_id, user_id).await?,
+                    "untrack a train" => !stop_tracking_train(pool, tracking_id, user_id).await?,
+                    "delete the journey for an app" => {
+                        crate::data::delegated::delete_journey_delegated(
+                            pool, journey_id, user_id, "ds-mcp", 0, 5,
+                        )
+                        .await?
+                            == crate::data::delegated::DelegatedDeleteOutcome::NotFound
+                    }
+                    "rename a train" => {
+                        !crate::data::train_tracking::rename_tracked_train(
+                            pool,
+                            tracking_id,
+                            user_id,
+                            Some("Work"),
+                        )
+                        .await?
+                    }
+                    "save a ticket" => crate::data::leg_tickets::set_for_subscription(
+                        pool,
+                        user_id,
+                        tracking_id,
+                        &crate::data::leg_tickets::TicketDetails {
+                            ticket_type: crate::data::leg_tickets::TicketType::Return,
+                            operator_code: None,
+                            name: None,
+                            source: crate::data::leg_tickets::TicketSource::Manual,
+                            departure_date: None,
+                        },
+                    )
+                    .await?
+                    .is_none(),
+                    "open a break" => {
+                        use crate::data::journey_breaks::{Cause, Detected, upsert_open};
+                        let detected = Detected {
+                            cause: Cause::Cancelled,
+                            fault: "operator",
+                            severity: 3,
+                            trigger_leg_id: Some(train_leg),
+                            trigger_trains_id: Some(trains_id),
+                            break_position: 1,
+                            fingerprint: "cancelled".to_string(),
+                        };
+                        upsert_open(pool, journey_id, user_id, &detected, false)
+                            .await?
+                            .is_none()
+                    }
+                    "change time away" => {
+                        use crate::data::time_away::{PeriodInput, SaveOutcome, update};
+                        let input = PeriodInput {
+                            starts_on: date,
+                            ends_on: date,
+                            label: None,
+                        };
+                        matches!(
+                            update(pool, user_id, away, &input, departure).await?,
+                            SaveOutcome::NotFound
+                        )
+                    }
+                    _ => {
+                        let after = date.succ_opt().unwrap();
+                        crate::data::retention::prune_regular_occurrences(pool, after).await?;
+                        true
+                    }
+                })
+            });
+
+            // As `data::account::delete_account` does, step by step.
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let (gone, deleted) = tokio::join!(run, async {
+                crate::test_support::wait_for_lock_waiters(pool, 1).await;
+                sqlx::query("SET LOCAL lock_timeout = '300ms'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await
+            });
+            deleted.unwrap_or_else(|err| panic!("{change} holds what the deletion needs: {err}"));
+            assert!(
+                gone.unwrap_or_else(|err| panic!("{change} failed: {err:#}")),
+                "{change}"
+            );
         }
     }
 

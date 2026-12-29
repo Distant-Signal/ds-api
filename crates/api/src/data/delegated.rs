@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 
+use crate::data::account::hold_account;
 use crate::unavailable::RowBusy;
 
 /// How long the consent page's confirmation token lives (§5.3).
@@ -382,7 +383,7 @@ async fn claim(
     key: &str,
     request_hash: &str,
 ) -> Result<IdempotencyClaim> {
-    if !lock_user(&mut *tx, user_id).await? {
+    if !hold_account(&mut *tx, user_id).await? {
         return Ok(IdempotencyClaim::NoAccount);
     }
     sqlx::query(
@@ -463,17 +464,6 @@ impl Standing {
             Self::There(answer) => IdempotencyClaim::Replay(answer),
         }
     }
-}
-
-/// Locks the user's row against account deletion, before anything of theirs
-/// is locked: the deletion locks it first too, then the rest in an order of
-/// its own. Whether it is there.
-async fn lock_user(conn: &mut sqlx::PgConnection, user_id: &str) -> Result<bool> {
-    let user: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
-        .bind(user_id)
-        .fetch_optional(conn)
-        .await?;
-    Ok(user.is_some())
 }
 
 /// Locks a journey against a delete: whether it is there and the user's.
@@ -618,7 +608,7 @@ pub async fn peek_idempotency_key(
     let mut tx = pool.begin().await?;
     sqlx::query(WAIT_BRIEFLY).execute(&mut *tx).await?;
     let claim = async {
-        anyhow::Ok(if lock_user(&mut tx, user_id).await? {
+        anyhow::Ok(if hold_account(&mut tx, user_id).await? {
             standing(&mut tx, user_id, response)
                 .await?
                 .claim(hash == request_hash)
@@ -666,7 +656,7 @@ pub enum DelegatedDeleteOutcome {
 }
 
 /// A delegated delete under rules 1 to 4 of §5.5a, in one transaction: the
-/// journey row is locked, ownership, `created_via` and "not shared" are
+/// user's row and then the journey's are locked, ownership, `created_via` and "not shared" are
 /// checked under that lock, the user's deletes in the last 24 hours are
 /// counted (under a per-user advisory lock, so two concurrent deletes
 /// cannot both pass the cap), and the delete runs exactly as
@@ -682,6 +672,10 @@ pub async fn delete_journey_delegated(
     daily_limit: i64,
 ) -> Result<DelegatedDeleteOutcome> {
     let mut tx = pool.begin().await?;
+    if !hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(DelegatedDeleteOutcome::NotFound);
+    }
     let row: Option<String> = sqlx::query_scalar(
         "SELECT created_via FROM journeys WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )

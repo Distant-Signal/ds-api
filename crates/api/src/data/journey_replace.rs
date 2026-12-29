@@ -239,6 +239,11 @@ async fn replace_on(
             // The journey went with the account.
             crate::data::delegated::IdempotencyClaim::NoAccount => return Ok(Replaced::NotFound),
         }
+    } else if !crate::data::account::hold_account(&mut *tx, user_id).await? {
+        // The claim holds the account too. Before the journey: a leg's train
+        // needs the user's row, which account deletion holds while it
+        // deletes the journey.
+        return Ok(Replaced::NotFound);
     }
     let owned: Option<(i64,)> =
         sqlx::query_as("SELECT id FROM journeys WHERE id = $1 AND user_id = $2 FOR UPDATE")

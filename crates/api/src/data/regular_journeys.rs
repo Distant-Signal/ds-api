@@ -656,10 +656,9 @@ pub(crate) async fn lock_with_pair(
     template_id: i64,
     user_id: &str,
 ) -> anyhow::Result<Vec<i64>> {
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
+    if !crate::data::account::hold_account(tx, user_id).await? {
+        return Ok(Vec::new());
+    }
     let ids = lock_pair_rows(tx, template_id, user_id).await?;
     if ids.len() == 1 {
         // On its own when the statement began; a retried create may have

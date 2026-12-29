@@ -277,6 +277,10 @@ pub async fn prune_regular_occurrences(pool: &PgPool, date: NaiveDate) -> Result
     let mut deleted = 0;
     for (journey_id, user_id) in doomed {
         let mut tx = pool.begin().await?;
+        if !account::hold_account(&mut tx, &user_id).await? {
+            tx.rollback().await?;
+            continue;
+        }
         sqlx::query(
             "DELETE FROM unlisted_links WHERE resource_type = 'journey' AND resource_id = $1",
         )
@@ -1243,7 +1247,8 @@ mod db_tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the user's own train");
         // A recorded plan named ticket details since removed: they no
         // longer keep it.
         let (cleared_ticket, _) = seed_regular_occurrence(&pool, user, Some(template), 100).await;

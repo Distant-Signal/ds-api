@@ -3,6 +3,19 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: requests during an account deletion (DS-1213)
+
+- A change to a journey whose account is deleted while it runs is a `404`. It could
+  be a `500`, or make the deletion one. This covers "Run now" (`POST
+  /JourneyTemplates/{id}/materialize`), a move, a replan or an undo without an
+  `Idempotency-Key`, adding, editing or deleting a leg, picking its train, deleting a
+  journey (a delegated client's too) or saving it again, untracking or renaming a
+  train, saving a leg's ticket, changing time away, and sharing a train, a journey or
+  a custom line with a group. A new invite link is refused as for someone who isn't
+  an admin.
+- `DELETE /public/account` that meets another request of the same user at the
+  wrong moment is run once more before it answers. It could be a `500`.
+
 ## 2026-12-29: a missed train and an Undo sent again (DS-1214)
 
 `POST /Journeys/{id}/legs/{legId}/replace` and `POST

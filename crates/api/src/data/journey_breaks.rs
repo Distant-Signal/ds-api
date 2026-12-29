@@ -192,16 +192,17 @@ type LatestBreak = (String, String, Option<i64>, Option<DateTime<Utc>>);
 /// leg opens a new one, and so does the same one once the leg has
 /// recovered in between.
 ///
-/// `None` too when the journey is gone. Its row is locked before the
-/// break's: a replacement holds the journey while it resolves or reopens a
-/// break ([`resolve`], [`reopen`]), and the break's insert needs the
-/// journey, so the other order could deadlock.
+/// `None` too when the journey or its owner is gone. Their rows are locked
+/// before the break's: a replacement holds the journey while it resolves or
+/// reopens a break ([`resolve`], [`reopen`]), account deletion holds the
+/// owner, and the break's insert needs both, so the other order could
+/// deadlock.
 ///
 /// # Errors
 ///
-/// [`RowBusy`] when something else holds the journey for two seconds, as a
-/// slow move or Undo can: a page read shouldn't wait it out on a pooled
-/// connection. Nothing was written.
+/// [`RowBusy`] when something else holds the journey or its owner for two
+/// seconds, as a slow move or Undo can: a page read shouldn't wait it out
+/// on a pooled connection. Nothing was written.
 pub async fn upsert_open(
     pool: &PgPool,
     journey_id: i64,
@@ -210,7 +211,7 @@ pub async fn upsert_open(
     confirm: bool,
 ) -> anyhow::Result<Option<(BreakRow, Upserted)>> {
     let mut tx = pool.begin().await?;
-    let held = hold_journey(&mut tx, journey_id).await;
+    let held = hold_journey(&mut tx, user_id, journey_id).await;
     if !matches!(held, Ok(true)) {
         tx.rollback().await?;
         return held.map(|_| None);
@@ -306,13 +307,25 @@ pub async fn upsert_open(
     Ok(Some((row, outcome)))
 }
 
-/// Keeps `journey_id` from being changed or deleted until `tx` ends, for
-/// [`upsert_open`]: `false` when it is gone. Waits two seconds at most
-/// ([`RowBusy`]); the limit is for this lock only.
-async fn hold_journey(tx: &mut sqlx::PgConnection, journey_id: i64) -> anyhow::Result<bool> {
+/// Keeps `user_id`'s account from being deleted, and `journey_id` from being
+/// changed or deleted, until `tx` ends, for [`upsert_open`]: `false` when
+/// either is gone. Waits two seconds at most for each ([`RowBusy`]); the
+/// limit is for these locks only.
+async fn hold_journey(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    journey_id: i64,
+) -> anyhow::Result<bool> {
     sqlx::query("SET LOCAL lock_timeout = '2s'")
         .execute(&mut *tx)
         .await?;
+    // The user first, as account deletion does: a new break needs them.
+    if !crate::data::account::hold_account(&mut *tx, user_id)
+        .await
+        .map_err(RowBusy::or_other)?
+    {
+        return Ok(false);
+    }
     let journey: Option<i64> =
         sqlx::query_scalar("SELECT id FROM journeys WHERE id = $1 FOR KEY SHARE")
             .bind(journey_id)

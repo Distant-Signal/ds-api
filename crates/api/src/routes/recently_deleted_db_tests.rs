@@ -657,6 +657,51 @@ async fn deleting_the_account_deletes_the_list() {
     assert_eq!(rows(&pool, USER).await, Vec::new());
 }
 
+/// Saving a journey again while the account is being deleted waits for the
+/// deletion holding nothing it needs, and is then a 404 (DS-1213).
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api recently_deleted_db_tests -- --ignored --test-threads=1`"]
+async fn saving_again_during_account_deletion_holds_nothing_it_needs() {
+    const USER: &str = "TEST-RECENTLY-DELETED-DURING";
+    recently_deleted::set_for_tests(true, 7);
+    let _pin = pin_today();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool, &[USER]).await;
+    let token = seed_user(&pool, USER).await;
+    let router = router(pool.clone());
+    let saved = save_journey(&router, &token).await;
+    let uri = format!("/Journeys/{}", saved["journeyId"]);
+    let (status, body) = call(&router, "DELETE", &uri, &token, None).await;
+    assert!(status.is_success(), "{status} {body}");
+    let id: i64 = sqlx::query_scalar("SELECT id FROM delegated_deletions WHERE user_id = $1")
+        .bind(USER)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // As `data::account::delete_account` does, step by step.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(USER)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let restore = format!("/Journeys/recently-deleted/{id}/restore");
+    let (answer, deleted) = tokio::join!(call(&router, "POST", &restore, &token, None), async {
+        crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+        sqlx::query("SET LOCAL lock_timeout = '300ms'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(USER)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    });
+    deleted.expect("the waiting save holds nothing the deletion needs");
+    assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.1);
+}
+
 /// The user's own deletes do not count towards a connected app's daily
 /// delete cap.
 #[tokio::test]

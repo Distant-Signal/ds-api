@@ -194,6 +194,11 @@ pub async fn update(
     now: DateTime<Utc>,
 ) -> anyhow::Result<SaveOutcome> {
     let mut tx = pool.begin().await?;
+    // Before anything else of the user's, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(SaveOutcome::NotFound);
+    }
     let period: Option<TimeAwayPeriod> = sqlx::query_as(
         "UPDATE user_away_periods SET starts_on = $3, ends_on = $4, label = $5 \
          WHERE id = $1 AND user_id = $2 RETURNING id, public_id, starts_on, ends_on, label",

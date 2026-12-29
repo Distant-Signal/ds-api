@@ -274,14 +274,19 @@ pub async fn lookup_leg(
 /// Stores `details` as the ticket on `subscription_id` (one of
 /// `user_id`'s): the newest existing row is updated, so its id (in any
 /// revision snapshot) stays, and any older ones are deleted. Returns what
-/// is now stored.
+/// is now stored; `None` when the subscription is no longer theirs.
 pub async fn set_for_subscription(
     pool: &PgPool,
     user_id: &str,
     subscription_id: i64,
     details: &TicketDetails,
-) -> anyhow::Result<LegTicket> {
+) -> anyhow::Result<Option<LegTicket>> {
     let mut tx = pool.begin().await?;
+    // Before anything else of the user's, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(None);
+    }
     // Serialises two saves on one subscription.
     let owned: Option<(i64,)> = sqlx::query_as(
         "SELECT id FROM train_subscriptions WHERE id = $1 AND user_id = $2 FOR UPDATE",
@@ -290,10 +295,10 @@ pub async fn set_for_subscription(
     .bind(user_id)
     .fetch_optional(&mut *tx)
     .await?;
-    anyhow::ensure!(
-        owned.is_some(),
-        "subscription {subscription_id} is not the user's"
-    );
+    if owned.is_none() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
     let source = match details.source {
         TicketSource::Manual => "manual",
         TicketSource::Wallet => "pkpass-semantics",
@@ -358,7 +363,7 @@ pub async fn set_for_subscription(
         }
     };
     tx.commit().await?;
-    Ok(row.into())
+    Ok(Some(row.into()))
 }
 
 /// Removes the ticket details on `subscription_id`. Returns whether there

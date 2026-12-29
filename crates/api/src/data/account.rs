@@ -98,7 +98,45 @@ pub struct AccountDeletion {
 /// one of the user's still-live sessions that inserts a new row keyed to
 /// them waits on its FK check and then fails, rather than leaving an
 /// orphan behind this transaction.
+///
+/// A request that locks something else of the user's before their row
+/// ([`hold_account`]) can deadlock with this. When Postgres stops this one,
+/// it is run once more from the start: nothing of the first run is left, as
+/// everything it does is in the transaction.
 pub async fn delete_account(pool: &PgPool, user_id: &str) -> Result<Option<AccountDeletion>> {
+    match delete_account_once(pool, user_id).await {
+        Err(err) if is_deadlock(&err) => {
+            tracing::warn!("account deletion met a deadlock; running it once more");
+            delete_account_once(pool, user_id).await
+        }
+        result => result,
+    }
+}
+
+/// Whether Postgres stopped the transaction to end a deadlock (SQLSTATE
+/// 40P01, `deadlock_detected`).
+fn is_deadlock(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("40P01")
+        )
+    })
+}
+
+/// Locks the user's row against [`delete_account`] until the transaction
+/// ends. Call it before locking anything else of theirs: the deletion locks
+/// their row first too, then the rest in an order of its own. Whether the
+/// account is there.
+pub(crate) async fn hold_account(conn: &mut sqlx::PgConnection, user_id: &str) -> Result<bool> {
+    let user: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+        .bind(user_id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(user.is_some())
+}
+
+async fn delete_account_once(pool: &PgPool, user_id: &str) -> Result<Option<AccountDeletion>> {
     let mut tx = pool.begin().await?;
     let locked: Option<(String,)> = sqlx::query_as("SELECT id FROM users WHERE id = $1 FOR UPDATE")
         .bind(user_id)
@@ -929,6 +967,47 @@ pub(crate) mod db_tests {
         );
 
         // Idempotent.
+        assert!(delete_account(&pool, user).await.unwrap().is_none());
+        cleanup(&pool, "acct-del-").await;
+    }
+
+    /// A transaction that holds the user's journey and then needs their row
+    /// deadlocks with the deletion. Postgres stops the deletion, which began
+    /// to wait first; it runs again and counts each group once.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+    async fn a_deletion_stopped_by_a_deadlock_runs_once_more() {
+        let pool = connect().await;
+        let (user, other) = ("acct-del-user", "acct-del-other");
+        cleanup(&pool, "acct-del-").await;
+        seed_every_feature(&pool, user, other).await;
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM journeys WHERE user_id = $1 FOR UPDATE")
+            .bind(user)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (deleted, ()) = tokio::join!(delete_account(&pool, user), async {
+            crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+            // Postgres looks for a deadlock when a wait is a second old, and
+            // stops the one that looks: well before this one's turn.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(
+                hold_account(&mut tx, user)
+                    .await
+                    .expect("the deletion gives way")
+            );
+            tx.commit().await.unwrap();
+        });
+        assert_eq!(
+            deleted.expect("the second run deletes the account"),
+            Some(AccountDeletion {
+                groups_left: 2,
+                groups_transferred: 1,
+                groups_deleted: 1,
+            })
+        );
         assert!(delete_account(&pool, user).await.unwrap().is_none());
         cleanup(&pool, "acct-del-").await;
     }
