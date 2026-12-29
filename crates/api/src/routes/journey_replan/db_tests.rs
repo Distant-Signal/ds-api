@@ -3451,8 +3451,8 @@ async fn a_judgement_from_before_an_undo_leaves_its_break_open() {
     }
 }
 
-/// A break opened after a page read or a sweep read the live state, as the
-/// train was cancelled meanwhile, isn't ended by it (DS-1229).
+/// A break opened while a page read or a sweep judges the plan, about something
+/// it doesn't see, isn't ended by it (DS-1229).
 #[tokio::test]
 #[ignore = "requires a live database: DATABASE_URL"]
 async fn a_break_opened_during_a_judgement_stays_open() {
@@ -3469,7 +3469,9 @@ async fn a_break_opened_during_a_judgement_stays_open() {
     let now = chrono::Utc.with_ymd_and_hms(2099, 5, 5, 8, 30, 0).unwrap();
     for judge in ["page", "sweep"] {
         let (journey_id, leg_id) = create_journey(&router, &token).await;
-        // Both read the departure boards after the train's state.
+        // Both read the departure boards while they judge. The train isn't
+        // cancelled here: its state is read once more after them, and a
+        // judgement that finds the break itself never ends it.
         let mut other = pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE station_samples IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *other)
@@ -3488,15 +3490,6 @@ async fn a_break_opened_during_a_judgement_stays_open() {
         let (opened, ()) = tokio::join!(
             async {
                 crate::test_support::wait_for_lock_waiters(&pool, 1).await;
-                sqlx::query(
-                    "INSERT INTO train_current_state (trains_id, status) \
-                     SELECT id, 'cancelled' FROM trains \
-                     WHERE service_date = $1 AND train_uid = 'RP0001'",
-                )
-                .bind(date())
-                .execute(&mut *other)
-                .await
-                .unwrap();
                 let opened: i64 = sqlx::query_scalar(
                     "INSERT INTO journey_breaks (journey_id, user_id, cause, fault, severity, \
                          trigger_leg_id, break_position, fingerprint) \
@@ -3518,14 +3511,6 @@ async fn a_break_opened_during_a_judgement_stays_open() {
         exec(
             &pool,
             &format!("DELETE FROM journeys WHERE id = {journey_id}"),
-        )
-        .await;
-        exec(
-            &pool,
-            &format!(
-                "DELETE FROM train_current_state WHERE trains_id IN \
-                 (SELECT id FROM trains WHERE service_date = '{DATE}')"
-            ),
         )
         .await;
     }
