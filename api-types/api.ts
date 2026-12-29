@@ -7114,7 +7114,9 @@ accessChangeCount: number, departure: SegmentClock, arrival: SegmentClock, total
 /**
  * Additive (2026-10-30, DS-196), `results=options` only: what this
  * option is (`fastest` or `leavesLatest`, `fewestChanges`,
- * `alternative` with its `viaCrs`).
+ * `alternative` with its `viaCrs`). With `results=departures` only
+ * `alternative` is given: those journeys are other routes, listed after
+ * the departures and not part of their order or of `resumeFrom`.
  */
 labels?: Array<OptionLabel>, 
 /**
@@ -7142,7 +7144,7 @@ export type TripPlanLive = { applied: boolean, reason: string | null, replans?: 
  */
 export type TripPlanResponse = { 
 /**
- * `fastest` or `options`, as asked.
+ * `fastest`, `options` or `departures`, as asked.
  */
 results: TripPlanResults, maxChanges: number, 
 /**
@@ -7213,7 +7215,9 @@ transitNotices?: Array<TransitPlanNotice>,
 /**
  * Additive (2026-11-07, DS-398), with `count` only: the count asked
  * for. The segment has at most this many itineraries, in departure
- * order; fewer when fewer trains run.
+ * order; fewer when fewer trains run. Always with `results=departures`
+ * (5 unless asked), where a walk, trains sharing the last one's minute
+ * and the `alternative` journeys come on top.
  */
 count?: number, 
 /**
@@ -7221,12 +7225,20 @@ count?: number,
  */
 direct?: string, 
 /**
- * Additive (2026-12-28, DS-1067), with `count` only: where to page on
+ * Additive (2026-12-28, DS-1067), with `count` or
+ * `results=departures` only: where to page on
  * from, the `departAfter` (or, for an arrive-by plan, the `arriveBy`)
  * of the next request. It can find a journey already listed again.
  * Absent when there is nothing more to find on the service date.
  */
 resumeFrom?: SegmentClock, 
+/**
+ * Additive (2026-12-28, DS-1068), with `results=departures` only, and
+ * only when true: the search reached a limit before it had `count`
+ * departures. `resumeFrom` goes on from there. Not for a page that ends
+ * with its share of the day: that has a `resumeFrom` alone.
+ */
+searchCutShort?: boolean, 
 /**
  * Additive (2026-11-29, DS-798): the extra minutes to change trains
  * every change was planned with (`extraChangeMinutes`, or the signed-in
@@ -7239,7 +7251,7 @@ appliedExtraChangeMinutes?: number, provisional: boolean, provisionalFrom: strin
 /**
  * `GET /Trips/plan`'s `results`, checked by `plan_trip_request`.
  */
-export type TripPlanResults = "fastest" | "options";
+export type TripPlanResults = "fastest" | "options" | "departures";
 
 /**
  * One segment of a plan: origin to the first waypoint, waypoint to

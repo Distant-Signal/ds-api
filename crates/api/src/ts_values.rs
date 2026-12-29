@@ -119,6 +119,7 @@ pub enum BreakFault {
 pub enum TripPlanResults {
     Fastest,
     Options,
+    Departures,
 }
 
 /// `GET /Trips/plan`'s `preferOperatorResult`:

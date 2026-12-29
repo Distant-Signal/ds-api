@@ -41,6 +41,7 @@ use schedule_query::{
 
 use crate::csa::{JourneyLeg, TrainLeg, TransferLeg};
 use crate::dense::{DenseMap, ModalBuffer, StopLink};
+use crate::links::next_start;
 use crate::restrictions::{self, Restrictions};
 
 #[expect(
@@ -190,6 +191,9 @@ struct Search<'a> {
     /// `aboard` lists the trains set, to clear them at the round's end.
     reachable_trip: DenseMap,
     aboard: Vec<TripCode>,
+    /// Whether to wait for a link that isn't running: see
+    /// [`raptor_search_waiting`].
+    waits: bool,
 }
 
 impl<'a> Search<'a> {
@@ -212,6 +216,7 @@ impl<'a> Search<'a> {
             rides: Vec::new(),
             reachable_trip: DenseMap::with_len(TripCode::count()),
             aboard: Vec::new(),
+            waits: false,
         }
     }
 
@@ -384,7 +389,8 @@ impl<'a> Search<'a> {
     /// Relaxes every stop one fixed link from `from`, walked at `at_min`:
     /// `schedule_query::fixed_links_from_where`'s choice (the first link
     /// valid then to each CRS, in lookup order), over the stop's links read
-    /// once per search.
+    /// once per search. With [`Self::waits`], also every other link from when
+    /// it next starts.
     #[expect(
         clippy::cast_sign_loss,
         reason = "fixed-link minutes are small and strictly positive (see relax)"
@@ -394,14 +400,24 @@ impl<'a> Search<'a> {
         let window = LinkWindow::new(self.date, at_min);
         let mut last_to: Option<&str> = None;
         for StopLink { link, to } in links.iter() {
-            if !restrictions::allows_link(self.restrictions, link)
-                || !window.applies(link)
-                || last_to == Some(link.to_crs.as_str())
-            {
+            if !restrictions::allows_link(self.restrictions, link) {
                 continue;
             }
-            last_to = Some(link.to_crs.as_str());
-            let candidate = at_min + link.minutes as u32;
+            let candidate = if window.applies(link) {
+                if last_to == Some(link.to_crs.as_str()) {
+                    continue;
+                }
+                last_to = Some(link.to_crs.as_str());
+                at_min + link.minutes as u32
+            } else if let Some(start) = self
+                .waits
+                .then(|| next_start(link, self.date, at_min))
+                .flatten()
+            {
+                start + link.minutes as u32
+            } else {
+                continue;
+            };
             for tiploc in *to {
                 let stop = self.stop_id(normalize_tiploc(tiploc));
                 self.relax(
@@ -523,14 +539,35 @@ pub fn raptor_search_with_overlay(
 
 /// [`raptor_search_with_overlay`] honouring `restrictions` -- see
 /// [`crate::restrictions`].
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "public planner API takes its options and overlay by value"
-)]
 pub fn raptor_search_restricted(
     options: RaptorOptions<'_>,
     overlay: Option<&crate::overlay::ConnectionOverlay>,
     restrictions: Option<&Restrictions>,
+) -> Vec<RaptorJourney> {
+    search(options, overlay, restrictions, false)
+}
+
+/// [`raptor_search_restricted`] that waits at a stop for a link that isn't
+/// running yet, as it waits for a train. Without that an early arrival, before
+/// the link starts, hides a later one in time for it, and no answer does not
+/// mean that none is left for a later search.
+pub fn raptor_search_waiting(
+    options: RaptorOptions<'_>,
+    overlay: Option<&crate::overlay::ConnectionOverlay>,
+    restrictions: Option<&Restrictions>,
+) -> Vec<RaptorJourney> {
+    search(options, overlay, restrictions, true)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "as the public planner API, which takes its options by value"
+)]
+fn search(
+    options: RaptorOptions<'_>,
+    overlay: Option<&crate::overlay::ConnectionOverlay>,
+    restrictions: Option<&Restrictions>,
+    waits: bool,
 ) -> Vec<RaptorJourney> {
     let mut search = Search::new(
         options.interchange,
@@ -538,6 +575,7 @@ pub fn raptor_search_restricted(
         options.date,
         options.departure_min,
     );
+    search.waits = waits;
     let mut origin: Vec<usize> = Vec::new();
     for tiploc in options.from_tiplocs {
         let stop = search.stop_id(normalize_tiploc(tiploc));

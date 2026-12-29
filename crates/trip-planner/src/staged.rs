@@ -71,6 +71,7 @@ use schedule_query::{
 
 use crate::csa::{JourneyLeg, TrainLeg, TransferLeg};
 use crate::dense::{FxMap, FxSet, ModalBuffer};
+use crate::links::next_start;
 use crate::overlay::ConnectionOverlay;
 use crate::restrictions::{self, Restrictions};
 use crate::via::{ViaHow, ViaLeg, Vias};
@@ -324,6 +325,9 @@ struct Forward<'a> {
     /// Per stop, its CRS's fixed links in lookup order with the stops each
     /// leads to, read on first use (DS-225; see `raptor::Stop::links`).
     links: RefCell<FxMap<StopCode, StopLinks<'a>>>,
+    /// Whether to wait for a link that isn't running: see
+    /// [`raptor_staged_waiting`].
+    waits: bool,
 }
 
 /// A stop's fixed links in lookup order, each with the stops it leads to.
@@ -356,6 +360,7 @@ impl<'a> Forward<'a> {
             departure_min,
             modal: ModalBuffer::new(&options.interchange.modal_change),
             links: RefCell::default(),
+            waits: false,
         }
     }
 
@@ -495,23 +500,35 @@ impl<'a> Forward<'a> {
         let from_tiploc = from.as_str();
         let window = LinkWindow::new(self.date, at);
         // `schedule_query::fixed_links_from_where`'s choice: the first link
-        // valid then to each CRS, in lookup order.
+        // valid then to each CRS, in lookup order. With `waits`, also every
+        // other link from when it next starts.
         let mut last_to: Option<&str> = None;
         for (link, destinations) in self.links_of(from).iter() {
-            if !restrictions::allows_link(self.restrictions, link)
-                || !window.applies(link)
-                || last_to == Some(link.to_crs.as_str())
-            {
+            if !restrictions::allows_link(self.restrictions, link) {
                 continue;
             }
-            last_to = Some(link.to_crs.as_str());
+            let start = if window.applies(link) {
+                if last_to == Some(link.to_crs.as_str()) {
+                    continue;
+                }
+                last_to = Some(link.to_crs.as_str());
+                at
+            } else if let Some(start) = self
+                .waits
+                .then(|| next_start(link, self.date, at))
+                .flatten()
+            {
+                start
+            } else {
+                continue;
+            };
             for &to in destinations {
                 let reached = Reached::Link {
                     from_tiploc: from_tiploc.to_string(),
                     mode: link.mode.clone(),
                     minutes: link.minutes,
                 };
-                let arrival = at + link.minutes.max(0) as u32;
+                let arrival = start + link.minutes.max(0) as u32;
                 self.record(labels, state, to, arrival, reached, queue);
             }
         }
@@ -1029,6 +1046,29 @@ pub fn raptor_staged(
     restrictions: Option<&Restrictions>,
 ) -> Vec<StagedJourney> {
     let forward = Forward::new(options, departure_min, restrictions);
+    pareto(&forward, options, max_rounds, overlay)
+}
+
+/// [`raptor_staged`] that waits at a stop for a link that isn't running yet:
+/// see [`crate::raptor_search_waiting`].
+pub fn raptor_staged_waiting(
+    options: &StagedOptions<'_>,
+    departure_min: u32,
+    max_rounds: u32,
+    overlay: Option<&ConnectionOverlay>,
+    restrictions: Option<&Restrictions>,
+) -> Vec<StagedJourney> {
+    let mut forward = Forward::new(options, departure_min, restrictions);
+    forward.waits = true;
+    pareto(&forward, options, max_rounds, overlay)
+}
+
+fn pareto(
+    forward: &Forward<'_>,
+    options: &StagedOptions<'_>,
+    max_rounds: u32,
+    overlay: Option<&ConnectionOverlay>,
+) -> Vec<StagedJourney> {
     let mut rounds: Vec<(Labels, Vec<Boarding>)> = vec![(forward.initial_labels(), Vec::new())];
     for round in 1..=max_rounds as usize {
         let previous = &rounds[round - 1].0;
@@ -1039,7 +1079,7 @@ pub fn raptor_staged(
         // an arrival strictly before the best so far adds to the set.
         let cutoff = previous.best.as_ref().map_or(u32::MAX, |(time, _)| *time);
         forward.sweep(
-            crate::overlay::connections_from(options.connections, overlay, departure_min)
+            crate::overlay::connections_from(options.connections, overlay, forward.departure_min)
                 .take_while(|connection| connection.departure_min < cutoff),
             round,
             Some(previous),

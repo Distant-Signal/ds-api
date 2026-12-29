@@ -55,13 +55,16 @@ use schedule_query::{
 
 use crate::csa::{Goal, Journey, ScanOptions, scan};
 use crate::dense::{FxMap, FxSet, ModalBuffer};
-use crate::link_times::{link_times, turns};
+use crate::links::turns;
 use crate::options::Direction;
 use crate::overlay::ConnectionOverlay;
-use crate::raptor::{RaptorJourney, RaptorOptions, raptor_search_restricted};
+use crate::raptor::{
+    RaptorJourney, RaptorOptions, raptor_search_restricted, raptor_search_waiting,
+};
 use crate::restrictions::{self, Restrictions};
 use crate::staged::{
-    Grid, StagedJourney, StagedOptions, advance, advance_at, raptor_staged, scan_staged,
+    Grid, StagedJourney, StagedOptions, advance, advance_at, raptor_staged, raptor_staged_waiting,
+    scan_staged,
 };
 use crate::via::Vias;
 
@@ -779,15 +782,25 @@ pub fn scan_connections_arrive_by(
 /// strictly improves on fewer trains', the journey departing then (built by
 /// a forward RAPTOR search capped at `k` trains). Fewest changes first.
 /// `latest` is [`latest_departures_by_trips`]'s output, or a prefix of it.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a journey has a handful of legs and rounds"
-)]
 pub fn raptor_arrive_by_from_latest(
     options: &ArriveByOptions<'_>,
     overlay: Option<&ConnectionOverlay>,
     restrictions: Option<&Restrictions>,
     latest: &[Option<u32>],
+) -> Vec<RaptorJourney> {
+    build_by_trips(options, latest, |options| {
+        raptor_search_restricted(options, overlay, restrictions)
+    })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a journey has a handful of legs and rounds"
+)]
+fn build_by_trips(
+    options: &ArriveByOptions<'_>,
+    latest: &[Option<u32>],
+    search: impl Fn(RaptorOptions<'_>) -> Vec<RaptorJourney>,
 ) -> Vec<RaptorJourney> {
     let deadline = options.arrive_by_min;
     let connections = base_by(options.connections, deadline);
@@ -800,19 +813,15 @@ pub fn raptor_arrive_by_from_latest(
             continue;
         }
         let trains = index as u32 + 1;
-        let best = raptor_search_restricted(
-            RaptorOptions {
-                connections,
-                interchange: options.interchange,
-                from_tiplocs: options.from_tiplocs,
-                to_tiplocs: options.to_tiplocs,
-                departure_min: departure,
-                date: options.date,
-                max_rounds: trains,
-            },
-            overlay,
-            restrictions,
-        )
+        let best = search(RaptorOptions {
+            connections,
+            interchange: options.interchange,
+            from_tiplocs: options.from_tiplocs,
+            to_tiplocs: options.to_tiplocs,
+            departure_min: departure,
+            date: options.date,
+            max_rounds: trains,
+        })
         .into_iter()
         .filter(|j| j.arrival_min <= deadline)
         .min_by_key(|j| (j.arrival_min, j.changes));
@@ -827,83 +836,30 @@ pub fn raptor_arrive_by_from_latest(
     out
 }
 
-/// [`raptor_arrive_by_from_latest`] for a caller that takes no journey to
-/// mean none is left. The forward search can fail to build any journey from
-/// the backward one's departures: it keeps the earliest arrival at a stop,
-/// where a link on from it may not run yet. Then this is the latest departure
-/// it can build one for, if any.
-pub fn raptor_arrive_by_or_earlier(
+/// [`raptor_arrive_by_from_latest`] for [`latest_departures_by_trips_from`]'s
+/// departures. Those count on waiting for a link to start, so the forward
+/// searches wait too ([`crate::raptor_search_waiting`]).
+pub fn raptor_arrive_by_waiting(
     options: &ArriveByOptions<'_>,
     overlay: Option<&ConnectionOverlay>,
     restrictions: Option<&Restrictions>,
     latest: &[Option<u32>],
 ) -> Vec<RaptorJourney> {
-    or_earlier(options, latest, |latest| {
-        raptor_arrive_by_from_latest(options, overlay, restrictions, latest)
+    build_by_trips(options, latest, |options| {
+        raptor_search_waiting(options, overlay, restrictions)
     })
 }
 
-/// [`raptor_arrive_by_or_earlier`] through `options.waypoints`.
-pub fn staged_raptor_arrive_by_or_earlier(
+/// [`raptor_arrive_by_waiting`] through `options.waypoints`.
+pub fn staged_raptor_arrive_by_waiting(
     options: &ArriveByOptions<'_>,
     overlay: Option<&ConnectionOverlay>,
     restrictions: Option<&Restrictions>,
     latest: &[Option<u32>],
 ) -> Vec<StagedJourney> {
-    or_earlier(options, latest, |latest| {
-        staged_raptor_arrive_by_from_latest(options, overlay, restrictions, latest)
+    build_staged_by_trips(options, latest, |staged, departure, trains| {
+        raptor_staged_waiting(staged, departure, trains, overlay, restrictions)
     })
-}
-
-/// `build(latest)`, or when that is empty `build` for the latest departure,
-/// with as many trains, that it is not empty for.
-fn or_earlier<T>(
-    options: &ArriveByOptions<'_>,
-    latest: &[Option<u32>],
-    build: impl Fn(&[Option<u32>]) -> Vec<T>,
-) -> Vec<T> {
-    let found = build(latest);
-    let Some(last) = latest.iter().flatten().max().copied() else {
-        return found;
-    };
-    if !found.is_empty() {
-        return found;
-    }
-    let from = |departure: u32| {
-        let mut only = vec![None; latest.len()];
-        *only.last_mut()? = Some(departure);
-        Some(build(&only)).filter(|found| !found.is_empty())
-    };
-    // Setting off earlier arrives no later, except across the opening of a
-    // link from the origin. So between two openings, latest first, the first
-    // minute tells whether there is one to find.
-    let openings = link_times(
-        options.interchange,
-        options.from_tiplocs,
-        options.date,
-        Direction::DepartAfter,
-    );
-    let mut hi = last;
-    let starts = openings.into_iter().rev().chain([0]);
-    for start in starts.filter(|start| *start < last) {
-        if start >= hi {
-            continue;
-        }
-        let Some(mut best) = from(start) else {
-            hi = start;
-            continue;
-        };
-        let mut lo = start;
-        while lo + 1 < hi {
-            let mid = lo + (hi - lo) / 2;
-            match from(mid) {
-                Some(found) => (lo, best) = (mid, found),
-                None => hi = mid,
-            }
-        }
-        return best;
-    }
-    Vec::new()
 }
 
 /// [`scan_connections_arrive_by`] through `options.waypoints`: the
@@ -934,15 +890,25 @@ pub fn staged_arrive_by(
 
 /// [`raptor_arrive_by_from_latest`] through `options.waypoints`, trains
 /// (and so changes) counted over the whole journey.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a journey has a handful of legs and rounds"
-)]
 pub fn staged_raptor_arrive_by_from_latest(
     options: &ArriveByOptions<'_>,
     overlay: Option<&ConnectionOverlay>,
     restrictions: Option<&Restrictions>,
     latest: &[Option<u32>],
+) -> Vec<StagedJourney> {
+    build_staged_by_trips(options, latest, |staged, departure, trains| {
+        raptor_staged(staged, departure, trains, overlay, restrictions)
+    })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a journey has a handful of legs and rounds"
+)]
+fn build_staged_by_trips(
+    options: &ArriveByOptions<'_>,
+    latest: &[Option<u32>],
+    search: impl Fn(&StagedOptions<'_>, u32, u32) -> Vec<StagedJourney>,
 ) -> Vec<StagedJourney> {
     let deadline = options.arrive_by_min;
     let staged = StagedOptions {
@@ -962,7 +928,7 @@ pub fn staged_raptor_arrive_by_from_latest(
         if out.last().is_some_and(|j| departure <= j.departure_min) {
             continue;
         }
-        let best = raptor_staged(&staged, departure, index as u32 + 1, overlay, restrictions)
+        let best = search(&staged, departure, index as u32 + 1)
             .into_iter()
             .filter(|j| j.arrival_min <= deadline)
             .min_by_key(|j| (j.arrival_min, j.changes));

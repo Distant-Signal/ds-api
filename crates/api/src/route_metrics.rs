@@ -114,7 +114,7 @@ const HTTP_REQUESTS_DURATION_SECONDS: &str = "distant_signal_http_requests_durat
 
 /// The api's recorder, as `axum_prometheus`'s `with_default_metrics` builds
 /// it (its request-duration buckets) plus `ds_runtime::metrics::SHARED_BUCKETS`
-/// (the pool's acquire time), so those render as histograms here too.
+/// (the pool's acquire time) and `results=departures`' own, so those render as histograms here too.
 /// Every other histogram stays a summary, as before.
 fn recorder_builder() -> anyhow::Result<PrometheusBuilder> {
     let mut builder = PrometheusBuilder::new().set_buckets_for_metric(
@@ -123,6 +123,10 @@ fn recorder_builder() -> anyhow::Result<PrometheusBuilder> {
     )?;
     for (name, buckets) in ds_runtime::metrics::SHARED_BUCKETS {
         builder = builder.set_buckets_for_metric(Matcher::Full((*name).to_owned()), buckets)?;
+    }
+    for (name, buckets) in crate::data::trip_plan_departures::HISTOGRAMS {
+        let name = ds_runtime::metrics::metric_name(name);
+        builder = builder.set_buckets_for_metric(Matcher::Full(name.clone()), buckets)?;
     }
     Ok(builder)
 }

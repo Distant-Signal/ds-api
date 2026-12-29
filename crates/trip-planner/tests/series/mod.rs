@@ -1,17 +1,20 @@
 //! `trip_planner::departures` over the crate's own searches, as `api` runs it.
 
+use std::cell::OnceCell;
+
 use chrono::NaiveDate;
 use schedule_query::{
     ChangeTime, Connection, InterchangeData, LinkWindow, links_in_lookup_order, minimum_change_time,
 };
 use trip_planner::options::Direction;
 use trip_planner::{
-    ArriveByOptions, Candidate, ConnectionOverlay, Departures, DeparturesOptions, DirectBound,
-    DirectOptions, JourneyLeg, RaptorJourney, RaptorOptions, TransferLeg, departures,
-    direct_journeys, latest_departures_by_trips_from, link_times, raptor_arrive_by_or_earlier,
-    raptor_search_restricted,
+    ArriveByOptions, BeatsWalk, BeatsWalkOptions, Candidate, ConnectionOverlay, Departures,
+    DeparturesOptions, DirectBound, DirectOptions, JourneyLeg, RaptorJourney, RaptorOptions,
+    TransferLeg, departures, direct_journeys, latest_departures_by_trips_from,
+    raptor_arrive_by_waiting, raptor_search_waiting,
 };
 
+#[derive(Clone, Copy)]
 pub(crate) struct Plan<'a> {
     pub(crate) connections: &'a [Connection],
     pub(crate) interchange: &'a InterchangeData,
@@ -23,7 +26,7 @@ pub(crate) struct Plan<'a> {
 }
 
 impl Plan<'_> {
-    fn candidate(&self, journey: RaptorJourney) -> Candidate<RaptorJourney> {
+    fn candidate(&self, mut journey: RaptorJourney) -> Candidate<RaptorJourney> {
         let rides: Vec<String> = journey
             .legs
             .iter()
@@ -47,6 +50,10 @@ impl Plan<'_> {
             };
             self.latest_start(&journey.legs[..at], train.departure_min - change)
         });
+        if start.is_none() {
+            // One that waits to start sets off once it can.
+            journey.departure_min = self.latest_start(&journey.legs, journey.arrival_min);
+        }
         Candidate {
             start,
             arrival: journey.arrival_min,
@@ -59,7 +66,7 @@ impl Plan<'_> {
     }
 
     /// Whether `walk` can be taken from `at`, in as many minutes.
-    pub(crate) fn runs(&self, walk: &TransferLeg, at: u32) -> bool {
+    fn runs(&self, walk: &TransferLeg, at: u32) -> bool {
         let window = LinkWindow::new(self.date, at);
         let crs = |tiploc: &String| &self.interchange.tiploc_to_crs[tiploc];
         links_in_lookup_order(self.interchange, crs(&walk.from_tiploc))
@@ -71,27 +78,16 @@ impl Plan<'_> {
             })
     }
 
-    /// The latest start of `walks`, one after the other, that ends by `by`
-    /// with each still running, in the same minutes.
+    /// The latest start of `walks`, one after the other, that ends by `by`,
+    /// each in the same minutes and waited for while it isn't running.
     fn latest_start(&self, walks: &[JourneyLeg], by: u32) -> u32 {
-        let walks: Vec<&TransferLeg> = walks
-            .iter()
-            .filter_map(|leg| match leg {
-                JourneyLeg::Transfer(walk) => Some(walk),
-                JourneyLeg::Train(_) => None,
-            })
-            .collect();
-        let total: u32 = walks.iter().map(|walk| walk.minutes.unsigned_abs()).sum();
-        let runs = |start: u32| {
-            let mut at = start;
-            walks.iter().all(|walk| {
-                let from = at;
-                at += walk.minutes.unsigned_abs();
-                self.runs(walk, from)
-            })
-        };
-        let last = by - total;
-        (0..=last).rev().find(|start| runs(*start)).unwrap_or(last)
+        walks.iter().rev().fold(by, |by, leg| match leg {
+            JourneyLeg::Transfer(walk) => (0..=by - walk.minutes.unsigned_abs())
+                .rev()
+                .find(|start| self.runs(walk, *start))
+                .unwrap_or(0),
+            JourneyLeg::Train(_) => by,
+        })
     }
 
     /// One `options` search from (to) `at`, as far as `limit`.
@@ -102,7 +98,7 @@ impl Plan<'_> {
         limit: Option<u32>,
     ) -> Vec<Candidate<RaptorJourney>> {
         let found = match direction {
-            Direction::DepartAfter => raptor_search_restricted(
+            Direction::DepartAfter => raptor_search_waiting(
                 RaptorOptions {
                     connections: limit.map_or(self.connections, |limit| {
                         let end = self
@@ -138,7 +134,7 @@ impl Plan<'_> {
                     None,
                     self.max_changes + 1,
                 );
-                raptor_arrive_by_or_earlier(&options, self.overlay, None, &latest)
+                raptor_arrive_by_waiting(&options, self.overlay, None, &latest)
             }
         };
         found
@@ -169,19 +165,41 @@ impl Plan<'_> {
         .collect()
     }
 
-    pub(crate) fn link_times(&self, direction: Direction) -> Vec<u32> {
-        let end = match direction {
-            Direction::DepartAfter => self.from,
-            Direction::ArriveBy => self.to,
+    pub(crate) fn beats_walk(
+        &self,
+        direction: Direction,
+        stop: impl Fn() -> bool,
+    ) -> Option<BeatsWalk> {
+        let options = BeatsWalkOptions {
+            connections: self.connections,
+            overlay: self.overlay,
+            interchange: self.interchange,
+            restrictions: None,
+            from_tiplocs: self.from,
+            to_tiplocs: self.to,
+            date: self.date,
+            direction,
         };
-        link_times(self.interchange, end, self.date, direction)
+        BeatsWalk::new(&options, stop)
     }
 
-    pub(crate) fn departures(&self, options: &DeparturesOptions<'_>) -> Departures<RaptorJourney> {
+    pub(crate) fn departures(&self, options: &DeparturesOptions) -> Departures<RaptorJourney> {
         let direct = self.direct(options.direction, options.bound);
-        let Ok(found) = departures(options, direct, |at, limit| {
-            Ok::<_, std::convert::Infallible>(self.search(options.direction, at, limit))
-        });
+        let beats = OnceCell::new();
+        let Ok(found) = departures(
+            options,
+            direct,
+            |at, limit| {
+                Ok::<_, std::convert::Infallible>(self.search(options.direction, at, limit))
+            },
+            |at, slack| {
+                // Built only if a walk is found.
+                beats
+                    .get_or_init(|| self.beats_walk(options.direction, || false))
+                    .as_ref()
+                    .and_then(|known| known.next(at, slack, || false))
+            },
+        );
         found
     }
 }

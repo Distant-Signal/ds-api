@@ -27,20 +27,26 @@
 //! journeys arriving together a search may return the one that leaves
 //! first; the search past it finds the other, which then replaces it.
 //!
-//! **Links have hours.** A walk or a Tube ride from the origin can start only
-//! while it runs, so a later search can find one an earlier search could not.
-//! The searches therefore also stop at each of
-//! [`DeparturesOptions::link_times`], and an empty answer is the end only
-//! when none is left. A link further on that opens while a journey is under
-//! way is not waited for, by this or any search: a journey can be missed
-//! where an earlier way to that link's start gets there before it opens.
+//! **A page covers a stretch of the day** ([`DeparturesOptions::until`]) and
+//! the first train after it: with no other it goes on until it finds that,
+//! and else lists it only if the last search did. It then ends a minute on,
+//! which the searches have passed, so the next one starts where it stopped.
+//!
+//! **Links have hours.** The search has to wait for a walk or a Tube ride that
+//! isn't running yet ([`crate::raptor_search_waiting`],
+//! [`crate::raptor_arrive_by_waiting`]), as for a train. One that takes it at
+//! once or not at all hides the way that is in time for it behind any that
+//! gets there too soon, and can have no answer with journeys still to come.
+//! Waiting, being somewhere sooner is never worse, and an empty answer is the
+//! end.
 //!
 //! **A walk** (a journey with no train) can start at any time it runs. The
 //! one nearest the time asked for is served, once, besides the `count`
 //! journeys with a train: every page finds it again, and must still get
-//! further than the last. While the searches find
-//! one they go on at most [`WALK_STEP_MINUTES`] at a time: it hides every
-//! train it beats at that time, and one of those may beat it later.
+//! further than the last. It hides every train it beats at the time searched,
+//! and one of those may beat it later, so while the searches find one they go
+//! on [`WALK_STEP_MINUTES`] at a time ([`walk_step`]), or to the next time the
+//! caller knows a train could beat it at ([`crate::BeatsWalk`]).
 //!
 //! **Each search is told how far to look.** Its answer has a journey with the
 //! fewest changes any later one can have, so once the next search finds one
@@ -67,8 +73,8 @@ pub const ALIKE_MINUTES: u32 = 5;
 pub const WALK_STEP_MINUTES: u32 = 5;
 
 /// The most searches that find a walk, besides
-/// [`DeparturesOptions::max_searches`]: a day's worth. Each is short, as it
-/// ends once the walk would have arrived.
+/// [`DeparturesOptions::max_searches`]. Each is short, as it ends once the
+/// walk would have arrived.
 const MAX_WALK_SEARCHES: usize = 300;
 
 /// How much later (arrive-by: earlier) than the last journey with the fewest
@@ -83,7 +89,7 @@ pub struct Candidate<J> {
     /// `None` with no train: a walk can start at any time.
     pub start: Option<u32>,
     pub arrival: u32,
-    /// Minutes from the start searched to `arrival`: how long a walk takes.
+    /// Minutes from setting off to `arrival`: how long a walk takes.
     pub takes: u32,
     pub changes: u32,
     /// Its trains, in order: what makes two journeys the same.
@@ -98,7 +104,7 @@ impl<J> Candidate<J> {
         self.rides.len() == 1 && self.transfers == 0
     }
 
-    /// When it leaves: a walk, when the search it is from set off.
+    /// When it leaves: a walk, as the search it is from has it.
     fn leaves(&self) -> u32 {
         self.start.unwrap_or(self.arrival - self.takes)
     }
@@ -120,23 +126,35 @@ impl<J> Candidate<J> {
 
 /// How far [`departures`] goes.
 #[derive(Debug, Clone, Copy)]
-pub struct DeparturesOptions<'a> {
+pub struct DeparturesOptions {
     pub direction: Direction,
     /// The first search's time: leave after, or arrive by.
     pub bound: u32,
-    /// Journeys with a train wanted. A walk comes on top, and a few more are served when several share the last
-    /// one's minute, as the next page starts a minute on.
+    /// Journeys with a train wanted. A walk comes on top, and a few more are
+    /// served when several share the last one's minute, as the next page starts
+    /// a minute on.
     pub count: usize,
     /// Searches at most, the first included. Those that find a walk have a
     /// limit of their own ([`MAX_WALK_SEARCHES`]).
     pub max_searches: usize,
     /// No search but the first starts after this.
     pub deadline: Option<Instant>,
-    /// When a link that can start (arrive-by: end) a journey begins (stops)
-    /// running, as the time to search at ([`crate::link_times`]), ascending.
-    pub link_times: &'a [u32],
-    /// No search goes past this once a journey is known.
+    /// The last minute the page covers. If it has fewer than `count` by then, it
+    /// lists the first after too when the searches have found it, and goes on to
+    /// find it with none at all.
     pub until: Option<u32>,
+    /// How long what `beats_walk` says holds, if not all day. The page covers
+    /// no more: `until` is no later (arrive-by: earlier).
+    pub walk_holds: Option<WalkHolds>,
+}
+
+/// A walk whose length is only known near the time asked for: a Tube ride
+/// with a wait that depends on the hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkHolds {
+    pub until: u32,
+    /// How many minutes longer it may take after that.
+    pub slack: u32,
 }
 
 /// Whether `a` is further on than `b`.
@@ -169,13 +187,17 @@ impl Limit {
             .iter()
             .filter(|c| c.changes <= changes && c.start.is_some());
         let at = match direction {
-            Direction::DepartAfter if fewest.start.is_none() => next + fewest.takes,
+            Direction::DepartAfter if fewest.start.is_none() => {
+                fewest.arrival.max(next + fewest.takes)
+            }
             Direction::DepartAfter => known
                 .filter(|c| c.leaves() >= next)
                 .map(|c| c.arrival)
                 .min()
                 .unwrap_or(fewest.arrival.max(next) + NEXT_WITHIN_MINUTES),
-            Direction::ArriveBy if fewest.start.is_none() => next.saturating_sub(fewest.takes),
+            Direction::ArriveBy if fewest.start.is_none() => {
+                fewest.leaves().min(next.saturating_sub(fewest.takes))
+            }
             Direction::ArriveBy => known
                 .filter(|c| c.arrival <= next)
                 .map(Candidate::leaves)
@@ -207,33 +229,46 @@ pub struct Departures<J> {
     /// By departure, then arrival. A walk with no train comes first
     /// (arrive-by: last).
     pub journeys: Vec<Candidate<J>>,
+    /// Those not listed that could be if another timetable's journeys hid the
+    /// ones they give way to: for [`merge`].
+    pub hidden: Vec<Candidate<J>>,
     /// The time to ask for the page after this one with, in the same
     /// direction. `None` when nothing is left.
     pub next: Option<u32>,
     /// The searches stopped at a limit before `count` journeys were known.
     pub cut_short: bool,
+    /// They stopped at the deadline or the most allowed, not where what is known
+    /// of a walk ends ([`DeparturesOptions::walk_holds`]).
+    pub at_limit: bool,
     pub searches: usize,
 }
 
 /// See the module doc. `direct` is every direct train from the bound on
 /// (arrive-by: up to it). `search(t, limit)` is the Pareto search at `t`; an
-/// empty answer means nothing leaves (arrives) from there on by any link
-/// running at `t`. With a `limit` it may leave out journeys with a train that
-/// leaves at or after it (arrive-by: before it).
+/// empty answer means nothing leaves (arrives) from there on. With a `limit`
+/// it may leave out journeys with a train that leaves at or after it
+/// (arrive-by: before it). `beats_walk(t, slack)` is where to search next past
+/// a walk found at `t`, `None` when no train can beat it from there on, were
+/// it `slack` minutes longer ([`crate::BeatsWalk::next`], or [`walk_step`] when
+/// that isn't known).
 ///
 /// # Errors
 ///
 /// Whatever `search` returns, at once.
 pub fn departures<J: Clone, E>(
-    options: &DeparturesOptions<'_>,
+    options: &DeparturesOptions,
     direct: Vec<Candidate<J>>,
     mut search: impl FnMut(u32, Option<u32>) -> Result<Vec<Candidate<J>>, E>,
+    mut beats_walk: impl FnMut(u32, u32) -> Option<u32>,
 ) -> Result<Departures<J>, E> {
     let direction = options.direction;
     let mut pool = direct;
     let mut bound = options.bound;
     let mut limit: Option<Limit> = None;
+    // Not where what is known of a walk no longer holds.
+    let one_more = options.walk_holds.is_none().then_some(options.count);
     let (mut searches, mut walks) = (0, 0);
+    let mut at_limit = false;
     // The first minute not passed yet, `None` past the last journey.
     let (journeys, next, cut_short) = loop {
         let mut found = search(bound, limit.map(|limit| limit.at))?;
@@ -242,65 +277,86 @@ pub fn departures<J: Clone, E>(
             found = search(bound, None)?;
             searches += 1;
         }
-        let on = step(direction, bound, &found);
-        let link = next_link_time(direction, bound, options.link_times);
-        let next = match (on, link) {
-            (Some(on), Some(link)) if past(direction, link, on) => Some(on),
-            (on, link) => link.or(on),
-        };
-        // A link that starts running can bring a journey with fewer changes.
-        limit = match next {
-            Some(next) if link != Some(next) => Limit::new(direction, next, &found, &pool),
-            _ => None,
-        };
-        walks += usize::from(found.iter().any(|c| c.start.is_none()));
+        let mut next = step(direction, bound, &found, |at| beats_walk(at, 0));
+        let walked = found.iter().any(|c| c.start.is_none());
+        walks += usize::from(walked);
+        let pool_was = pool.len();
         pool.extend(found);
-        let Some(next) = next else {
+        // Whether a train could only beat the walk were it slower: for the next
+        // page to find out.
+        let mut perhaps = false;
+        if walked
+            && next.is_none()
+            && let Some(holds) = options.walk_holds
+        {
+            let (last, edge) = match direction {
+                Direction::DepartAfter => {
+                    let last = holds.until.max(bound);
+                    (last, Some(last + 1))
+                }
+                Direction::ArriveBy => {
+                    let last = holds.until.min(bound);
+                    (last, last.checked_sub(1))
+                }
+            };
+            // A page with a train never says that nothing is left.
+            next = edge
+                .filter(|&edge| with_a_train(&served(&pool, direction, Some(edge))) > 0)
+                .or_else(|| beats_walk(last, holds.slack));
+            perhaps = next.is_some();
+        }
+        let end = options
+            .until
+            .and_then(|until| page_end(direction, until, one_more, next, &pool));
+        limit = next.and_then(|next| Limit::new(direction, next, &pool[pool_was..], &pool));
+        let Some(next) = next.or(end.map(|end| end.at)) else {
             break (served(&pool, direction, None), None, false);
         };
         let known = served(&pool, direction, Some(bound));
         if with_a_train(&known) >= options.count {
             break (known, Some(bound), false);
         }
+        if let Some(end) = end {
+            let known = served(&pool, direction, Some(end.at));
+            let cut_short = options.walk_holds.is_some() && with_a_train(&known) < options.count;
+            break (known, end.next, cut_short);
+        }
         let known = served(&pool, direction, Some(next));
-        let over = options
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        let over = perhaps
+            || options
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
             || searches - walks >= options.max_searches.max(1)
-            || walks >= MAX_WALK_SEARCHES
-            || (with_a_train(&known) > 0
-                && options
-                    .until
-                    .is_some_and(|until| past(direction, next, until)));
+            || walks >= MAX_WALK_SEARCHES;
         if over {
             let cut_short = with_a_train(&known) < options.count;
+            at_limit = cut_short && !perhaps;
             break (known, Some(next), cut_short);
         }
         bound = next;
     };
-    let (journeys, next) = first_page(journeys, direction, options.count, next);
+    let (journeys, next) = full_page(&pool, journeys, direction, options.count, next);
+    let journeys = in_order(journeys, direction);
     Ok(Departures {
-        journeys: in_order(journeys, direction),
+        hidden: hidden(&pool, &journeys, direction, next),
+        journeys,
         next,
         cut_short,
+        at_limit,
         searches,
     })
 }
 
-/// The first of `times` (ascending) past `bound`.
-fn next_link_time(direction: Direction, bound: u32, times: &[u32]) -> Option<u32> {
-    match direction {
-        Direction::DepartAfter => times.get(times.partition_point(|at| *at <= bound)),
-        Direction::ArriveBy => times[..times.partition_point(|at| *at < bound)].last(),
-    }
-    .copied()
-}
-
 /// Two answers for the same time on different timetables (`acrossMidnight`:
-/// two service dates, on one clock) as one, by the same rules.
+/// two service dates, on one clock) as one, by the same rules, which take in
+/// what each had hidden. `until` is
+/// [`DeparturesOptions::until`], and `one_more` whether the first after it is
+/// listed too: not with [`DeparturesOptions::walk_holds`].
 pub fn merge<J: Clone>(
     direction: Direction,
     count: usize,
+    until: Option<u32>,
+    one_more: bool,
     one: Departures<J>,
     other: Departures<J>,
 ) -> Departures<J> {
@@ -312,14 +368,24 @@ pub fn merge<J: Clone>(
         }),
         (a, b) => a.or(b),
     };
-    let pool: Vec<Candidate<J>> = one.journeys.into_iter().chain(other.journeys).collect();
-    let known = served(&pool, direction, next);
-    let cut_short = (one.cut_short || other.cut_short) && with_a_train(&known) < count;
-    let (journeys, next) = first_page(known, direction, count, next);
+    let pool: Vec<Candidate<J>> = [one.journeys, other.journeys, one.hidden, other.hidden]
+        .into_iter()
+        .flatten()
+        .collect();
+    // One timetable's page ends later than the other's day.
+    let one_more = one_more.then_some(count);
+    let end = until.and_then(|until| page_end(direction, until, one_more, next, &pool));
+    let known = served(&pool, direction, end.map_or(next, |end| Some(end.at)));
+    let next = end.map_or(next, |end| end.next);
+    let cut_short =
+        end.is_none() && (one.cut_short || other.cut_short) && with_a_train(&known) < count;
+    let (journeys, next) = full_page(&pool, known, direction, count, next);
     Departures {
         journeys: in_order(journeys, direction),
+        hidden: Vec::new(),
         next,
         cut_short,
+        at_limit: one.at_limit || other.at_limit,
         searches: one.searches + other.searches,
     }
 }
@@ -341,21 +407,123 @@ fn in_order<J>(mut journeys: Vec<Candidate<J>>, direction: Direction) -> Vec<Can
     journeys
 }
 
+/// Where a page ends.
+#[derive(Debug, Clone, Copy)]
+struct End {
+    /// It lists what the searches have passed here.
+    at: u32,
+    /// Where the next one starts, `None` with nothing after it.
+    next: Option<u32>,
+}
+
+/// Where the page ends, once the searches are at `next` (`None`: at the end of
+/// the day): a minute past `until`, or past the first journey with a train if
+/// that is later. `None` while there is more of the page to search, or nothing
+/// after it.
+///
+/// With `one_more`, the most journeys it may list, it takes in the first after
+/// `until` as well, if the searches have already passed it.
+fn page_end<J: Clone>(
+    direction: Direction,
+    until: u32,
+    one_more: Option<usize>,
+    next: Option<u32>,
+    pool: &[Candidate<J>],
+) -> Option<End> {
+    let after = |at: u32| match direction {
+        Direction::DepartAfter => Some(at + 1),
+        // Nothing arrives before the day starts.
+        Direction::ArriveBy => at.checked_sub(1),
+    };
+    let listed = |end| with_a_train(&served(pool, direction, Some(end)));
+    let mut trains: Vec<u32> = pool.iter().filter_map(|c| c.position(direction)).collect();
+    trains.sort_unstable();
+    if direction == Direction::ArriveBy {
+        trains.reverse();
+    }
+    // Nearest first. Which journeys a page lists depends on where it ends.
+    let at = trains
+        .iter()
+        .filter_map(|&at| {
+            after(match direction {
+                Direction::DepartAfter => at.max(until),
+                Direction::ArriveBy => at.min(until),
+            })
+        })
+        .find(|&end| listed(end) > 0)?;
+    let more = |end| match next {
+        Some(next) => past(direction, next, end),
+        None => served(pool, direction, None)
+            .iter()
+            .any(|c| !passed(c, direction, Some(end))),
+    };
+    if !more(at) {
+        return None;
+    }
+    // The first listed after `at`, with all that share its minute.
+    let further = || {
+        trains
+            .iter()
+            .filter(|&&train| !past(direction, at, train))
+            .filter_map(|&train| after(train))
+            .take_while(|&end| next.is_none_or(|next| !past(direction, end, next)))
+            .find(|&end| {
+                served(pool, direction, Some(end))
+                    .iter()
+                    .any(|c| !passed(c, direction, Some(at)))
+            })
+    };
+    if let Some(most) = one_more
+        && Some(at) == after(until)
+        && let Some(end) = further()
+        && listed(end) <= most
+    {
+        return Some(End {
+            at: end,
+            next: (next.is_some() || more(end)).then_some(end),
+        });
+    }
+    Some(End { at, next: Some(at) })
+}
+
 /// The next search's time after `found` at `bound`: always further on.
-fn step<J>(direction: Direction, bound: u32, found: &[Candidate<J>]) -> Option<u32> {
+fn step<J>(
+    direction: Direction,
+    bound: u32,
+    found: &[Candidate<J>],
+    beats_walk: impl FnOnce(u32) -> Option<u32>,
+) -> Option<u32> {
     let positions = found.iter().filter_map(|c| c.position(direction));
-    let walk = found.iter().any(|c| c.start.is_none());
+    let on = match direction {
+        Direction::DepartAfter => positions.min().map(|first| first.max(bound) + 1),
+        Direction::ArriveBy => positions
+            .max()
+            .and_then(|last| last.min(bound).checked_sub(1)),
+    };
+    // One that has to wait to start is as good until it does.
+    let walk = found
+        .iter()
+        .find(|c| c.start.is_none())
+        .map(|walk| match direction {
+            Direction::DepartAfter => walk.leaves().max(bound),
+            Direction::ArriveBy => walk.arrival.min(bound),
+        });
+    let Some(walk) = walk.filter(|walk| on.is_none_or(|on| past(direction, on, *walk))) else {
+        return on;
+    };
+    match (on, beats_walk(walk)) {
+        (Some(on), Some(by_walk)) if past(direction, by_walk, on) => Some(on),
+        (on, by_walk) => by_walk.or(on),
+    }
+}
+
+/// Where to search next past a walk found at `at`, with nothing known of when
+/// a train could beat it.
+#[must_use]
+pub fn walk_step(direction: Direction, at: u32) -> Option<u32> {
     match direction {
-        Direction::DepartAfter => {
-            let on = positions.min().map(|first| first.max(bound) + 1);
-            let by_walk = walk.then_some(bound + WALK_STEP_MINUTES);
-            on.into_iter().chain(by_walk).min()
-        }
-        Direction::ArriveBy => {
-            let on = positions.max().map(|last| last.min(bound).checked_sub(1));
-            let by_walk = walk.then(|| bound.checked_sub(WALK_STEP_MINUTES));
-            on.into_iter().chain(by_walk).max().flatten()
-        }
+        Direction::DepartAfter => Some(at + WALK_STEP_MINUTES),
+        Direction::ArriveBy => at.checked_sub(WALK_STEP_MINUTES),
     }
 }
 
@@ -384,6 +552,25 @@ fn served<J: Clone>(
 /// How many of `journeys` count: a walk doesn't.
 fn with_a_train<J>(journeys: &[Candidate<J>]) -> usize {
     journeys.iter().filter(|c| c.start.is_some()).count()
+}
+
+/// [`first_page`] of `known`, what is served of `pool` at `next`. One it has no
+/// room for may have hidden one it has, which the next page won't look for.
+fn full_page<J: Clone>(
+    pool: &[Candidate<J>],
+    mut known: Vec<Candidate<J>>,
+    direction: Direction,
+    count: usize,
+    mut next: Option<u32>,
+) -> (Vec<Candidate<J>>, Option<u32>) {
+    loop {
+        let (page, end) = first_page(known, direction, count, next);
+        if end == next {
+            return (page, next);
+        }
+        known = served(pool, direction, end);
+        next = end;
+    }
 }
 
 /// The nearest `count` of `journeys` and any walk, with any that share the
@@ -425,12 +612,44 @@ fn first_page<J>(
     (journeys, next)
 }
 
-/// Rules 1 to 3 of the module doc over `pool`, and one walk. A journey gives
-/// way to one that is too alike only if the searches have passed that: the
-/// next page may drop it for another.
-fn reduce<J>(pool: &[Candidate<J>], direction: Direction, next: Option<u32>) -> Vec<&Candidate<J>> {
+/// Of what the searches have passed at `next`, the journeys that aren't
+/// `listed` and could be, were one of those gone: [`Departures::hidden`]. Not
+/// one that another beats outright, as whatever hides that beats both.
+fn hidden<J: Clone>(
+    pool: &[Candidate<J>],
+    listed: &[Candidate<J>],
+    direction: Direction,
+    next: Option<u32>,
+) -> Vec<Candidate<J>> {
     let (walks, trains): (Vec<_>, Vec<_>) = pool.iter().partition(|c| c.start.is_none());
-    // Each journey's ways to take the same trains, best first.
+    let journeys = ways(trains);
+    let beaten = |index: usize, c: &Candidate<J>| {
+        walks.iter().any(|walk| walk.covers(c))
+            || journeys.iter().enumerate().any(|(other, by)| {
+                // The first way leaves soonest: its others beat `c` too.
+                other != index && by[0].covers(c) && !c.covers(by[0])
+            })
+    };
+    let is_listed = |c: &Candidate<J>| {
+        listed.iter().any(|shown| {
+            (shown.start, shown.arrival, shown.transfers) == (c.start, c.arrival, c.transfers)
+                && shown.rides == c.rides
+        })
+    };
+    journeys
+        .iter()
+        .enumerate()
+        .flat_map(|(index, ways)| ways.iter().map(move |c| (index, *c)))
+        .filter(|&(index, c)| {
+            passed(c, direction, next) && !is_listed(c) && (c.direct() || !beaten(index, c))
+        })
+        .map(|(_, c)| c.clone())
+        .collect()
+}
+
+/// Each journey's ways to take the same trains, best first: each has more walks
+/// than the last, and leaves later.
+fn ways<J>(trains: Vec<&Candidate<J>>) -> Vec<Vec<&Candidate<J>>> {
     let mut place: HashMap<(&[String], u32), usize> = HashMap::new();
     let mut journeys: Vec<Vec<&Candidate<J>>> = Vec::new();
     for candidate in trains {
@@ -454,6 +673,15 @@ fn reduce<J>(pool: &[Candidate<J>], direction: Direction, next: Option<u32>) -> 
             later
         });
     }
+    journeys
+}
+
+/// Rules 1 to 3 of the module doc over `pool`, and one walk. A journey gives
+/// way to one that is too alike only if the searches have passed that: the
+/// next page may drop it for another.
+fn reduce<J>(pool: &[Candidate<J>], direction: Direction, next: Option<u32>) -> Vec<&Candidate<J>> {
+    let (walks, trains): (Vec<_>, Vec<_>) = pool.iter().partition(|c| c.start.is_none());
+    let mut journeys = ways(trains);
     // Where another journey hides the best way, the next best may not be.
     let mut out = loop {
         let chosen: Vec<&Candidate<J>> = journeys
@@ -677,15 +905,15 @@ mod tests {
         );
     }
 
-    fn options(direction: Direction, bound: u32, count: usize) -> DeparturesOptions<'static> {
+    fn options(direction: Direction, bound: u32, count: usize) -> DeparturesOptions {
         DeparturesOptions {
             direction,
             bound,
             count,
             max_searches: 50,
             deadline: None,
-            link_times: &[],
             until: None,
+            walk_holds: None,
         }
     }
 
@@ -728,6 +956,16 @@ mod tests {
             }
             Ok(out)
         }
+    }
+
+    /// [`super::departures`] with nothing known of when a walk is beaten.
+    fn departures(
+        options: &DeparturesOptions,
+        direct: Vec<Candidate<String>>,
+        search: impl FnMut(u32, Option<u32>) -> Result<Vec<Candidate<String>>, String>,
+    ) -> Result<Departures<String>, String> {
+        let direction = options.direction;
+        super::departures(options, direct, search, |at, _| walk_step(direction, at))
     }
 
     fn names(page: &Departures<String>) -> Vec<&str> {
@@ -927,6 +1165,53 @@ mod tests {
     }
 
     #[test]
+    fn past_a_walk_only_the_times_that_can_beat_it_are_searched() {
+        // QUICK is all there is, half a day on. Asked for every five minutes,
+        // the searches would stop at a limit first.
+        for (direction, bound, next) in [
+            (Direction::DepartAfter, 540, 1260),
+            (Direction::ArriveBy, 1700, 1280),
+        ] {
+            let day = [train("QUICK", 1260, 1270)];
+            let mut asked = Vec::new();
+            let page = super::departures(
+                &options(direction, bound, 5),
+                Vec::new(),
+                over_walk(&day, direction, 30, |_| true),
+                |at, _| {
+                    asked.push(at);
+                    (asked.len() == 1).then_some(next)
+                },
+            )
+            .unwrap();
+            assert!(names(&page).contains(&"QUICK"), "{direction:?}");
+            assert_eq!((page.next, page.cut_short), (None, false));
+            assert!(page.searches <= 4, "{} searches", page.searches);
+            assert_eq!(asked[0], bound);
+        }
+    }
+
+    #[test]
+    fn a_ride_that_has_to_wait_is_searched_past_once_it_starts() {
+        // Asked at 05:00, the ride starts at 06:00.
+        let ride = |at: u32| walk(at.max(360), 30);
+        let mut searched = Vec::new();
+        let page = super::departures(
+            &options(Direction::DepartAfter, 300, 5),
+            Vec::new(),
+            |at, _| {
+                searched.push(at);
+                Ok::<_, String>(vec![ride(at)])
+            },
+            |at, _| (at < 365).then_some(at + 5),
+        )
+        .unwrap();
+        assert_eq!(searched, [300, 365]);
+        assert_eq!(page.journeys.len(), 1);
+        assert_eq!(page.journeys[0].arrival, 390);
+    }
+
+    #[test]
     fn arrive_by_lists_the_walk_that_arrives_nearest_the_time() {
         let page = departures(
             &options(Direction::ArriveBy, 720, 5),
@@ -954,28 +1239,6 @@ mod tests {
     }
 
     #[test]
-    fn a_link_that_opens_later_is_searched_for() {
-        // TUBE needs a link that runs from 06:00.
-        let (slow, tube) = (train("SLOW", 401, 600), train("TUBE X", 360, 500));
-        for day in [vec![slow, tube.clone()], vec![tube]] {
-            let mut search = over(&day, Direction::DepartAfter);
-            let opens = DeparturesOptions {
-                link_times: &[360],
-                ..options(Direction::DepartAfter, 300, 5)
-            };
-            let page = departures(&opens, Vec::new(), |t, limit| {
-                let mut found = search(t, limit)?;
-                if t < 360 {
-                    found = over(&day[..day.len() - 1], Direction::DepartAfter)(t, limit)?;
-                }
-                Ok::<_, String>(found)
-            })
-            .unwrap();
-            assert!(names(&page).contains(&"TUBE X"), "{:?}", names(&page));
-        }
-    }
-
-    #[test]
     fn a_page_ends_at_the_time_it_may_not_pass() {
         let day: Vec<_> = (0..9)
             .map(|n| train(&format!("T{n}"), 500 + 30 * n, 600 + 30 * n))
@@ -985,11 +1248,273 @@ mod tests {
             ..options(Direction::DepartAfter, 480, 5)
         };
         let page = departures(&until(540), Vec::new(), over(&day, Direction::DepartAfter)).unwrap();
+        // T2 is the first after, and was found by the search that passed 09:00.
+        // It is as long as it was to be, so not cut short.
         assert_eq!(names(&page), ["T0", "T1", "T2"]);
-        assert_eq!((page.next, page.cut_short), (Some(561), true));
+        assert_eq!((page.next, page.cut_short), (Some(561), false));
+        assert_eq!(page.searches, 3);
         // Never an empty page for it.
         let page = departures(&until(485), Vec::new(), over(&day, Direction::DepartAfter)).unwrap();
         assert_eq!(names(&page), ["T0"]);
+        assert_eq!((page.next, page.cut_short), (Some(501), false));
+        // Nothing left is nothing left, after the first train past it too, and
+        // enough is enough.
+        let page = departures(
+            &until(485),
+            Vec::new(),
+            over(&day[8..], Direction::DepartAfter),
+        );
+        let page = page.unwrap();
+        assert_eq!((names(&page), page.next), (vec!["T8"], None));
+        let page = departures(
+            &until(750),
+            Vec::new(),
+            over(&day[5..], Direction::DepartAfter),
+        );
+        assert_eq!(page.unwrap().next, None);
+        let two = DeparturesOptions {
+            count: 1,
+            ..until(540)
+        };
+        let page = departures(&two, Vec::new(), over(&day, Direction::DepartAfter)).unwrap();
+        assert_eq!((names(&page), page.next), (vec!["T0"], Some(501)));
+    }
+
+    #[test]
+    fn the_first_after_a_page_is_listed_whole_or_not_at_all() {
+        // Two leave together, and arrive together going back.
+        let day = [
+            train("A", 500, 600),
+            train("B", 700, 800),
+            train("C D", 700, 790),
+            train("E", 900, 1000),
+        ];
+        let back = [
+            train("A", 1000, 1100),
+            train("B", 800, 900),
+            train("C D", 810, 900),
+            train("E", 600, 700),
+        ];
+        for (direction, day, bound, until, at, strict, last) in [
+            (Direction::DepartAfter, &day, 480, 600, 701, 601, 901),
+            (Direction::ArriveBy, &back, 1200, 1000, 899, 999, 699),
+        ] {
+            let page = |count, bound, until, walk_holds| {
+                let direct = day.iter().filter(|c| {
+                    let at = c.position(direction).unwrap();
+                    c.direct() && !past(direction, bound, at)
+                });
+                let page = departures(
+                    &DeparturesOptions {
+                        until: Some(until),
+                        walk_holds,
+                        ..options(direction, bound, count)
+                    },
+                    direct.cloned().collect(),
+                    over(day, direction),
+                )
+                .unwrap();
+                let mut names: Vec<_> = names(&page).into_iter().map(String::from).collect();
+                names.sort();
+                (names.join(", "), page.next)
+            };
+            let two = ("A, B, C D".to_string(), Some(at));
+            assert_eq!(page(3, bound, until, None), two, "{direction:?}");
+            assert_eq!(page(5, bound, until, None), two, "{direction:?}");
+            // With room for one of them, neither.
+            let one = ("A".to_string(), Some(strict));
+            assert_eq!(page(2, bound, until, None), one, "{direction:?}");
+            // Nor where a wait isn't known.
+            let holds = Some(WalkHolds { until, slack: 15 });
+            assert_eq!(page(5, bound, until, holds), one, "{direction:?}");
+            // The first is all a page goes on to.
+            assert_eq!(
+                page(5, strict, strict, None),
+                ("B, C D".to_string(), Some(at)),
+                "{direction:?}"
+            );
+            assert_eq!(page(5, at, last, None), ("E".to_string(), None));
+        }
+    }
+
+    #[test]
+    fn the_first_after_a_page_is_one_that_is_listed() {
+        let day = [
+            train("A", 500, 600),
+            train("X Y", 580, 700),
+            // Overtaken, so not the first after.
+            train("P Q", 640, 950),
+            train("R", 660, 900),
+        ];
+        let found = |journeys: &[Candidate<String>], next| Departures {
+            journeys: journeys.to_vec(),
+            hidden: Vec::new(),
+            at_limit: false,
+            next,
+            cut_short: false,
+            searches: 1,
+        };
+        for (count, one_more, listed, next) in [
+            (3, true, &["A", "X Y", "R"][..], 661),
+            // Full without it.
+            (2, true, &["A", "X Y"], 601),
+            (3, false, &["A", "X Y"], 601),
+        ] {
+            let page = merge(
+                Direction::DepartAfter,
+                count,
+                Some(600),
+                one_more,
+                found(&day[..2], None),
+                found(&day[2..], Some(661)),
+            );
+            assert_eq!((names(&page), page.next), (listed.to_vec(), Some(next)));
+        }
+        // The last of the day.
+        let page = merge(
+            Direction::DepartAfter,
+            3,
+            Some(600),
+            true,
+            found(&day[..2], None),
+            found(&day[2..], None),
+        );
+        assert_eq!((names(&page), page.next), (vec!["A", "X Y", "R"], None));
+        // Not before the searches have passed it.
+        let page = merge(
+            Direction::DepartAfter,
+            3,
+            Some(600),
+            true,
+            found(&day[..2], Some(650)),
+            found(&day[3..], None),
+        );
+        assert_eq!((names(&page), page.next), (vec!["A", "X Y"], Some(601)));
+    }
+
+    /// `dates` as one page of `count`, and where the next starts.
+    fn merged(
+        direction: Direction,
+        bound: u32,
+        count: usize,
+        dates: [&[Candidate<String>]; 2],
+    ) -> (Vec<String>, Option<u32>) {
+        let [one, other] = dates.map(|day| {
+            let direct = day.iter().filter(|c| c.direct()).cloned().collect();
+            departures(
+                &options(direction, bound, count),
+                direct,
+                over(day, direction),
+            )
+            .unwrap()
+        });
+        let page = merge(direction, count, None, true, one, other);
+        (
+            names(&page).into_iter().map(String::from).collect(),
+            page.next,
+        )
+    }
+
+    #[test]
+    fn one_date_gives_back_what_the_other_hides_the_reason_for() {
+        let way = |name: &str, transfers, journey: Candidate<String>| Candidate {
+            journey: name.to_string(),
+            transfers,
+            ..journey
+        };
+        // A direct train gives way to itself, left a stop early to walk.
+        let early = [
+            train("D", 1765, 1815),
+            way("D early", 1, train("D", 1765, 1808)),
+        ];
+        // Of two ways to catch a train the one with less walking is listed.
+        let ways = [
+            way("soon", 1, train("P Q", 1962, 2050)),
+            way("late", 2, train("P Q", 1990, 2050)),
+        ];
+        let by = [train("X", 1761, 1794), train("Y", 1978, 2040)];
+        let listed = |dates| merged(Direction::DepartAfter, 1700, 5, dates).0;
+        assert_eq!(listed([&early, &[]]), ["D early"]);
+        assert_eq!(listed([&early, &by[..1]]), ["X", "D"]);
+        assert_eq!(listed([&by[..1], &early]), ["X", "D"]);
+        assert_eq!(listed([&ways, &[]]), ["soon"]);
+        assert_eq!(listed([&ways, &by[1..]]), ["Y", "late"]);
+    }
+
+    #[test]
+    fn only_what_could_come_back_is_handed_over() {
+        let day = [
+            train("A", 500, 700),
+            train("C C2", 500, 650),
+            train("LATER", 900, 1000),
+            // Beats C, though it is for the next page.
+            train("H H2", 560, 640),
+        ];
+        let kept = |pool: &[Candidate<String>]| -> Vec<String> {
+            hidden(pool, &day[..1], Direction::DepartAfter, Some(501))
+                .into_iter()
+                .map(|c| c.journey)
+                .collect()
+        };
+        assert_eq!(kept(&day[..3]), ["C C2"]);
+        assert_eq!(kept(&day), Vec::<String>::new());
+        // Only the later of two ways, which is not the one listed, beats C.
+        let soon = train("P Q", 490, 640);
+        let late = Candidate {
+            journey: "late".to_string(),
+            transfers: 1,
+            ..train("P Q", 500, 640)
+        };
+        let ways = [soon, late, train("C C2", 498, 650)];
+        assert_eq!(kept(&ways), ["P Q", "late", "C C2"]);
+    }
+
+    #[test]
+    fn what_a_full_page_leaves_out_hides_nothing_on_it() {
+        let early = Candidate {
+            journey: "D early".to_string(),
+            transfers: 1,
+            ..train("D", 320, 355)
+        };
+        let date = |journeys, hidden| Departures {
+            journeys,
+            hidden,
+            at_limit: false,
+            next: None,
+            cut_short: false,
+            searches: 1,
+        };
+        // `D early` hides D, and is itself for a later page.
+        let page = merge(
+            Direction::ArriveBy,
+            1,
+            None,
+            true,
+            date(vec![early], vec![train("D", 320, 360)]),
+            date(vec![train("Z", 300, 358)], Vec::new()),
+        );
+        assert_eq!((names(&page), page.next), (vec!["D"], Some(359)));
+    }
+
+    #[test]
+    fn a_page_goes_on_past_a_walk_to_the_first_train_only() {
+        // SLOW never beats the walk, but is direct; A and B do.
+        let day = [train("A", 800, 810), train("B", 900, 910)];
+        let slow = [train("SLOW", 1000, 1100), train("SLOWER", 1200, 1300)];
+        for (direct, first, next) in [(&day, "A", 801), (&slow, "SLOW", 1001)] {
+            let page = departures(
+                &DeparturesOptions {
+                    until: Some(600),
+                    max_searches: 200,
+                    ..options(Direction::DepartAfter, 540, 5)
+                },
+                direct.to_vec(),
+                over_walk(direct, Direction::DepartAfter, 30, |at| at < 1400),
+            )
+            .unwrap();
+            assert_eq!(names(&page), ["walk", first]);
+            assert_eq!((page.next, page.cut_short), (Some(next), false));
+        }
     }
 
     #[test]
@@ -1059,8 +1584,29 @@ mod tests {
         };
         let page = departures(&limited, Vec::new(), over(&day, Direction::DepartAfter)).unwrap();
         assert_eq!(names(&page), ["T0", "T1"]);
-        assert!(page.cut_short);
+        assert!(page.cut_short && page.at_limit);
         assert_eq!(page.next, Some(531));
+        // With what is known of a walk too, which would end the page later.
+        let holds = DeparturesOptions {
+            until: Some(600),
+            walk_holds: Some(WalkHolds {
+                until: 600,
+                slack: 15,
+            }),
+            ..limited
+        };
+        for (searches, at_limit) in [(2, true), (50, false)] {
+            let page = departures(
+                &DeparturesOptions {
+                    max_searches: searches,
+                    ..holds
+                },
+                Vec::new(),
+                over(&day, Direction::DepartAfter),
+            )
+            .unwrap();
+            assert_eq!((page.cut_short, page.at_limit), (true, at_limit));
+        }
         // Even a deadline already past gives the first search's answer.
         let late = DeparturesOptions {
             deadline: Some(Instant::now()),
@@ -1098,6 +1644,8 @@ mod tests {
     fn a_merge_serves_only_what_both_have_searched() {
         let page = |journeys: &[Candidate<String>], next| Departures {
             journeys: journeys.to_vec(),
+            hidden: Vec::new(),
+            at_limit: false,
             next,
             cut_short: false,
             searches: 1,
@@ -1107,6 +1655,8 @@ mod tests {
         let merged = merge(
             Direction::DepartAfter,
             5,
+            None,
+            true,
             page(&night, None),
             page(&morning, Some(1500)),
         );
@@ -1116,19 +1666,38 @@ mod tests {
         let merged = merge(
             Direction::DepartAfter,
             2,
+            None,
+            true,
             page(&night, None),
             page(&morning, None),
         );
         assert_eq!(names(&merged), ["M1", "N1"]);
         assert_eq!(merged.next, Some(1461));
+        // Both are a page long, but not the same page.
+        for (count, one_more, listed, next) in [
+            (5, true, &["M1", "N1", "M2"][..], 1476),
+            (5, false, &["M1", "N1"], 1471),
+            (2, true, &["M1", "N1"], 1471),
+        ] {
+            let merged = merge(
+                Direction::DepartAfter,
+                count,
+                Some(1470),
+                one_more,
+                page(&night, None),
+                page(&morning, None),
+            );
+            assert_eq!(names(&merged), listed);
+            assert_eq!((merged.next, merged.cut_short), (Some(next), false));
+        }
     }
 
     #[test]
     fn a_search_error_is_returned() {
-        let failed = departures::<String, _>(
+        let failed = departures(
             &options(Direction::DepartAfter, 0, 5),
             Vec::new(),
-            |_, _| Err("no"),
+            |_, _| Err("no".to_string()),
         );
         assert_eq!(failed.unwrap_err(), "no");
     }
