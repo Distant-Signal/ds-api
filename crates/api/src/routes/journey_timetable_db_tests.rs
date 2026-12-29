@@ -333,6 +333,96 @@ async fn a_timetabled_leg_is_found_in_its_timetable_on_every_read() {
     cleanup(&pool, NETWORK).await;
 }
 
+/// On the first day of a closure the day before's trams don't make it a day
+/// the line runs, except for a ride after midnight, which is one of them;
+/// the other way round on the first day it runs again (DS-1215). Nor do they
+/// when they are near the planned time: the last tram or the end of a night
+/// service before the closure, or the first tram after it.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn a_closed_day_next_to_a_running_one_has_no_service() {
+    let day = today();
+    let day_before = day.pred_opt().unwrap();
+    let _now = crate::routes::pin_london_now_for_tests(
+        Utc.with_ymd_and_hms(2099, 11, 3, 5, 0, 0).unwrap(),
+    );
+    let _switch = set_switch_for_tests(&[NETWORK]);
+    let pool = connect().await;
+    let owner = ds_store::test_support::schedule_fixture_pool(&pool).await;
+    let near = "notInTimetable";
+    let none = "noService";
+    // The closed day, a trip moved to another time (minutes after midnight),
+    // and each ride planned on `day` with its state.
+    let cases = [
+        (
+            day,
+            None,
+            vec![("00:30", near), ("07:00", none), ("12:00", none)],
+        ),
+        (
+            day_before,
+            None,
+            vec![("00:30", none), ("07:00", "matched"), ("12:00", near)],
+        ),
+        (day, Some(("T2450", 25 * 60 + 10)), vec![("05:00", none)]),
+        (day, Some(("T2450", 29 * 60 + 10)), vec![("08:30", none)]),
+        (
+            day_before,
+            Some(("T0600", 5 * 60 + 20)),
+            vec![("01:30", none)],
+        ),
+    ];
+    let (mut found, mut expected) = (Vec::new(), Vec::new());
+    for (closed, moved, rides) in cases {
+        cleanup_user(&pool).await;
+        cleanup(&pool, NETWORK).await;
+        seed(&pool, NETWORK, day).await;
+        sqlx::query("DELETE FROM transit_service_days WHERE network = $1 AND service_date = $2")
+            .bind(NETWORK)
+            .bind(closed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if let Some((trip, minutes)) = moved {
+            sqlx::query(
+                "UPDATE transit_trips SET start_s = $3 WHERE network = $1 AND trip_id = $2",
+            )
+            .bind(NETWORK)
+            .bind(trip)
+            .bind(minutes * 60)
+            .execute(&owner)
+            .await
+            .unwrap();
+        }
+        let cookie = session(&pool).await;
+        let router = router(pool.clone());
+        for (departure, state) in rides {
+            let planned: chrono::DateTime<Utc> = at(day, departure).parse().unwrap();
+            let arrival = (planned + chrono::Duration::minutes(30)).to_rfc3339();
+            let (status, created) = send(
+                &router,
+                "POST",
+                "/Journeys",
+                &cookie,
+                Some(json!({ "leg": tram_leg(&at(day, departure), &arrival) })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{created}");
+            let uri = format!("/Journeys/{}", created["journeyId"]);
+            let (_, detail) = send(&router, "GET", &uri, &cookie, None).await;
+            let label = format!("{closed} closed, {moved:?}, {departure}");
+            found.push((
+                label.clone(),
+                detail["legs"][0]["timetable"]["state"].clone(),
+            ));
+            expected.push((label, json!(state)));
+        }
+    }
+    cleanup_user(&pool).await;
+    cleanup(&pool, NETWORK).await;
+    assert_eq!(found, expected);
+}
+
 #[tokio::test]
 #[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
 async fn a_bad_network_or_line_is_refused_with_a_sentence() {
