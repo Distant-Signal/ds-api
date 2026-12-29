@@ -3058,6 +3058,12 @@
                   "null"
                 ]
               },
+              "headsign": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "kind": {
                 "const": "untracked",
                 "type": "string"
@@ -3088,8 +3094,21 @@
                 "format": "date-time",
                 "type": "string"
               },
+              "transitLineId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "transitMode": {
                 "$ref": "#/components/schemas/TransitMode"
+              },
+              "transitNetwork": {
+                "description": "The ride's timetable link, as `POST /Journeys/itinerary` takes it\n(`transitLineId` without the network in front); left out when the\nride isn't from a transit network's timetable.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [

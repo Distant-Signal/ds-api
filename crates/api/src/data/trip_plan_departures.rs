@@ -65,6 +65,8 @@ pub const DEFAULT_COUNT: u8 = 5;
 const PASS_SECONDS_METRIC: &str = "api_trip_plan_departures_pass_seconds";
 const SEARCHES_METRIC: &str = "api_trip_plan_departures_searches";
 const CUT_SHORT_METRIC: &str = "api_trip_plan_departures_cut_short_total";
+/// Every `reason` of [`CUT_SHORT_METRIC`] ([`Page::cut_short_by`]).
+const CUT_SHORT_REASONS: [&str; 2] = ["limit", "waits"];
 const REPLANS_METRIC: &str = "api_trip_plan_departures_replans_total";
 
 /// The histograms' names and buckets, for the recorder.
@@ -111,9 +113,11 @@ pub fn page_minutes() -> u32 {
 /// recorder is installed.
 pub fn start() {
     page_minutes();
-    for name in [CUT_SHORT_METRIC, REPLANS_METRIC] {
-        metrics::counter!(ds_runtime::metrics::metric_name(name)).increment(0);
+    let name = ds_runtime::metrics::metric_name;
+    for reason in CUT_SHORT_REASONS {
+        metrics::counter!(name(CUT_SHORT_METRIC), "reason" => reason).increment(0);
     }
+    metrics::counter!(name(REPLANS_METRIC)).increment(0);
 }
 
 /// The most searches one pass runs, besides those that find a walk. Most find
@@ -240,7 +244,7 @@ impl Page {
         let searches = self.searches.load(Ordering::Relaxed);
         metrics::histogram!(name(SEARCHES_METRIC)).record(searches as f64);
         let why = self.cut_short_by();
-        for reason in ["limit", "waits"] {
+        for reason in CUT_SHORT_REASONS {
             metrics::counter!(name(CUT_SHORT_METRIC), "reason" => reason)
                 .increment(u64::from(cut_short && reason == why));
         }

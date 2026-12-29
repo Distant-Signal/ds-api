@@ -3249,21 +3249,29 @@ async fn resolve_transit_ends(
     Ok(ends)
 }
 
+/// Whether the graph has a timetable for its date for every one of
+/// `networks`.
+fn transit_networks_planned<'n>(
+    graph: &trip_planning::PlanningGraph,
+    mut networks: impl Iterator<Item = &'n String>,
+) -> bool {
+    networks.all(|network| {
+        graph.transit.as_ref().is_some_and(|transit| {
+            transit
+                .networks
+                .iter()
+                .any(|known| known.network == *network)
+        })
+    })
+}
+
 /// A tram stop end whose network has no timetable for the date (spec §7.3)
 /// cannot be planned from: a 400 saying so, rather than "unknown station".
 fn check_transit_ends_planned(
     graph: &trip_planning::PlanningGraph,
     ends: &[Option<String>; 2],
 ) -> Result<(), (StatusCode, String)> {
-    let planned = |network: &str| {
-        graph.transit.as_ref().is_some_and(|transit| {
-            transit
-                .networks
-                .iter()
-                .any(|known| known.network == network)
-        })
-    };
-    if ends.iter().flatten().all(|network| planned(network)) {
+    if transit_networks_planned(graph, ends.iter().flatten()) {
         Ok(())
     } else {
         Err((
@@ -3389,9 +3397,42 @@ impl PlanRequest {
 
 type PlanPermit = Arc<trip_plan_slots::PlanSlot>;
 
+#[cfg(test)]
+thread_local! {
+    static REQUEST_SLOTS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lets the current thread take `left` more planning slots, then answers
+/// that every one is busy; `None` lifts the limit. Returns how many were
+/// left of the limit before.
+#[cfg(test)]
+pub(crate) fn limit_request_slots_for_tests(left: Option<usize>) -> Option<usize> {
+    REQUEST_SLOTS_LEFT.with(|cell| cell.replace(left))
+}
+
+/// Takes one of the slots [`limit_request_slots_for_tests`] left, if any.
+#[cfg(test)]
+fn slot_left_for_tests() -> bool {
+    REQUEST_SLOTS_LEFT.with(|cell| match cell.get() {
+        Some(0) => false,
+        Some(left) => {
+            cell.set(Some(left - 1));
+            true
+        }
+        None => true,
+    })
+}
+
+#[cfg(not(test))]
+const fn slot_left_for_tests() -> bool {
+    true
+}
+
 /// A planning slot for a user's request, or its 503.
 fn request_slot(mode: trip_plan_slots::Mode) -> Result<PlanPermit, (StatusCode, String)> {
-    trip_plan_slots::try_take(mode)
+    slot_left_for_tests()
+        .then(|| trip_plan_slots::try_take(mode))
+        .flatten()
         .map(Arc::new)
         .ok_or_else(|| {
             (
@@ -3891,6 +3932,14 @@ pub(crate) struct ReplanQuery {
     pub vias: Vec<StationChoice>,
     /// `/Trips/plan`'s `avoid`, `avoidStop` and `avoidChange`, as applied.
     pub avoid: trip_planning_itinerary::AvoidLists,
+    /// Ride Tube, DLR and tram timetables too, as `/Trips/plan?transit=true`
+    /// does (only while the planner's switch lists a network). Only "Track
+    /// this journey again" asks.
+    pub transit: bool,
+    /// The networks of an `origin` or `destination` that is a transit stop
+    /// (its station node, `transit_planning::find_station`). A date one of
+    /// them has no timetable for is planned as unpublished.
+    pub transit_ends: Vec<String>,
     /// Also search the next service date from the same moment when the
     /// time is past `date`'s midnight (1440 minutes or more), as
     /// `/Trips/plan?acrossMidnight=true` does, and merge the two plans
@@ -3951,6 +4000,20 @@ impl ReplanQuery {
     pub(crate) fn across_midnight(mut self) -> Self {
         self.across_midnight = true;
         self
+    }
+
+    /// This search from the service date `before` its own, past that one's
+    /// midnight, over both: the same moment on `before`'s London clock, a
+    /// day of 1440 minutes on it even when the clocks change that night.
+    #[must_use]
+    pub(crate) fn starting_the_day_before(mut self, before: NaiveDate) -> Self {
+        use trip_planning_itinerary::TimeBound;
+        self.date = before;
+        self.time = match self.time {
+            TimeBound::DepartAfter(minute) => TimeBound::DepartAfter(minute + 1440),
+            TimeBound::ArriveBy(minute) => TimeBound::ArriveBy(minute + 1440),
+        };
+        self.across_midnight()
     }
 
     /// This search, also over the next service date from the evening on
@@ -4035,6 +4098,8 @@ impl ReplanQuery {
             operator_rule,
             vias: Vec::new(),
             avoid: trip_planning_itinerary::AvoidLists::default(),
+            transit: false,
+            transit_ends: Vec::new(),
             across_midnight: false,
             next_morning: false,
         }
@@ -4160,6 +4225,8 @@ pub(crate) async fn regular_plan_query(
         operator_rule,
         vias,
         avoid,
+        transit: false,
+        transit_ends: Vec::new(),
         across_midnight: false,
         next_morning: false,
     })
@@ -4200,17 +4267,10 @@ pub(crate) async fn hold_request_slots() -> tokio::sync::SemaphorePermit<'static
         .expect("request slots")
 }
 
-/// Plans one of a journey's alternative searches exactly as
-/// `GET /Trips/plan` would (`live=true`, same graph cache, overlay and leg
-/// details), holding `slot`. `Ok(None)` when no timetable is published for
-/// the date. The itineraries carry their live times (`departure_min`,
-/// `arrival_min`) and each train leg its `live`.
-pub(crate) async fn plan_for_journey(
-    app: &App,
-    query: &ReplanQuery,
-    slot: ReplanSlot,
-) -> Result<Option<Vec<trip_planning_itinerary::PlannedItinerary>>, (StatusCode, String)> {
-    let permit = match slot {
+/// The planning slot `slot` names: a user's, or its 503, or a sweep's own,
+/// waited for.
+async fn replan_permit(slot: ReplanSlot) -> Result<PlanPermit, (StatusCode, String)> {
+    Ok(match slot {
         ReplanSlot::Request => request_slot(trip_plan_slots::Mode::Journey)?,
         ReplanSlot::Sweep => {
             let permit = SWEEP_PLAN_SLOTS.acquire().await.map_err(|_| {
@@ -4230,11 +4290,29 @@ pub(crate) async fn plan_for_journey(
             })?;
             Arc::new(permit.into())
         }
-    };
-    let marker = graph_marker(app, &transit_planning::enabled_networks()).await?;
+    })
+}
+
+/// Plans one of a journey's alternative searches exactly as
+/// `GET /Trips/plan` would (`live=true`, same graph cache, overlay and leg
+/// details), holding `slot`. `Ok(None)` when no timetable is published for
+/// the date, or a transit stop end's network has none for it. The
+/// itineraries carry their live times (`departure_min`,
+/// `arrival_min`) and each train leg its `live`.
+pub(crate) async fn plan_for_journey(
+    app: &App,
+    query: &ReplanQuery,
+    slot: ReplanSlot,
+) -> Result<Option<Vec<trip_planning_itinerary::PlannedItinerary>>, (StatusCode, String)> {
+    let permit = replan_permit(slot).await?;
+    let networks = transit_planning::enabled_networks();
+    let marker = graph_marker(app, &networks).await?;
     let Some(graph) = load_graph(app, query.date, marker.clone()).await? else {
         return Ok(None);
     };
+    if !transit_networks_planned(&graph, query.transit_ends.iter()) {
+        return Ok(None);
+    }
     let inputs = DateInputs {
         prefer: None,
         origin: query.origin.clone(),
@@ -4253,8 +4331,8 @@ pub(crate) async fn plan_for_journey(
         live_requested: true,
         operator_rule: query.operator_rule.clone(),
         access: None,
-        // Journey alternatives and re-plans ride trains only (spec §9).
-        transit: false,
+        // Journey alternatives and the plan sweep ride trains only (spec §9).
+        transit: query.transit && !networks.is_empty(),
         // The alternatives carry the owner's extra in their ready time.
         change_extra_minutes: 0,
         departures: None,
@@ -4285,6 +4363,7 @@ pub(crate) async fn plan_for_journey(
                     marker.clone(),
                     &permit,
                     query.rollover_reason(),
+                    &query.transit_ends,
                 )
                 .await
             }
@@ -4299,7 +4378,17 @@ pub(crate) async fn plan_for_journey(
             .all(|segment| segment.itineraries.is_empty())
         && let Some(next) = query.next_date_when_empty()
     {
-        second = plan_next_date(app, &inputs, next, time, marker, &permit, "nothing_left").await?;
+        second = plan_next_date(
+            app,
+            &inputs,
+            next,
+            time,
+            marker,
+            &permit,
+            "nothing_left",
+            &query.transit_ends,
+        )
+        .await?;
     }
     let segments = match second {
         Some(second) => crate::data::trip_plan_overnight::merge_across_midnight(
@@ -4319,9 +4408,26 @@ pub(crate) async fn plan_for_journey(
     ))
 }
 
+/// Whether `date` has a timetable for every one of `networks`.
+pub(crate) async fn transit_published(
+    app: &App,
+    date: NaiveDate,
+    networks: &[String],
+) -> Result<bool, (StatusCode, String)> {
+    let marker = graph_marker(app, &transit_planning::enabled_networks()).await?;
+    Ok(load_graph(app, date, marker)
+        .await?
+        .is_some_and(|graph| transit_networks_planned(&graph, networks.iter())))
+}
+
 /// `next`'s plan from the moment `time` (on the previous date's clock; a
 /// day earlier on `next`'s, saturating at 00:00), counted under `reason`.
-/// `None` when no timetable is published for `next`.
+/// `None` when no timetable is published for `next`, by trains or by one of
+/// `transit_ends`' networks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one search's inputs, read by its two callers"
+)]
 async fn plan_next_date(
     app: &App,
     inputs: &DateInputs,
@@ -4330,10 +4436,14 @@ async fn plan_next_date(
     marker: trip_planning::GraphMarker,
     permit: &PlanPermit,
     reason: &'static str,
+    transit_ends: &[String],
 ) -> Result<Option<DatePlan>, (StatusCode, String)> {
     let Some(next_graph) = load_graph(app, next, marker).await? else {
         return Ok(None);
     };
+    if !transit_networks_planned(&next_graph, transit_ends.iter()) {
+        return Ok(None);
+    }
     metrics::counter!(
         ds_runtime::metrics::metric_name(REPLAN_ACROSS_MIDNIGHT_METRIC),
         "reason" => reason
@@ -4969,6 +5079,41 @@ mod tests {
             assert!(!query.across_midnight, "{minute}");
             assert_eq!(query.next_date_searched(), None, "{minute}");
         }
+    }
+
+    /// In the small hours the night before's date is searched too: the same
+    /// moment on its clock, also when the clocks go forward or back that
+    /// night.
+    #[test]
+    fn a_search_starting_the_day_before_is_at_the_same_moment() {
+        use crate::data::trip_plan_live::service_instant;
+        use trip_planning_itinerary::TimeBound;
+        for date in ["2026-07-01", "2026-03-29", "2026-10-25"] {
+            let date: NaiveDate = date.parse().unwrap();
+            let before = date.pred_opt().unwrap();
+            for minute in [0, 10, 59, 90, 180, 239] {
+                for time in [TimeBound::DepartAfter(minute), TimeBound::ArriveBy(minute)] {
+                    let mut query = replan_query(minute);
+                    query.date = date;
+                    query.time = time;
+                    let query = query.starting_the_day_before(before);
+                    assert_eq!(query.date, before);
+                    assert_eq!(query.next_date_searched(), Some(date), "{date} {minute}");
+                    assert_eq!(query.searched_time().a_day_earlier(), time);
+                    assert_eq!(
+                        service_instant(before, query.searched_minute()),
+                        service_instant(date, minute),
+                        "{date} {minute}"
+                    );
+                }
+            }
+        }
+        // 00:10 on the night the clocks go back is before they do.
+        let night: NaiveDate = "2026-10-24".parse().unwrap();
+        assert_eq!(
+            service_instant(night, 1450).unwrap().to_rfc3339(),
+            "2026-10-24T23:10:00+00:00"
+        );
     }
 
     #[test]

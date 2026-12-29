@@ -8,23 +8,31 @@
 //! plan as it stands, to move a journey that hasn't started. From its legs
 //! ([`shape`]):
 //!
-//! - the trains run from the first train leg's boarding station to the last
-//!   train leg's alighting station, through the stations they change at
-//!   (the search is planned `via` them first, then without them when that
-//!   finds nothing);
+//! - the search runs from where the first train, or Tube, DLR or tram ride
+//!   with a timetable link, is boarded to where the last one is left,
+//!   through the stations its trains change at (planned `via` them first,
+//!   then without them when that finds nothing, or, with a ride, none of
+//!   the usual trains: [`Attempt::or_better`]);
 //! - the train legs become a [`UsualItinerary`], so the choice is the plan
 //!   sweep's (`regular_plan::choose`): the same trains, else the same
 //!   operator within 5 minutes of the first train's time, else the
 //!   earliest arrival ([`pick`]);
-//! - the untracked legs before the first train and after the last (a walk
-//!   or a bus to the station) are kept, moved by as much as the train next
-//!   to them moved ([`with_untracked`]).
+//! - the untracked legs before that and after it (a walk or a bus to the
+//!   station, a Tube ride with no timetable link) are kept, moved by as much
+//!   as the ride next to them moved ([`with_untracked`]).
+//!
+//! A journey with such a ride (or from a regular journey planned with
+//! `transit=true`) is planned with the Tube, DLR and tram timetables
+//! ([`Shape::transit`]); any other is planned with trains, as before. With
+//! them, the usual trains are also looked for near their own time, last
+//! night's service date is searched in the small hours
+//! ([`NIGHT_ENDS_MINUTE`]), and a way the wrong side of the night is no
+//! answer ([`after_the_night`]).
 //!
 //! A journey with an Irish train (there is no Irish timetable to plan
-//! from), a network ride (`transitNetwork`: the planner's transit legs are
-//! not repeated), a stop of over [`WAYPOINT_DWELL_MINUTES`] between two
-//! trains (a waypoint visit, which a plan from A to B would leave out), or
-//! a train leg with no train or no stations is [`Unsupported`].
+//! from), a stop of over [`WAYPOINT_DWELL_MINUTES`] between two rides (a
+//! waypoint visit, which a plan from A to B would leave out), a train leg
+//! with no train or no stations, or no train at all is [`Unsupported`].
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use serde::Serialize;
@@ -37,6 +45,18 @@ use crate::data::regular_plan::{self, ChoiceReason, PlanLeg, PlanOption};
 /// A stop between two trains longer than this is a waypoint visit: the
 /// journey is [`Unsupported::Waypoints`].
 pub const WAYPOINT_DWELL_MINUTES: i64 = 120;
+
+/// How long after the time asked for a way may leave whatever the hour; one
+/// later than this can be the wrong side of the night ([`after_the_night`]).
+pub const REPEAT_WITHIN_MINUTES: i64 = 120;
+
+/// The clock minute (04:00) before which last night's service date, whose
+/// late trains and Tubes are still running, is searched too.
+pub const NIGHT_ENDS_MINUTE: u32 = 4 * 60;
+
+/// How long planning with the first of two routes may have taken for the
+/// second to be tried too.
+pub const SECOND_ATTEMPT_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Which plan of the journey to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,29 +121,42 @@ pub async fn source_legs(
 pub enum Unsupported {
     /// An Irish train: there is no Irish timetable to plan from.
     Irish,
-    /// A ride on a transit network.
+    /// Only Tube, DLR or tram rides, with no train; or it starts or ends at
+    /// a stop whose timetable isn't available any more.
     Transit,
-    /// A waypoint visit between two trains, or a regular journey planned
+    /// A waypoint visit between two rides, or a regular journey planned
     /// with waypoints.
     Waypoints,
-    /// No train leg, or one with no train or no stations.
+    /// No train leg, one with no train or no stations, a ride with no
+    /// times, or a journey back to where it started.
     Incomplete,
 }
 
 /// The route [`shape`] reads from a journey's legs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
+    /// A station's CRS, or a transit stop's id.
     pub origin: String,
     pub destination: String,
     /// The stations the trains change at, in order.
     pub vias: Vec<String>,
-    /// The untracked legs before the first train, and after the last.
+    /// Every station a train is boarded at or left, in order, without the
+    /// journey's own ends.
+    pub stations: Vec<String>,
+    /// The networks of the timetabled rides.
+    pub networks: Vec<String>,
+    /// The untracked legs before the first ride planned, and after the last.
     pub leading: Vec<SourceLeg>,
     pub trailing: Vec<SourceLeg>,
-    /// The first train's booked departure, and the last train's booked
-    /// arrival.
+    /// The first ride's planned departure, and the last one's planned
+    /// arrival (a train's booked times).
     pub first_departure: DateTime<Utc>,
     pub last_arrival: Option<DateTime<Utc>>,
+    /// Whether to plan with the Tube, DLR and tram timetables.
+    pub transit: bool,
+    /// How long after the first ride the first train left: 0 when that is
+    /// the first ride.
+    pub first_train_after: Duration,
     /// The train legs as the plan sweep's usual itinerary.
     pub usual: UsualItinerary,
 }
@@ -150,10 +183,12 @@ pub fn london_instant(date: NaiveDate, time: NaiveTime) -> DateTime<Utc> {
 }
 
 /// The train legs (with their stations, `ends`) as the plan sweep's usual
-/// itinerary: London clock times, days counted from the first train's
-/// date.
-fn usual_itinerary(trains: &[&SourceLeg], ends: &[(String, String)]) -> UsualItinerary {
-    let base_date = trains[0].service_date;
+/// itinerary: London clock times, days counted from `base_date`.
+fn usual_itinerary(
+    trains: &[&SourceLeg],
+    ends: &[(String, String)],
+    base_date: NaiveDate,
+) -> UsualItinerary {
     UsualItinerary {
         legs: trains
             .iter()
@@ -192,6 +227,71 @@ fn usual_itinerary(trains: &[&SourceLeg], ends: &[(String, String)]) -> UsualIti
     }
 }
 
+/// Whether `leg` is a Tube, DLR or tram ride that can be planned again: one
+/// with its timetable link and both stops.
+fn is_timetabled_ride(leg: &SourceLeg) -> bool {
+    leg.kind == LEG_KIND_UNTRACKED
+        && leg.transit_network.is_some()
+        && leg.origin_stop_id.is_some()
+        && leg.destination_stop_id.is_some()
+}
+
+/// A ride the search plans again: its place among the legs, and where and
+/// when it is boarded and left.
+struct Ride {
+    index: usize,
+    from: String,
+    departure: DateTime<Utc>,
+    to: String,
+    arrival: Option<DateTime<Utc>>,
+}
+
+/// The trains and timetabled rides of `legs`, in order.
+fn planned_rides(legs: &[SourceLeg]) -> Result<Vec<Ride>, Unsupported> {
+    let mut rides: Vec<Ride> = Vec::new();
+    for (index, leg) in legs.iter().enumerate() {
+        let (from, to, departure, arrival) = if leg.kind == LEG_KIND_TRAIN {
+            (
+                crs(leg.origin_crs.as_ref()),
+                crs(leg.destination_crs.as_ref()),
+                leg.booked_departure,
+                leg.booked_arrival,
+            )
+        } else if is_timetabled_ride(leg) {
+            if leg.planned_arrival.is_none() {
+                return Err(Unsupported::Incomplete);
+            }
+            (
+                leg.origin_stop_id.clone(),
+                leg.destination_stop_id.clone(),
+                leg.planned_departure,
+                leg.planned_arrival,
+            )
+        } else {
+            continue;
+        };
+        let (Some(from), Some(to), Some(departure)) = (from, to, departure) else {
+            return Err(Unsupported::Incomplete);
+        };
+        let dwell = Duration::minutes(WAYPOINT_DWELL_MINUTES);
+        if rides
+            .last()
+            .and_then(|ride| ride.arrival)
+            .is_some_and(|arrival| departure - arrival > dwell)
+        {
+            return Err(Unsupported::Waypoints);
+        }
+        rides.push(Ride {
+            index,
+            from,
+            departure,
+            to,
+            arrival,
+        });
+    }
+    Ok(rides)
+}
+
 /// The route of `legs` (see the module doc).
 pub fn shape(legs: &[SourceLeg]) -> Result<Shape, Unsupported> {
     if legs.iter().any(|leg| {
@@ -201,19 +301,18 @@ pub fn shape(legs: &[SourceLeg]) -> Result<Shape, Unsupported> {
     }) {
         return Err(Unsupported::Irish);
     }
-    if legs.iter().any(|leg| leg.transit_network.is_some()) {
-        return Err(Unsupported::Transit);
-    }
+    let transit = legs.iter().any(is_timetabled_ride);
     let trains: Vec<&SourceLeg> = legs
         .iter()
         .filter(|leg| leg.kind == LEG_KIND_TRAIN)
         .collect();
-    let (Some(first_index), Some(last_index)) = (
-        legs.iter().position(|leg| leg.kind == LEG_KIND_TRAIN),
-        legs.iter().rposition(|leg| leg.kind == LEG_KIND_TRAIN),
-    ) else {
-        return Err(Unsupported::Incomplete);
-    };
+    if trains.is_empty() {
+        return Err(if transit {
+            Unsupported::Transit
+        } else {
+            Unsupported::Incomplete
+        });
+    }
     let mut ends = Vec::with_capacity(trains.len());
     for train in &trains {
         let (Some(origin), Some(destination)) = (
@@ -227,12 +326,13 @@ pub fn shape(legs: &[SourceLeg]) -> Result<Shape, Unsupported> {
         }
         ends.push((origin, destination));
     }
-    for pair in trains.windows(2) {
-        if let (Some(arrival), Some(departure)) = (pair[0].booked_arrival, pair[1].booked_departure)
-            && departure - arrival > Duration::minutes(WAYPOINT_DWELL_MINUTES)
-        {
-            return Err(Unsupported::Waypoints);
-        }
+    let rides = planned_rides(legs)?;
+    let (Some(first), Some(last)) = (rides.first(), rides.last()) else {
+        return Err(Unsupported::Incomplete);
+    };
+    let (origin, destination) = (first.from.clone(), last.to.clone());
+    if transit && origin == destination {
+        return Err(Unsupported::Incomplete);
     }
     let untracked = |range: &[SourceLeg]| -> Result<Vec<SourceLeg>, Unsupported> {
         range
@@ -247,33 +347,54 @@ pub fn shape(legs: &[SourceLeg]) -> Result<Shape, Unsupported> {
             })
             .collect()
     };
-    let leading = untracked(&legs[..first_index])?;
-    let trailing = untracked(&legs[last_index + 1..])?;
-    let origin = ends[0].0.clone();
-    let destination = ends[ends.len() - 1].1.clone();
-    let mut vias: Vec<String> = Vec::new();
-    for pair in ends.windows(2) {
-        for code in [&pair[0].1, &pair[1].0] {
-            if *code != origin && *code != destination && vias.last() != Some(code) {
-                vias.push(code.clone());
-            }
-        }
-    }
-    let first_departure = trains[0].booked_departure.unwrap_or_default();
-    let usual = usual_itinerary(&trains, &ends);
+    let leading = untracked(&legs[..first.index])?;
+    let trailing = untracked(&legs[last.index + 1..])?;
+    let between = |codes: Vec<&String>| -> Vec<String> {
+        let mut codes: Vec<String> = codes
+            .into_iter()
+            .filter(|code| **code != origin && **code != destination)
+            .cloned()
+            .collect();
+        codes.dedup();
+        codes
+    };
+    let vias = between(
+        ends.windows(2)
+            .flat_map(|pair| [&pair[0].1, &pair[1].0])
+            .collect(),
+    );
+    let stations = between(ends.iter().flat_map(|(from, to)| [from, to]).collect());
+    let mut networks: Vec<String> = legs
+        .iter()
+        .filter(|leg| is_timetabled_ride(leg))
+        .filter_map(|leg| leg.transit_network.clone())
+        .collect();
+    networks.sort();
+    networks.dedup();
+    // A ride first: the day asked for is that ride's, not the train's.
+    let base_date = if transit {
+        london_clock(first.departure).0
+    } else {
+        trains[0].service_date
+    };
+    let first_train = trains[0].booked_departure.unwrap_or(first.departure);
     Ok(Shape {
         origin,
         destination,
         vias,
+        stations,
+        networks,
         leading,
         trailing,
-        first_departure,
-        last_arrival: trains[trains.len() - 1].booked_arrival,
-        usual,
+        first_departure: first.departure,
+        last_arrival: last.arrival,
+        transit,
+        first_train_after: first_train - first.departure,
+        usual: usual_itinerary(&trains, &ends, base_date),
     })
 }
 
-/// The day to plan when none is asked for: today if the first train's
+/// The day to plan when none is asked for: today if the first ride's
 /// clock time is still ahead today, else tomorrow.
 pub fn default_date(time: NaiveTime, now: DateTime<Utc>) -> NaiveDate {
     let (today, _) = london_clock(now);
@@ -284,11 +405,17 @@ pub fn default_date(time: NaiveTime, now: DateTime<Utc>) -> NaiveDate {
     }
 }
 
-/// The usual itinerary for a search at `time`, the first train's time
-/// having been `original`. At another time the same trains are no longer
-/// what was asked for: their UIDs are dropped, and "the same operator
-/// within 5 minutes" means within 5 minutes of `time`.
-pub fn usual_at(usual: &UsualItinerary, time: NaiveTime, original: NaiveTime) -> UsualItinerary {
+/// The usual itinerary for a search at `time`, the first ride's time having
+/// been `original`, and the first train having left `first_train_after`
+/// it. At another time the same trains are no longer what was asked for:
+/// their UIDs are dropped, and "the same operator within 5 minutes" means
+/// within 5 minutes of `time` and that gap.
+pub fn usual_at(
+    usual: &UsualItinerary,
+    time: NaiveTime,
+    original: NaiveTime,
+    first_train_after: Duration,
+) -> UsualItinerary {
     let mut usual = usual.clone();
     if time == original {
         return usual;
@@ -297,44 +424,89 @@ pub fn usual_at(usual: &UsualItinerary, time: NaiveTime, original: NaiveTime) ->
         leg.train_uid = None;
     }
     if let Some(first) = usual.legs.first_mut() {
-        first.departs = Some(time);
-        first.departs_day_offset = 0;
+        let (departs, seconds_over) = time.overflowing_add_signed(first_train_after);
+        first.departs = Some(departs);
+        first.departs_day_offset = i16::try_from(seconds_over / 86_400).unwrap_or(0);
     }
     usual
+}
+
+/// Whether a way that leaves at `departure` is the wrong side of the night
+/// for someone who asked for `target`: over [`REPEAT_WITHIN_MINUTES`] later,
+/// with the end of a night ([`NIGHT_ENDS_MINUTE`]) in between, or in the
+/// night after. A long wait within one day is not: a rare service is still
+/// the answer.
+pub fn after_the_night(target: DateTime<Utc>, departure: DateTime<Utc>) -> bool {
+    let day = |at| {
+        let (date, time) = london_clock(at);
+        if time.hour() * 60 + time.minute() < NIGHT_ENDS_MINUTE {
+            date - Duration::days(1)
+        } else {
+            date
+        }
+    };
+    let wait = departure - target;
+    // From 04:00 to midnight is 20 hours.
+    wait > Duration::minutes(REPEAT_WITHIN_MINUTES)
+        && (day(departure) > day(target) || wait > Duration::hours(20))
 }
 
 /// The choice among `options` for a search from `target` on `date`: the
 /// plan sweep's ([`regular_plan::choose`]), except that the target's best
 /// and the alternatives never leave before `target` (the search starts
 /// [`regular_plan::SAME_OPERATOR_WINDOW_MINUTES`] earlier, so that the
-/// same operator's train a few minutes early is found).
+/// same operator's train a few minutes early is found). With
+/// `not_after_the_night`, the choice is never one [`after_the_night`],
+/// whatever the reason: the usual train may be the next night's. The
+/// alternatives may be.
 pub fn pick(
     usual: &UsualItinerary,
     date: NaiveDate,
     target: DateTime<Utc>,
+    not_after_the_night: bool,
     options: &[PlanOption],
 ) -> Option<(usize, ChoiceReason, Vec<usize>)> {
-    let (choice, reason, _) = regular_plan::choose(Some(usual), "depart_after", date, options)?;
+    let subset = |indexes: &[usize]| subset(options, indexes);
+    let soon = |index: &usize| {
+        !(not_after_the_night && after_the_night(target, options[*index].departure))
+    };
+    let near: Vec<usize> = (0..options.len()).filter(soon).collect();
+    let (choice, reason, _) =
+        regular_plan::choose(Some(usual), "depart_after", date, &subset(&near))?;
+    let choice = near[choice];
     let on_time: Vec<usize> = (0..options.len())
         .filter(|&index| options[index].departure >= target)
         .collect();
-    let subset = |indexes: &[usize]| -> Vec<PlanOption> {
-        indexes
-            .iter()
-            .map(|&index| options[index].clone())
-            .collect()
-    };
     let choice = if reason == ChoiceReason::Best {
-        regular_plan::choose(None, "depart_after", date, &subset(&on_time))
-            .map_or(choice, |(best, _, _)| on_time[best])
+        let near: Vec<usize> = on_time.iter().copied().filter(soon).collect();
+        regular_plan::choose(None, "depart_after", date, &subset(&near))
+            .map_or(choice, |(best, _, _)| near[best])
     } else {
         choice
     };
-    let rest: Vec<usize> = on_time
-        .into_iter()
-        .filter(|&index| index != choice)
+    let alternatives = alternatives(date, target, Some(choice), options);
+    Some((choice, reason, alternatives))
+}
+
+fn subset(options: &[PlanOption], indexes: &[usize]) -> Vec<PlanOption> {
+    indexes
+        .iter()
+        .map(|&index| options[index].clone())
+        .collect()
+}
+
+/// The alternatives among `options` to `choice`, or all there is to offer
+/// when [`pick`] made none: none leaves before `target`.
+pub fn alternatives(
+    date: NaiveDate,
+    target: DateTime<Utc>,
+    choice: Option<usize>,
+    options: &[PlanOption],
+) -> Vec<usize> {
+    let rest: Vec<usize> = (0..options.len())
+        .filter(|&index| options[index].departure >= target && Some(index) != choice)
         .collect();
-    let alternatives = regular_plan::choose(None, "depart_after", date, &subset(&rest))
+    regular_plan::choose(None, "depart_after", date, &subset(options, &rest))
         .map(|(first, _, others)| {
             std::iter::once(first)
                 .chain(others)
@@ -342,8 +514,75 @@ pub fn pick(
                 .map(|index| rest[index])
                 .collect()
         })
-        .unwrap_or_default();
-    Some((choice, reason, alternatives))
+        .unwrap_or_default()
+}
+
+/// The best way there found by one attempt: the choice, why, and the
+/// alternatives, whole (with the shape's untracked legs), and what it was
+/// planned via.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt {
+    pub reason: ChoiceReason,
+    pub choice: PlanOption,
+    pub alternatives: Vec<PlanOption>,
+    pub via: Vec<String>,
+}
+
+/// Whether two options are the same way there: the same trains, whatever
+/// the rides to and from them, or with no train the same option.
+fn same_trains(a: &PlanOption, b: &PlanOption) -> bool {
+    let trains = a.train_key();
+    a == b || (!trains.is_empty() && trains == b.train_key())
+}
+
+/// Adds `option` to `found`, which has each set of trains once, leaving as
+/// late as it was found to.
+pub fn add_way(found: &mut Vec<PlanOption>, option: PlanOption) {
+    match found.iter_mut().find(|seen| same_trains(seen, &option)) {
+        Some(seen) if option.departure > seen.departure => *seen = option,
+        Some(_) => {}
+        None => found.push(option),
+    }
+}
+
+impl Attempt {
+    /// Whether to look at the way without the usual changes too: on a day a
+    /// line is closed, going through them can be a long way round. Only for
+    /// a journey with `transit`, when none of the usual trains was found,
+    /// and while planning has not taken [`SECOND_ATTEMPT_WITHIN`] yet.
+    pub fn look_on(&self, transit: bool, taken: std::time::Duration) -> bool {
+        transit
+            && self.reason == ChoiceReason::Best
+            && !self.via.is_empty()
+            && taken < SECOND_ATTEMPT_WITHIN
+    }
+
+    /// The better of two attempts: the usual trains, else the same
+    /// operator, else the best, and of two alike the one that arrives
+    /// first. The other's choice becomes its first alternative.
+    #[must_use]
+    pub fn or_better(self, other: Self) -> Self {
+        let rank = |attempt: &Self| {
+            let reason = match attempt.reason {
+                ChoiceReason::Usual => 0,
+                ChoiceReason::SameOperator => 1,
+                ChoiceReason::Best => 2,
+            };
+            (reason, attempt.choice.arrival)
+        };
+        let (mut kept, left) = if rank(&other) < rank(&self) {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        if !same_trains(&kept.choice, &left.choice) {
+            kept.alternatives
+                .retain(|option| !same_trains(option, &left.choice));
+            kept.alternatives.insert(0, left.choice);
+            kept.alternatives.truncate(regular_plan::MAX_ALTERNATIVES);
+        }
+        kept
+    }
 }
 
 fn shifted(leg: &SourceLeg, by: Duration) -> PlanLeg {
@@ -359,13 +598,18 @@ fn shifted(leg: &SourceLeg, by: Duration) -> PlanLeg {
         destination_stop_id: leg.destination_stop_id.clone(),
         planned_departure: leg.planned_departure.unwrap_or_default() + by,
         planned_arrival: leg.planned_arrival.unwrap_or_default() + by,
+        // A ride with its timetable link is planned again, never kept.
+        transit_network: None,
+        transit_line_id: None,
+        headsign: None,
     }
 }
 
 /// `option` with the shape's untracked legs around it: the leading ones
 /// moved by as much as the first train's departure moved, the trailing
 /// ones by as much as the last train's arrival moved (else the first
-/// train's move).
+/// train's move). Planned with transit, they move with the whole option,
+/// which may start or end with a Tube ride or a walk.
 pub fn with_untracked(shape: &Shape, option: PlanOption) -> PlanOption {
     let trains = || {
         option.legs.iter().filter_map(|leg| match leg {
@@ -375,12 +619,17 @@ pub fn with_untracked(shape: &Shape, option: PlanOption) -> PlanOption {
             PlanLeg::Untracked { .. } => None,
         })
     };
-    let Some((first_departure, _)) = trains().next() else {
-        return option;
+    let (first_departure, arrival) = if shape.transit {
+        (option.departure, Some(option.arrival))
+    } else {
+        let Some((first_departure, _)) = trains().next() else {
+            return option;
+        };
+        (first_departure, trains().next_back().map(|(_, at)| at))
     };
     let lead_by = first_departure - shape.first_departure;
-    let trail_by = match (trains().next_back(), shape.last_arrival) {
-        (Some((_, arrival)), Some(original)) => arrival - original,
+    let trail_by = match (arrival, shape.last_arrival) {
+        (Some(arrival), Some(original)) => arrival - original,
         _ => lead_by,
     };
     let legs: Vec<PlanLeg> = shape
@@ -485,6 +734,112 @@ mod tests {
         ]
     }
 
+    fn tube(from: &str, to: &str, dep: (u32, u32), arr: (u32, u32)) -> SourceLeg {
+        SourceLeg {
+            transit_mode: Some("tube".to_string()),
+            line_name: Some("Victoria".to_string()),
+            origin_stop_id: Some(from.to_string()),
+            destination_stop_id: Some(to.to_string()),
+            transit_network: Some("tfl".to_string()),
+            ..walk("", "", dep, arr)
+        }
+    }
+
+    const EUSTON: &str = "940GZZLUEUS";
+    const VICTORIA: &str = "940GZZLUVIC";
+
+    #[test]
+    fn a_shape_with_rides_runs_from_the_first_to_the_last() {
+        let to_train = train("G00001", "SN", "VIC", "BTN", (8, 30), (9, 30));
+        let from_train = train("W00001", "LN", "MKC", "EUS", (7, 0), (7, 35));
+        let ride = tube(EUSTON, VICTORIA, (7, 45), (7, 55));
+
+        let first = shape(&[
+            walk("Home", "Euston", (7, 30), (7, 40)),
+            ride.clone(),
+            to_train.clone(),
+            walk("Brighton", "Office", (9, 35), (9, 50)),
+        ])
+        .unwrap();
+        assert_eq!(
+            (first.origin.as_str(), first.destination.as_str()),
+            (EUSTON, "BTN")
+        );
+        assert!(first.transit && first.vias.is_empty());
+        assert_eq!((first.leading.len(), first.trailing.len()), (1, 1));
+        assert_eq!(first.first_departure, at(7, 45));
+        assert_eq!(first.first_train_after, Duration::minutes(45));
+
+        let last = shape(&[from_train.clone(), ride.clone()]).unwrap();
+        assert_eq!(
+            (last.origin.as_str(), last.destination.as_str()),
+            ("MKC", VICTORIA)
+        );
+        assert_eq!(last.last_arrival, Some(at(7, 55)));
+        assert_eq!(last.first_train_after, Duration::zero());
+
+        let middle = shape(&[from_train.clone(), ride.clone(), to_train.clone()]).unwrap();
+        assert_eq!(
+            (middle.origin.as_str(), middle.destination.as_str()),
+            ("MKC", "BTN")
+        );
+        assert_eq!(middle.vias, ["EUS", "VIC"]);
+        assert!(middle.leading.is_empty() && middle.trailing.is_empty());
+
+        // With no timetable link it is kept, as a bus is.
+        let mut plain = ride.clone();
+        plain.transit_network = None;
+        let kept = shape(&[plain, to_train.clone()]).unwrap();
+        assert!(!kept.transit);
+        assert_eq!((kept.origin.as_str(), kept.leading.len()), ("VIC", 1));
+
+        assert_eq!(
+            shape(std::slice::from_ref(&ride)),
+            Err(Unsupported::Transit)
+        );
+        // Out and back.
+        assert_eq!(
+            shape(&[
+                ride.clone(),
+                train("G00001", "SN", "VIC", "CLJ", (8, 0), (8, 6)),
+                train("G00002", "SN", "CLJ", "VIC", (8, 20), (8, 26)),
+                tube(VICTORIA, EUSTON, (8, 35), (8, 45)),
+            ]),
+            Err(Unsupported::Incomplete)
+        );
+        // Two hours at Victoria is a visit, after a ride too.
+        assert_eq!(
+            shape(&[ride, train("G00003", "SN", "VIC", "BTN", (9, 56), (11, 0))]),
+            Err(Unsupported::Waypoints)
+        );
+    }
+
+    #[test]
+    fn a_ride_first_moves_the_trains_time_with_it() {
+        let shape = shape(&[
+            tube(EUSTON, VICTORIA, (23, 40), (23, 50)),
+            SourceLeg {
+                service_date: date().succ_opt().unwrap(),
+                booked_departure: Some(at_on(date().succ_opt().unwrap(), 0, 10)),
+                booked_arrival: Some(at_on(date().succ_opt().unwrap(), 1, 10)),
+                ..train("G00001", "SN", "VIC", "BTN", (0, 0), (0, 0))
+            },
+        ])
+        .unwrap();
+        // Days are counted from the ride's.
+        let clock = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert_eq!(shape.usual.legs[0].departs_day_offset, 1);
+        let at_time = |time| {
+            let first = usual_at(&shape.usual, time, clock(23, 40), shape.first_train_after)
+                .legs
+                .remove(0);
+            (first.departs.unwrap(), first.departs_day_offset)
+        };
+        assert_eq!(at_time(clock(23, 40)), (clock(0, 10), 1));
+        assert_eq!(at_time(clock(23, 35)), (clock(0, 5), 1));
+        assert_eq!(at_time(clock(22, 0)), (clock(22, 30), 0));
+    }
+
     fn plan_train(
         uid: &str,
         op: &str,
@@ -560,13 +915,14 @@ mod tests {
     }
 
     #[test]
-    fn irish_transit_waypoint_and_incomplete_journeys_are_unsupported() {
+    fn irish_waypoint_and_incomplete_journeys_are_unsupported() {
         let mut irish = two_legs();
         irish[1].train_uid = Some("ie:A120".to_string());
         assert_eq!(shape(&irish), Err(Unsupported::Irish));
         let mut transit = two_legs();
         transit[3].transit_network = Some("metrolink".to_string());
-        assert_eq!(shape(&transit), Err(Unsupported::Transit));
+        // Without its stops it can't be planned again, so it is kept.
+        assert_eq!(shape(&transit).unwrap().trailing.len(), 1);
         // Three hours at Clapham Junction is a visit, not a change.
         let mut waypoint = two_legs();
         waypoint[2].booked_departure = Some(at(11, 16));
@@ -673,33 +1029,183 @@ mod tests {
             one("G00003", "GW", (8, 14), (8, 41)),
             one("W00004", "SW", (8, 40), (9, 10)),
         ];
-        let (choice, reason, alternatives) = pick(&usual(), date(), target, &options).unwrap();
+        let (choice, reason, alternatives) =
+            pick(&usual(), date(), target, false, &options).unwrap();
         assert_eq!((choice, reason), (1, ChoiceReason::Usual));
         // Never one leaving before the time asked for.
         assert_eq!(alternatives, [2, 3]);
 
         // The usual train doesn't run: SW's 08:09 is 3 minutes off.
         let without: Vec<_> = [0, 2, 3].map(|i| options[i].clone()).to_vec();
-        let (choice, reason, alternatives) = pick(&usual(), date(), target, &without).unwrap();
+        let (choice, reason, alternatives) =
+            pick(&usual(), date(), target, false, &without).unwrap();
         assert_eq!((choice, reason), (0, ChoiceReason::SameOperator));
         assert_eq!(alternatives, [1, 2]);
 
         // No SW train near: the earliest arrival from the time asked.
         let others: Vec<_> = [2, 3].map(|i| options[i].clone()).to_vec();
-        let (choice, reason, alternatives) = pick(&usual(), date(), target, &others).unwrap();
+        let (choice, reason, alternatives) =
+            pick(&usual(), date(), target, false, &others).unwrap();
         assert_eq!((choice, reason), (0, ChoiceReason::Best));
         assert_eq!(alternatives, [1]);
-        assert!(pick(&usual(), date(), target, &[]).is_none());
+        assert!(pick(&usual(), date(), target, false, &[]).is_none());
+
+        // At 23:50 a train after the night is no choice, the usual one
+        // neither; it stays an alternative. By day a long wait is fine.
+        let next = date() + Duration::days(1);
+        let late = at(23, 50);
+        let mut morning = one("W00002", "SW", (8, 12), (8, 45));
+        morning.departure = at_on(next, 8, 12);
+        morning.arrival = at_on(next, 8, 45);
+        let mut night = one("G00003", "GW", (8, 9), (8, 50));
+        night.departure = at_on(next, 0, 20);
+        night.arrival = at_on(next, 9, 0);
+        let options = [morning, night];
+        let (choice, reason, alternatives) = pick(&usual(), date(), late, true, &options).unwrap();
+        assert_eq!((choice, reason), (1, ChoiceReason::Best));
+        assert_eq!(alternatives, [0]);
+        assert!(pick(&usual(), date(), late, true, &options[..1]).is_none());
+        // With no choice, what was found is still there to offer.
+        assert_eq!(alternatives_to(None, late, &options[..1]), [0]);
+        assert_eq!(
+            alternatives_to(None, at_on(next, 8, 13), &options[..1]),
+            [] as [usize; 0]
+        );
+        assert!(pick(&usual(), date(), late, false, &options[..1]).is_some());
+    }
+
+    #[test]
+    fn of_two_attempts_the_usual_way_wins_and_the_other_is_offered_first() {
+        let attempt = |reason, uid: &str, arr: (u32, u32), others: &[&str]| Attempt {
+            reason,
+            choice: one(uid, "SW", (7, 50), arr),
+            alternatives: others
+                .iter()
+                .map(|uid| one(uid, "SW", (8, 0), (9, 0)))
+                .collect(),
+            via: vec!["CLJ".to_string()],
+        };
+        let trains = |attempt: &Attempt| -> Vec<String> {
+            std::iter::once(&attempt.choice)
+                .chain(&attempt.alternatives)
+                .map(|option| option.train_key()[0].0.clone())
+                .collect()
+        };
+        let best = attempt(ChoiceReason::Best, "B", (8, 30), &["X", "Y"]);
+        let quicker = attempt(ChoiceReason::Best, "Q", (8, 29), &["B", "Z"]);
+        let level = attempt(ChoiceReason::Best, "L", (8, 30), &[]);
+        let operator = attempt(ChoiceReason::SameOperator, "O", (8, 45), &["Z"]);
+        let usual = attempt(ChoiceReason::Usual, "U", (8, 50), &[]);
+        let better = |a: &Attempt, b: &Attempt| trains(&a.clone().or_better(b.clone()));
+        assert_eq!(better(&best, &quicker), ["Q", "B", "Z"]);
+        assert_eq!(better(&best, &level), ["B", "L", "X", "Y"]);
+        assert_eq!(better(&best, &operator), ["O", "B", "Z"]);
+        assert_eq!(better(&operator, &usual), ["U", "O"]);
+        // The same trains again are not an alternative.
+        assert_eq!(better(&best, &best), ["B", "X", "Y"]);
+        let full = attempt(ChoiceReason::Best, "F", (8, 20), &["1", "2", "3", "4"]);
+        assert_eq!(better(&best, &full), ["F", "B", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn a_way_found_twice_is_listed_once_with_the_later_ride() {
+        let leaving = |uid: &str, dep: (u32, u32)| {
+            let mut way = one(uid, "SW", (8, 40), (9, 10));
+            way.departure = at(dep.0, dep.1);
+            way
+        };
+        let without_train = |dep: (u32, u32)| {
+            let mut way = leaving("X", dep);
+            way.legs.clear();
+            way
+        };
+        let mut found = Vec::new();
+        for way in [
+            leaving("A", (8, 0)),
+            leaving("B", (8, 5)),
+            // The same trains with a later ride, then an earlier one.
+            leaving("A", (8, 10)),
+            leaving("B", (8, 1)),
+            // No train: only the very same option is the same way.
+            without_train((8, 2)),
+            without_train((8, 2)),
+            without_train((8, 4)),
+        ] {
+            add_way(&mut found, way);
+        }
+        assert_eq!(
+            found,
+            [
+                leaving("A", (8, 10)),
+                leaving("B", (8, 5)),
+                without_train((8, 2)),
+                without_train((8, 4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_attempt_needs_a_ride_a_poor_first_one_and_time() {
+        let soon = std::time::Duration::from_millis(1999);
+        let attempt = |reason, via: &[&str]| Attempt {
+            reason,
+            choice: one("B", "SW", (7, 50), (8, 30)),
+            alternatives: Vec::new(),
+            via: via.iter().map(|code| (*code).to_string()).collect(),
+        };
+        let best = attempt(ChoiceReason::Best, &["CLJ"]);
+        assert!(best.look_on(true, soon));
+        assert!(!best.look_on(true, SECOND_ATTEMPT_WITHIN));
+        assert!(!best.look_on(false, soon));
+        assert!(!attempt(ChoiceReason::Best, &[]).look_on(true, soon));
+        assert!(!attempt(ChoiceReason::Usual, &["CLJ"]).look_on(true, soon));
+        assert!(!attempt(ChoiceReason::SameOperator, &["CLJ"]).look_on(true, soon));
+    }
+
+    fn alternatives_to(
+        choice: Option<usize>,
+        target: DateTime<Utc>,
+        options: &[PlanOption],
+    ) -> Vec<usize> {
+        alternatives(date(), target, choice, options)
+    }
+
+    #[test]
+    fn only_a_wait_through_the_night_is_too_long() {
+        let next = date() + Duration::days(1);
+        let day = |h, m| at_on(date(), h, m);
+        let next = |h, m| at_on(next, h, m);
+        for (target, departure, too_late) in [
+            (day(9, 0), day(12, 10), false),
+            (day(4, 0), day(23, 59), false),
+            (day(22, 0), next(0, 30), false),
+            (day(3, 30), day(5, 20), false),
+            (day(0, 10), day(6, 0), true),
+            (day(2, 30), day(5, 30), true),
+            (day(22, 0), next(5, 30), true),
+            // The same train a day on, at any hour.
+            (day(0, 10), day(23, 50), true),
+            (day(4, 10), next(3, 50), true),
+            (day(12, 0), next(11, 50), true),
+        ] {
+            assert_eq!(
+                after_the_night(target, departure),
+                too_late,
+                "{target} {departure}"
+            );
+        }
     }
 
     #[test]
     fn a_later_time_looks_for_the_operator_near_it() {
         let original = NaiveTime::from_hms_opt(8, 12, 0).unwrap();
-        assert_eq!(usual_at(&usual(), original, original), usual());
+        let no_gap = Duration::zero();
+        assert_eq!(usual_at(&usual(), original, original, no_gap), usual());
         let later = usual_at(
             &usual(),
             NaiveTime::from_hms_opt(8, 40, 0).unwrap(),
             original,
+            no_gap,
         );
         // The usual train itself, found from 08:35, is not what was asked.
         let options = vec![
@@ -707,7 +1213,7 @@ mod tests {
             one("G00003", "GW", (8, 38), (8, 59)),
             one("W00004", "SW", (8, 42), (9, 10)),
         ];
-        let (choice, reason, _) = pick(&later, date(), at(8, 40), &options).unwrap();
+        let (choice, reason, _) = pick(&later, date(), at(8, 40), false, &options).unwrap();
         assert_eq!((choice, reason), (2, ChoiceReason::SameOperator));
     }
 }
