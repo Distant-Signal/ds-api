@@ -1291,6 +1291,11 @@ attribution?: Array<TransitAttribution>, total: number, delayed: number, cancell
 export type HistoryRetention = { historyRetentionDays: number, dailyStatsRetentionDays: number, halfHourlyStatsRetentionHours: number, };
 
 /**
+ * What caused an incident: `data::incident_cause::CAUSES`.
+ */
+export type IncidentCause = "signal_failure" | "points_failure" | "track_fault" | "power_supply_failure" | "level_crossing_failure" | "train_fault" | "engineering_works" | "bridge_strike" | "landslip" | "flooding" | "severe_weather" | "obstruction_on_line" | "animal_on_line" | "trespass" | "fire" | "emergency_services_incident" | "vandalism" | "industrial_action" | "staff_shortage" | "operational_incident";
+
+/**
  * Renders `serde_json::Value` field-by-field via `json!()`, exactly like
  * `crates/api/src/render.rs::status_to_json` -- deliberately NOT
  * `#[derive(Serialize)] #[serde(rename_all = "camelCase")]` on a struct
@@ -1303,7 +1308,11 @@ export type HistoryRetention = { historyRetentionDays: number, dailyStatsRetenti
  * `GET /public/incidents/{incidentId}`. `description` is raw HTML.
  * `currentlyAffectsLines` is computed per request and may be empty.
  */
-export type IncidentDetail = { incidentId: string, summary: string, description: string, operators: Array<string>, affectedStations: Array<string>, priority: number, validityPeriods: Array<ValidityPeriod>, isPlanned: boolean, isCleared: boolean, firstSeenAt: string, fetchedAt: string, sourceRemovedAt: string | null, currentlyAffectsLines: Array<IncidentLineRef>, history: Array<IncidentHistoryEntry>, state: IncidentState, startsAt: string | null, validityEndedAt: string | null, };
+export type IncidentDetail = { incidentId: string, summary: string, description: string, operators: Array<string>, affectedStations: Array<string>, priority: number, 
+/**
+ * As [`IncidentSummaryJson::cause`].
+ */
+cause: IncidentCause | null, validityPeriods: Array<ValidityPeriod>, isPlanned: boolean, isCleared: boolean, firstSeenAt: string, fetchedAt: string, sourceRemovedAt: string | null, currentlyAffectsLines: Array<IncidentLineRef>, history: Array<IncidentHistoryEntry>, state: IncidentState, startsAt: string | null, validityEndedAt: string | null, };
 
 /**
  * One earlier version of an incident, as the feed published it.
@@ -1330,7 +1339,13 @@ nextCursor: string | null,
 /**
  * Every match across all pages; first page only, `null` with `after`.
  */
-total: number | null, };
+total: number | null, 
+/**
+ * With `cause`: how many incidents match the other filters but have no
+ * known cause, so aren't in the results. First page only; `null` with
+ * `after`, without `cause`, or when `cause` includes `none`.
+ */
+withoutCause: number | null, };
 
 /**
  * Where an incident stands: `queries::IncidentState::as_str`.
@@ -1341,7 +1356,12 @@ export type IncidentState = "active" | "upcoming" | "ended" | "cleared";
  * One row of `GET /public/incidents`: lighter than [`IncidentDetailJson`]
  * (no description, validity periods, history or current lines).
  */
-export type IncidentSummary = { incidentId: string, summary: string, operators: Array<string>, affectedStations: Array<string>, affectedLines: Array<string>, priority: number, isPlanned: boolean, isCleared: boolean, firstSeenAt: string, fetchedAt: string, sourceRemovedAt: string | null, state: IncidentState, startsAt: string | null, validityEndedAt: string | null, };
+export type IncidentSummary = { incidentId: string, summary: string, operators: Array<string>, affectedStations: Array<string>, affectedLines: Array<string>, priority: number, 
+/**
+ * What caused it, read by software from the operator's text; `null`
+ * when that isn't known.
+ */
+cause: IncidentCause | null, isPlanned: boolean, isCleared: boolean, firstSeenAt: string, fetchedAt: string, sourceRemovedAt: string | null, state: IncidentState, startsAt: string | null, validityEndedAt: string | null, };
 
 /**
  * `state`, `startsAt` and `validityEndedAt` (2026-10-20), shared by a list

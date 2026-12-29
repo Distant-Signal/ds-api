@@ -25,6 +25,7 @@ use crate::app::{App, Router};
 use crate::auth::OptionalAuthenticatedUser;
 use crate::data::config::LineCatalogue;
 use crate::data::custom_lines;
+use crate::data::incident_cause;
 use crate::data::queries;
 use crate::data::recently_cleared::{self, ExpectedEnd, Placement};
 use crate::render::ValidityPeriodJson;
@@ -123,6 +124,10 @@ struct IncidentSearchParams {
     /// `MAX_INCIDENT_SEARCH_QUERY_CHARS` is a `400`. See
     /// `queries::incident_search_tsquery`.
     q: Option<String>,
+    /// Optional. Comma-separated causes (`data::incident_cause::CAUSES`),
+    /// matched as "any of"; `none` is an incident with no known cause.
+    /// Anything else is a `400`.
+    cause: Option<String>,
 }
 
 /// Longest `q` accepted, in characters. Generous for any real search, and
@@ -280,6 +285,10 @@ pub(crate) struct IncidentSummaryJson {
     affected_stations: Vec<String>,
     affected_lines: Vec<String>,
     priority: i32,
+    /// What caused it, read by software from the operator's text; `null`
+    /// when that isn't known.
+    #[ts(as = "Option<crate::ts_values::IncidentCause>")]
+    cause: Option<&'static str>,
     is_planned: bool,
     is_cleared: bool,
     first_seen_at: String,
@@ -306,6 +315,7 @@ fn incident_summary_json(
         affected_stations: row.affected_stations.clone(),
         affected_lines: row.affected_lines.clone(),
         priority: row.priority,
+        cause: incident_cause::served(row.extracted_category.as_deref()),
         is_planned: row.is_planned,
         is_cleared: row.is_cleared,
         first_seen_at: row.first_seen_at.to_rfc3339(),
@@ -324,6 +334,10 @@ pub(crate) struct IncidentSearchResponse {
     next_cursor: Option<String>,
     /// Every match across all pages; first page only, `null` with `after`.
     total: Option<i64>,
+    /// With `cause`: how many incidents match the other filters but have no
+    /// known cause, so aren't in the results. First page only; `null` with
+    /// `after`, without `cause`, or when `cause` includes `none`.
+    without_cause: Option<i64>,
 }
 
 async fn search_incidents(
@@ -393,6 +407,9 @@ async fn search_incidents(
 
     let state = normalize_state(params.state.as_deref(), params.cleared)?;
     let text = normalize_text_query(params.q.as_deref())?;
+    let causes = incident_cause::parse_filter(params.cause.as_deref()).map_err(
+        |incident_cause::UnknownCause| (StatusCode::BAD_REQUEST, "unknown cause".to_string()),
+    )?;
 
     let limit = normalize_limit(params.limit.as_deref())?;
     let after = params
@@ -415,6 +432,7 @@ async fn search_incidents(
         from,
         to,
         text.as_deref(),
+        causes.as_deref(),
         after.as_ref(),
         limit,
         now,
@@ -430,6 +448,7 @@ async fn search_incidents(
             .collect(),
         next_cursor: page.next_cursor.as_ref().map(encode_cursor),
         total: page.total,
+        without_cause: page.without_cause,
     }))
 }
 
@@ -688,6 +707,9 @@ pub(crate) struct IncidentDetailJson {
     operators: Vec<String>,
     affected_stations: Vec<String>,
     priority: i32,
+    /// As [`IncidentSummaryJson::cause`].
+    #[ts(as = "Option<crate::ts_values::IncidentCause>")]
+    cause: Option<&'static str>,
     validity_periods: Vec<ValidityPeriodJson>,
     is_planned: bool,
     is_cleared: bool,
@@ -739,6 +761,7 @@ fn to_incident_detail_json(
         operators: incident.operators.clone(),
         affected_stations: incident.affected_stations.clone(),
         priority: incident.priority,
+        cause: incident_cause::served(incident.extracted_category.as_deref()),
         validity_periods: render_validity_periods(&incident.validity_periods),
         is_planned: incident.is_planned,
         is_cleared: incident.is_cleared,
@@ -863,6 +886,7 @@ mod tests {
                     "affectedStations": row.affected_stations,
                     "affectedLines": row.affected_lines,
                     "priority": row.priority,
+                    "cause": row.extracted_category,
                     "isPlanned": row.is_planned,
                     "isCleared": row.is_cleared,
                     "firstSeenAt": row.first_seen_at.to_rfc3339(),
@@ -967,6 +991,7 @@ mod tests {
                     "operators": incident.operators,
                     "affectedStations": incident.affected_stations,
                     "priority": incident.priority,
+                    "cause": incident.extracted_category,
                     "validityPeriods": render_validity_periods(&incident.validity_periods),
                     "isPlanned": incident.is_planned,
                     "isCleared": incident.is_cleared,
@@ -1070,6 +1095,7 @@ mod tests {
             fetched_at: Utc.with_ymd_and_hms(2026, 10, 24, 10, 0, 0).unwrap(),
             source_removed_at: None,
             validity_periods: serde_json::json!([]),
+            extracted_category: Some("signal_failure".to_string()),
         };
         assert_eq!(
             v(incident_summary_json(&summary, now)),
@@ -1105,6 +1131,19 @@ mod tests {
             first_seen_at: Utc.with_ymd_and_hms(2026, 8, 30, 9, 0, 0).unwrap(),
             fetched_at: Utc.with_ymd_and_hms(2026, 8, 31, 10, 15, 0).unwrap(),
             source_removed_at: None,
+            extracted_category: Some("signal_failure".to_string()),
+        }
+    }
+
+    /// No known cause is `null`, on the detail and on a list row's type.
+    #[test]
+    fn an_incident_with_no_known_cause_says_nothing() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 20, 12, 0, 0).unwrap();
+        for stored in [None, Some("other")] {
+            let mut incident = sample_incident();
+            incident.extracted_category = stored.map(str::to_string);
+            let json = v(to_incident_detail_json(incident, vec![], vec![], now));
+            assert!(json["cause"].is_null(), "{stored:?}");
         }
     }
 
@@ -2169,6 +2208,63 @@ mod db_tests {
             body.contains("from"),
             "400 body should name the field: {body}"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p api \
+                incident_search -- --ignored --test-threads=1`"]
+    async fn incident_search_cause_filters_and_rejects_an_unknown_one() {
+        let pool = connect().await;
+        delete_fixtures(&pool).await;
+        for (id, stored) in [("route-test-c1", "fire"), ("route-test-c2", "other")] {
+            seed_incident(&pool, id, &["ZX"], &[], 1, false, false).await;
+            sqlx::query("UPDATE incidents SET extracted_category = $2 WHERE incident_id = $1")
+                .bind(id)
+                .bind(stored)
+                .execute(&pool)
+                .await
+                .expect("store the cause");
+        }
+
+        let (status, body) = get(&pool, vec![], "/incidents?operator=ZX&cause=fire").await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["results"][0]["incidentId"], "route-test-c1");
+        assert_eq!(body["results"][0]["cause"], "fire");
+        assert_eq!(
+            (&body["total"], &body["withoutCause"]),
+            (&1.into(), &1.into())
+        );
+
+        // A person hit by a train is never named apart, whatever is stored.
+        sqlx::query(
+            "UPDATE incidents SET extracted_category = 'person_hit_by_train' \
+             WHERE incident_id = 'route-test-c1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("store the cause");
+        let (_, body) = get(
+            &pool,
+            vec![],
+            "/incidents?operator=ZX&cause=emergency_services_incident",
+        )
+        .await;
+        assert!(!body.contains("person_hit_by_train"), "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["results"][0]["incidentId"], "route-test-c1");
+        assert_eq!(body["results"][0]["cause"], "emergency_services_incident");
+        assert_eq!(
+            (&body["total"], &body["withoutCause"]),
+            (&1.into(), &1.into())
+        );
+        let (status, _) = get(&pool, vec![], "/incidents?cause=person_hit_by_train").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = get(&pool, vec![], "/incidents?cause=gremlins").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "unknown cause");
+        delete_fixtures(&pool).await;
     }
 
     #[tokio::test]

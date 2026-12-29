@@ -329,6 +329,32 @@ pub enum IncidentState {
     Cleared,
 }
 
+/// What caused an incident: `data::incident_cause::CAUSES`.
+#[derive(TS)]
+#[ts(rename_all = "snake_case")]
+pub enum IncidentCause {
+    SignalFailure,
+    PointsFailure,
+    TrackFault,
+    PowerSupplyFailure,
+    LevelCrossingFailure,
+    TrainFault,
+    EngineeringWorks,
+    BridgeStrike,
+    Landslip,
+    Flooding,
+    SevereWeather,
+    ObstructionOnLine,
+    AnimalOnLine,
+    Trespass,
+    Fire,
+    EmergencyServicesIncident,
+    Vandalism,
+    IndustrialAction,
+    StaffShortage,
+    OperationalIncident,
+}
+
 /// A line train's `scope`: `schedule_line_population`'s membership
 /// (`data::queries` population entries; line membership design).
 #[derive(TS)]

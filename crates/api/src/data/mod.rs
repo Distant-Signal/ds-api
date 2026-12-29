@@ -25,6 +25,7 @@ pub mod full_coverage_comparison;
 pub mod full_coverage_window;
 pub mod full_coverage_window_report;
 pub mod groups;
+pub mod incident_cause;
 pub mod incident_removal;
 pub mod irish_trains;
 pub mod island_of_ireland;
