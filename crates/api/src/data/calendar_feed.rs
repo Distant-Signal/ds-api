@@ -106,8 +106,8 @@ pub struct JourneyFacts {
     pub departs_at: Option<DateTime<Utc>>,
     pub origin: String,
     pub destination: String,
-    /// The end of a journey that is one untracked leg with a planned
-    /// arrival; trains' arrivals are not known to the list.
+    /// The end of a journey with no train leg: its last leg's planned
+    /// arrival. Trains' arrivals are not known to the list.
     pub planned_end: Option<DateTime<Utc>>,
     pub travelled: bool,
     pub has_train_leg: bool,
@@ -165,7 +165,6 @@ impl From<&JourneyListItem> for JourneyFacts {
                 .or_else(|| crs.clone())
                 .unwrap_or_else(|| "somewhere".to_string())
         };
-        let single_untracked = item.leg_count == 1 && item.kind == "untracked";
         let delay_repay_applies = delay_repay_applies(
             item.final_train_uid.as_deref(),
             item.final_destination_crs.as_deref(),
@@ -177,7 +176,9 @@ impl From<&JourneyListItem> for JourneyFacts {
             departs_at: item.departs_at,
             origin: name(&item.first_origin_name, &item.first_origin_crs),
             destination: name(&item.last_destination_name, &item.last_destination_crs),
-            planned_end: single_untracked.then_some(item.planned_arrival).flatten(),
+            planned_end: item
+                .last_planned_arrival
+                .filter(|_| item.train_leg_count == 0),
             travelled: item.travelled,
             has_train_leg: item.train_leg_count > 0,
             cancelled: item.cancelled_leg_count > 0,

@@ -1719,71 +1719,235 @@ fn is_local_id(id: &str) -> bool {
 /// planned times match now, if any, is kept as the hint.
 pub async fn attach_leg_timetable(
     pool: &PgPool,
-    mut leg: UntrackedLeg,
+    leg: UntrackedLeg,
     network: Option<&str>,
     line_id: Option<&str>,
     headsign: Option<&str>,
 ) -> anyhow::Result<Result<UntrackedLeg, String>> {
-    let clean = |value: Option<&str>| {
-        value
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
+    let stops = (leg.origin_stop_id.clone(), leg.destination_stop_id.clone());
+    let ride = match check_ride(&leg.transit_mode, stops, network, line_id, headsign) {
+        Ok(Some(ride)) => ride,
+        Ok(None) => return Ok(Ok(leg)),
+        Err(message) => return Ok(Err(message)),
     };
-    let (network, line_id, headsign) = (clean(network), clean(line_id), clean(headsign));
+    let (network, line_id) = (ride.network.clone(), ride.line_id.clone());
+    Ok(match link_ride(pool, leg, ride).await? {
+        (leg, None) => Ok(leg),
+        (_, Some(NotLinked::NetworkUnavailable))
+            if crate::data::transit_planning::planner_network(&network).is_none() =>
+        {
+            Err(format!(
+                "transitNetwork {network} is not a network we plan with."
+            ))
+        }
+        (_, Some(NotLinked::NetworkUnavailable)) => Err(format!(
+            "We don't have a timetable for {network} at the moment."
+        )),
+        (_, Some(NotLinked::LineUnknown)) => Err(format!(
+            "transitLineId {line_id} is not a line of {network}."
+        )),
+    })
+}
+
+/// What was left out when a Tube, DLR or tram ride was saved: something it
+/// names is well formed but not in the data at the moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TimetableNotSaved {
+    /// `transitNetwork` is not one we plan with, or has no timetable now.
+    NetworkUnavailable,
+    /// `transitLineId` is not in the network's current timetable.
+    LineUnknown,
+    /// `originStopId` or `destinationStopId` is not a stop we know now,
+    /// whether or not the ride names a network. That stop id is left out
+    /// too; the place names stay. Given alone when the line is unknown too.
+    StopUnknown,
+}
+
+/// Why [`link_ride`] didn't link a ride.
+enum NotLinked {
+    NetworkUnavailable,
+    LineUnknown,
+}
+
+impl From<NotLinked> for TimetableNotSaved {
+    fn from(why: NotLinked) -> Self {
+        match why {
+            NotLinked::NetworkUnavailable => Self::NetworkUnavailable,
+            NotLinked::LineUnknown => Self::LineUnknown,
+        }
+    }
+}
+
+/// A leg's network ride, well formed ([`check_ride`]) but not looked up.
+struct RideFields {
+    network: String,
+    line_id: String,
+    headsign: Option<String>,
+    origin_stop_id: String,
+    destination_stop_id: String,
+}
+
+/// An untracked leg as `POST /Journeys/itinerary` saves it: its stops
+/// ([`attach_untracked_stops`]) and its network ride
+/// ([`attach_leg_timetable`]), except that a well-formed network, line or
+/// stop of a Tube, DLR or tram leg that isn't in the data now is left out,
+/// and the answer says why. A plan can be older than the timetable, and the
+/// ride is still a leg of the journey. Refused (the inner `Err`, the 400's
+/// sentence): malformed values, an unknown stop on another kind of leg, and
+/// an unknown stop sent without its place name, since that end would be
+/// saved with nothing to say where it is.
+pub async fn attach_ride_or_leave_out(
+    pool: &PgPool,
+    leg: UntrackedLeg,
+    (origin_stop_id, destination_stop_id): (Option<&str>, Option<&str>),
+    network: Option<&str>,
+    line_id: Option<&str>,
+    headsign: Option<&str>,
+) -> anyhow::Result<Result<(UntrackedLeg, Option<TimetableNotSaved>), String>> {
+    let stops = (clean_text(origin_stop_id), clean_text(destination_stop_id));
+    let ride = match check_ride(&leg.transit_mode, stops, network, line_id, headsign) {
+        Ok(ride) => ride,
+        Err(message) => return Ok(Err(message)),
+    };
+    let attached = attach_stops(pool, leg.clone(), origin_stop_id, destination_stop_id).await?;
+    match (attached, ride) {
+        (Ok(leg), None) => Ok(Ok((leg, None))),
+        (Ok(leg), Some(ride)) => {
+            let (leg, why) = link_ride(pool, leg, ride).await?;
+            Ok(Ok((leg, why.map(TimetableNotSaved::from))))
+        }
+        (Err(StopRefusal::Unknown(_)), _)
+            if crate::data::timetabled_legs::MODES.contains(&leg.transit_mode.as_str()) =>
+        {
+            // One end may still be known; keep its stop.
+            let mut kept = leg.clone();
+            for (origin, destination) in [(origin_stop_id, None), (None, destination_stop_id)] {
+                if let Ok(known) = attach_stops(pool, leg.clone(), origin, destination).await? {
+                    kept = known;
+                    if kept.origin_stop_id.is_some() || kept.destination_stop_id.is_some() {
+                        break;
+                    }
+                }
+            }
+            for (end, sent, saved, place) in [
+                (
+                    "origin",
+                    origin_stop_id,
+                    &kept.origin_stop_id,
+                    &kept.origin_place,
+                ),
+                (
+                    "destination",
+                    destination_stop_id,
+                    &kept.destination_stop_id,
+                    &kept.destination_place,
+                ),
+            ] {
+                if let Some(id) = clean_text(sent)
+                    && saved.is_none()
+                    && place.is_none()
+                {
+                    return Ok(Err(format!(
+                        "{end}StopId {id} is not a stop we know, so the leg needs its {end}Name."
+                    )));
+                }
+            }
+            Ok(Ok((kept, Some(TimetableNotSaved::StopUnknown))))
+        }
+        (Err(StopRefusal::Unknown(message) | StopRefusal::Invalid(message)), _) => Ok(Err(message)),
+    }
+}
+
+/// `value` trimmed; blank is absent.
+fn clean_text(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+/// The network ride a leg names, checked without the database: `None` when
+/// it names none, `Err` (the 400's sentence) when it is malformed.
+fn check_ride(
+    transit_mode: &str,
+    (origin_stop_id, destination_stop_id): (Option<String>, Option<String>),
+    network: Option<&str>,
+    line_id: Option<&str>,
+    headsign: Option<&str>,
+) -> Result<Option<RideFields>, String> {
+    let (network, line_id, headsign) = (
+        clean_text(network),
+        clean_text(line_id),
+        clean_text(headsign),
+    );
     let Some(network) = network else {
         if line_id.is_some() || headsign.is_some() {
-            return Ok(Err(
-                "transitLineId and headsign need a transitNetwork.".to_string()
-            ));
+            return Err("transitLineId and headsign need a transitNetwork.".to_string());
         }
-        return Ok(Ok(leg));
+        return Ok(None);
     };
-    if !is_local_id(&network) || crate::data::transit_planning::planner_network(&network).is_none()
-    {
-        return Ok(Err(format!(
+    if !is_local_id(&network) {
+        return Err(format!(
             "transitNetwork {network} is not a network we plan with."
-        )));
+        ));
     }
     let Some(line_id) = line_id.filter(|line| is_local_id(line)) else {
-        return Ok(Err(
+        return Err(
             "A leg with a transitNetwork needs its transitLineId, such as victoria.".to_string(),
-        ));
+        );
     };
-    if !crate::data::timetabled_legs::MODES.contains(&leg.transit_mode.as_str()) {
-        return Ok(Err(format!(
+    if !crate::data::timetabled_legs::MODES.contains(&transit_mode) {
+        return Err(format!(
             "Only a {} leg can have a transitNetwork.",
             crate::data::timetabled_legs::MODES.join(", ")
-        )));
+        ));
     }
-    let (Some(origin), Some(destination)) =
-        (leg.origin_stop_id.clone(), leg.destination_stop_id.clone())
+    let (Some(origin_stop_id), Some(destination_stop_id)) = (origin_stop_id, destination_stop_id)
     else {
-        return Ok(Err(
+        return Err(
             "A leg with a transitNetwork needs an originStopId and a destinationStopId."
                 .to_string(),
-        ));
+        );
     };
     if let Some(headsign) = &headsign
         && (headsign.chars().count() > crate::data::timetabled_legs::HEADSIGN_MAX_CHARS
             || headsign.chars().any(char::is_control))
     {
-        return Ok(Err(format!(
+        return Err(format!(
             "The headsign can be at most {} characters, on one line.",
             crate::data::timetabled_legs::HEADSIGN_MAX_CHARS
-        )));
+        ));
+    }
+    Ok(Some(RideFields {
+        network,
+        line_id,
+        headsign,
+        origin_stop_id,
+        destination_stop_id,
+    }))
+}
+
+/// Links `leg` to `ride` when its network has an active timetable with the
+/// line; otherwise `leg` as it came, and why.
+async fn link_ride(
+    pool: &PgPool,
+    mut leg: UntrackedLeg,
+    ride: RideFields,
+) -> anyhow::Result<(UntrackedLeg, Option<NotLinked>)> {
+    let RideFields {
+        network,
+        line_id,
+        headsign,
+        origin_stop_id,
+        destination_stop_id,
+    } = ride;
+    if crate::data::transit_planning::planner_network(&network).is_none() {
+        return Ok((leg, Some(NotLinked::NetworkUnavailable)));
     }
     match crate::data::timetabled_legs::line_exists(pool, &network, &line_id).await? {
-        None => {
-            return Ok(Err(format!(
-                "We don't have a timetable for {network} at the moment."
-            )));
-        }
-        Some(false) => {
-            return Ok(Err(format!(
-                "transitLineId {line_id} is not a line of {network}."
-            )));
-        }
+        None => return Ok((leg, Some(NotLinked::NetworkUnavailable))),
+        Some(false) => return Ok((leg, Some(NotLinked::LineUnknown))),
         Some(true) => {}
     }
     let hint = crate::data::timetabled_legs::hint_for(
@@ -1791,8 +1955,8 @@ pub async fn attach_leg_timetable(
         &crate::data::timetabled_legs::LegKey {
             network: network.clone(),
             line_id: line_id.clone(),
-            origin_stop_id: origin,
-            destination_stop_id: destination,
+            origin_stop_id,
+            destination_stop_id,
             planned_departure: leg.planned_departure,
             planned_arrival: leg.planned_arrival,
             hint_trip_id: None,
@@ -1805,7 +1969,15 @@ pub async fn attach_leg_timetable(
         headsign,
         hint,
     }));
-    Ok(Ok(leg))
+    Ok((leg, None))
+}
+
+/// Why a leg's stop ids were refused; each holds the 400's sentence.
+enum StopRefusal {
+    /// Malformed, or on a leg that takes no such stop.
+    Invalid(String),
+    /// Well formed, but not a stop in the data now.
+    Unknown(String),
 }
 
 /// Gives a validated untracked leg the `TfL` stops its places were picked
@@ -1815,17 +1987,26 @@ pub async fn attach_leg_timetable(
 /// takes its stop's name. Blank ids are absent.
 pub async fn attach_untracked_stops(
     pool: &PgPool,
-    mut leg: UntrackedLeg,
+    leg: UntrackedLeg,
     origin_stop_id: Option<&str>,
     destination_stop_id: Option<&str>,
 ) -> anyhow::Result<Result<UntrackedLeg, String>> {
-    let clean = |id: Option<&str>| {
-        id.map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-    };
-    let origin = clean(origin_stop_id);
-    let destination = clean(destination_stop_id);
+    let attached = attach_stops(pool, leg, origin_stop_id, destination_stop_id).await?;
+    Ok(attached.map_err(|refusal| match refusal {
+        StopRefusal::Invalid(message) | StopRefusal::Unknown(message) => message,
+    }))
+}
+
+/// [`attach_untracked_stops`], telling a malformed stop id from one that
+/// isn't in the data now.
+async fn attach_stops(
+    pool: &PgPool,
+    mut leg: UntrackedLeg,
+    origin_stop_id: Option<&str>,
+    destination_stop_id: Option<&str>,
+) -> anyhow::Result<Result<UntrackedLeg, StopRefusal>> {
+    let origin = clean_text(origin_stop_id);
+    let destination = clean_text(destination_stop_id);
     // A tram station of a trip-planner transit network (DS-164), saved from
     // a plan's `kind: "transit"` leg: `9400ZZMAPIC`. Only while the
     // planner switch lists a network; otherwise as before.
@@ -1843,13 +2024,13 @@ pub async fn attach_untracked_stops(
             .as_deref()
             .is_some_and(|id| !common::tfl_stops::is_stop_id(id) && !is_transit_station(id))
         {
-            return Ok(Err(if transit_networks.is_empty() {
+            return Ok(Err(StopRefusal::Invalid(if transit_networks.is_empty() {
                 format!("{field} must be a TfL stop id from GET /tfl/stops.")
             } else {
                 format!(
                     "{field} must be a TfL stop id from GET /tfl/stops or a tram stop id from GET /transit/{{network}}/stops."
                 )
-            }));
+            })));
         }
     }
     let ids: Vec<String> = origin.iter().chain(destination.iter()).cloned().collect();
@@ -1860,10 +2041,10 @@ pub async fn attach_untracked_stops(
         return attach_transit_stops(pool, leg, origin, destination, &transit_networks).await;
     }
     if !TFL_STOP_MODES.contains(&leg.transit_mode.as_str()) {
-        return Ok(Err(format!(
+        return Ok(Err(StopRefusal::Invalid(format!(
             "Only a {} leg can have a stop id.",
             TFL_STOP_MODES.join(", ")
-        )));
+        ))));
     }
     let known = crate::data::tfl_stops::stops_by_id(pool, &ids).await?;
     for (field, id, place) in [
@@ -1876,7 +2057,9 @@ pub async fn attach_untracked_stops(
     ] {
         let Some(id) = id else { continue };
         let Some(stop) = known.get(id) else {
-            return Ok(Err(format!("{field} {id} is not a stop we know.")));
+            return Ok(Err(StopRefusal::Unknown(format!(
+                "{field} {id} is not a stop we know."
+            ))));
         };
         if place.is_none() {
             *place = Some(stop.name.chars().take(UNTRACKED_PLACE_MAX_CHARS).collect());
@@ -1898,12 +2081,12 @@ async fn attach_transit_stops(
     origin: Option<String>,
     destination: Option<String>,
     networks: &[String],
-) -> anyhow::Result<Result<UntrackedLeg, String>> {
+) -> anyhow::Result<Result<UntrackedLeg, StopRefusal>> {
     if !TRANSIT_STOP_MODES.contains(&leg.transit_mode.as_str()) {
-        return Ok(Err(format!(
+        return Ok(Err(StopRefusal::Invalid(format!(
             "Only a {} leg can have a tram stop id.",
             TRANSIT_STOP_MODES.join(" or ")
-        )));
+        ))));
     }
     for (field, id, place) in [
         ("originStopId", &origin, &mut leg.origin_place),
@@ -1936,7 +2119,9 @@ async fn attach_transit_stops(
             }
         };
         let Some(name) = name else {
-            return Ok(Err(format!("{field} {id} is not a stop we know.")));
+            return Ok(Err(StopRefusal::Unknown(format!(
+                "{field} {id} is not a stop we know."
+            ))));
         };
         if place.is_none() {
             *place = Some(name.chars().take(UNTRACKED_PLACE_MAX_CHARS).collect());
@@ -3181,6 +3366,12 @@ pub struct JourneyListItem {
     pub line_name: Option<String>,
     pub planned_departure: Option<DateTime<Utc>>,
     pub planned_arrival: Option<DateTime<Utc>>,
+    /// The last leg's planned arrival when it is untracked, internal: when
+    /// a journey with no train leg ends (`calendar_feed`).
+    #[serde(skip_serializing)]
+    #[ts(skip)]
+    #[schemars(skip)]
+    pub last_planned_arrival: Option<DateTime<Utc>>,
     /// The untracked leg's clock-only state; `None` for a train leg.
     #[sqlx(skip)]
     pub untracked_status: Option<UntrackedStatus>,
@@ -3721,6 +3912,7 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
                     FIRST_VALUE(jl.service_date) OVER first_leg AS first_service_date, \
                     FIRST_VALUE({r_destination}) OVER last_leg AS last_destination_crs, \
                     FIRST_VALUE({r_destination_place}) OVER last_leg AS last_destination_place, \
+                    FIRST_VALUE(jl.planned_arrival) OVER last_leg AS last_planned_arrival, \
                     COUNT(*) FILTER (WHERE jl.kind = 'train') OVER journey AS train_leg_count, \
                     COUNT(*) FILTER (WHERE jl.kind = 'train' AND jl.train_subscription_id IS NULL) \
                         OVER journey AS unmatched_leg_count, \
@@ -3772,7 +3964,7 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
                 rl.train_subscription_id, rl.resolution_status, rl.status, rl.delay_minutes, \
                 rl.delay_minutes AS working_delay_minutes, rl.trains_id, rl.train_uid, \
                 rl.kind, rl.transit_mode, rl.line_name, rl.planned_departure, \
-                rl.planned_arrival, rl.timetable_on_row, \
+                rl.planned_arrival, rl.last_planned_arrival, rl.timetable_on_row, \
                 rl.train_leg_count, rl.unmatched_leg_count, rl.leg_finished, rl.leg_started, \
                 rl.final_leg_id, rl.final_trains_id, rl.final_train_uid, rl.final_service_date, \
                 rl.final_destination_crs, rl.final_working_delay_minutes, rl.final_status, \

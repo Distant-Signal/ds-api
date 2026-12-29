@@ -1342,7 +1342,8 @@ async fn a_delegated_save_may_include_untracked_legs() {
     assert_eq!(legs[1]["kind"], "train");
     assert!(legs[1]["originStopId"].is_null());
 
-    // An unknown stop id, or one on a train leg, is refused.
+    // An unknown stop id with no place name, or one on a train leg, is
+    // refused.
     for (key, legs) in [
         (
             "u3",
@@ -1445,6 +1446,47 @@ async fn a_delegated_save_may_include_untracked_legs() {
     .await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text);
 
+    // Its name sent too, the ride is saved without the stop it doesn't know.
+    let unknown_stop = send(
+        &h,
+        "POST",
+        "/Journeys/itinerary",
+        &Auth::Bearer(&all),
+        Some(json!({ "legs": [
+            {
+                "kind": "untracked", "transitMode": "tube", "originName": "Nowhere",
+                "originStopId": "940GZZNOWHERE", "destinationStopId": "940GZZTESTK",
+                "plannedDeparture": departure.to_rfc3339(),
+                "plannedArrival": departure.to_rfc3339(),
+            },
+            { "trainUid": UIDS[0], "serviceDate": service_date() },
+        ] })),
+        &[("idempotency-key", "u3")],
+    )
+    .await;
+    assert_eq!(unknown_stop.status, StatusCode::OK, "{}", unknown_stop.text);
+    let unknown_stop = unknown_stop.json();
+    assert_eq!(unknown_stop["legs"][0]["timetableNotSaved"], "stop_unknown");
+    assert!(unknown_stop["legs"][1].get("timetableNotSaved").is_none());
+    let saved_stops: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT origin_stop_id, origin_place, destination_stop_id, destination_place \
+             FROM journey_legs WHERE id = $1",
+    )
+    .bind(unknown_stop["legs"][0]["legId"].as_i64())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let some = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        saved_stops,
+        (None, some("Nowhere"), some("940GZZTESTK"), some("Brixton"))
+    );
+
     // An untracked leg alone is not an itinerary.
     let alone = send(
         &h,
@@ -1487,6 +1529,61 @@ async fn a_delegated_save_may_include_untracked_legs() {
     assert_eq!(summary["legs"][1]["trainUid"], UIDS[0]);
     cleanup(&pool, prefix).await;
     sqlx::query(stop_fixture).execute(&pool).await.unwrap();
+}
+
+/// A connected app saves a journey with no train, gets the same answer for a
+/// retry, reads it and deletes it.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+async fn a_delegated_save_may_have_no_train() {
+    let pool = connect().await;
+    let prefix = "TEST-DLG-NO-TRAIN-";
+    cleanup(&pool, prefix).await;
+    let h = harness(pool.clone()).await;
+    let user = format!("{prefix}user");
+    let cookie = seed_user(&pool, &user, &format!("{prefix}s1")).await;
+    let scopes = ["journeys:read", "journeys:write", "journeys:delete"];
+    grant(&h, &cookie, &scopes).await;
+    let bearer = token(&h, &user, &scopes.join(" "), 0);
+    let departure = chrono::Utc::now() + chrono::Duration::days(2);
+    let body = json!({ "legs": [{
+        "kind": "untracked", "transitMode": "tube", "lineName": "Victoria",
+        "originName": "Brixton", "destinationName": "Euston",
+        "plannedDeparture": departure.to_rfc3339(),
+        "plannedArrival": (departure + chrono::Duration::minutes(25)).to_rfc3339(),
+    }] });
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let saved = send(
+            &h,
+            "POST",
+            "/Journeys/itinerary",
+            &Auth::Bearer(&bearer),
+            Some(body.clone()),
+            &[("idempotency-key", "tube-only")],
+        )
+        .await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.text);
+        answers.push(saved.json());
+    }
+    assert_eq!(answers[0], answers[1]);
+    let saved = &answers[0];
+    for field in ["trackingId", "trackingPublicId"] {
+        assert!(
+            saved[field].is_null() && saved.get(field).is_some(),
+            "{saved}"
+        );
+    }
+    let uri = format!("/Journeys/{}", saved["journeyId"]);
+    let read = send(&h, "GET", &uri, &Auth::Bearer(&bearer), None, &[]).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+    assert_eq!(read.json()["createdVia"], "ds-mcp");
+    assert_eq!(read.json()["legs"][0]["transitMode"], "tube");
+    let deleted = send(&h, "DELETE", &uri, &Auth::Bearer(&bearer), None, &[]).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text);
+    let read = send(&h, "GET", &uri, &Auth::Bearer(&bearer), None, &[]).await;
+    assert_eq!(read.status, StatusCode::NOT_FOUND, "{}", read.text);
+    cleanup(&pool, prefix).await;
 }
 
 #[tokio::test]

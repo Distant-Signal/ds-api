@@ -1638,7 +1638,14 @@ trackingId: number | null, trackingPublicId: string | null,
  * `train` or `untracked`. Absent from a response stored before
  * 2026-10-20 and replayed (always a train leg then).
  */
-kind: JourneyLegKind, };
+kind: JourneyLegKind, 
+/**
+ * Why something sent for this Tube, DLR or tram ride was not saved: its
+ * `transitNetwork`, `transitLineId` and `headsign`, and with
+ * `stop_unknown` the stop id we don't know. Absent when all of it was
+ * (additive, 2026-12-29).
+ */
+timetableNotSaved?: TimetableNotSaved, };
 
 /**
  * The request body. `Serialize` too: its canonical JSON is what the
@@ -1654,9 +1661,9 @@ operatorFilter?: OperatorFilterRequest | null, };
 /**
  * A superset of `POST /Journeys`' response, so the web planner's
  * `onCreated` handler takes either: `legId` is the first leg's,
- * `trackingId` the first TRAIN leg's (an itinerary always has one).
+ * `trackingId` the first TRAIN leg's, `null` when there is none.
  */
-export type ItineraryResponse = { journeyId: number, journeyPublicId: string, legId: number, legPublicId: string, trackingId: number, trackingPublicId: string, resolutionStatus: ResolutionStatus | null, legs: Array<ItineraryLegResponse>, createdVia: string, };
+export type ItineraryResponse = { journeyId: number, journeyPublicId: string, legId: number, legPublicId: string, trackingId: number | null, trackingPublicId: string | null, resolutionStatus: ResolutionStatus | null, legs: Array<ItineraryLegResponse>, createdVia: string, };
 
 export type JoinPreview = { groupId: string, groupName: string, memberCount: number, };
 
@@ -5774,6 +5781,12 @@ deletedJourneyIds: Array<number>, deletedJourneyCount: number, };
  * introducing a new nested-object convention on the read side too.
  */
 export type TimeWindow = { after?: string | null, before?: string | null, };
+
+/**
+ * What was left out when a Tube, DLR or tram ride was saved: something it
+ * names is well formed but not in the data at the moment.
+ */
+export type TimetableNotSaved = "network_unavailable" | "line_unknown" | "stop_unknown";
 
 /**
  * One timetabled call of the ride, from boarding to alighting.
