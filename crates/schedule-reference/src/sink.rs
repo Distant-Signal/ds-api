@@ -18,6 +18,8 @@ pub(crate) mod fake;
 pub(crate) use db::DbSink;
 pub(crate) use ds_store::schedule::reference_signals::Signal;
 
+use crate::unchanged::TableContent;
+
 /// Why a publish (or one chunk of it) failed (spec §9.1). Every variant
 /// keeps its cause, so logs still show the SQLSTATE underneath.
 ///
@@ -119,6 +121,15 @@ impl DatedProduct {
             Self::CallingPointsFull => "schedule-derived full calling-point rows",
         }
     }
+
+    /// The table, which is also the product's name in
+    /// `schedule_publish_digests` and in metrics.
+    pub(crate) const fn table(self) -> &'static str {
+        match self {
+            Self::DestinationDepartures => "schedule_destination_departures",
+            Self::CallingPointsFull => "schedule_calling_points_full",
+        }
+    }
 }
 
 /// One chunk's place in its publish (`ds_store::schedule::SchedulePublishPart`).
@@ -131,7 +142,18 @@ pub(crate) struct ChunkPart<'a> {
     /// The date an empty publish (no rows, `total_rows=0`) clears (PL-14).
     /// `None` for every chunk that carries rows.
     pub empty_service_date: Option<chrono::NaiveDate>,
+    /// The date's digest ([`crate::unchanged`]), on the final chunk of a
+    /// publish that may skip unchanged dates: stored in the transaction
+    /// that deletes the rows the date no longer has, and only when the
+    /// publish covered the date completely.
+    pub digest: Option<DatedDigest>,
 }
+
+/// A service date and the digest of its rows.
+pub(crate) type DatedDigest = (chrono::NaiveDate, ds_store::schedule::DateDigest);
+
+/// One product's stored digests, by service date.
+pub(crate) type StoredDigests = std::collections::HashMap<chrono::NaiveDate, Vec<u8>>;
 
 /// One line's population for one date (the body the retired
 /// `POST /private/schedule-line-population` took).
@@ -168,12 +190,31 @@ pub(crate) trait PublishSink {
     /// The per-station network departures boards.
     async fn network_departures(&self, rows: &[serde_json::Value]) -> Result<(), SinkError>;
 
-    /// One chunk of a per-date diff publish of `product`.
+    /// One chunk of a per-date diff publish of `product`. Returns the rows
+    /// it inserted, changed or deleted.
     async fn publish_part(
         &self,
         product: DatedProduct,
         rows: &[serde_json::Value],
         part: ChunkPart<'_>,
+    ) -> Result<u64, SinkError>;
+
+    /// `product`'s stored digests. Only read when unchanged dates may be
+    /// skipped ([`crate::unchanged`]), like the two below.
+    async fn stored_digests(&self, product: DatedProduct) -> Result<StoredDigests, SinkError>;
+
+    /// What `product`'s table holds for `service_date` now.
+    async fn table_content(
+        &self,
+        product: DatedProduct,
+        service_date: chrono::NaiveDate,
+    ) -> Result<TableContent, SinkError>;
+
+    /// Forgets `product`'s digests of the dates before `before`.
+    async fn prune_digests(
+        &self,
+        product: DatedProduct,
+        before: chrono::NaiveDate,
     ) -> Result<(), SinkError>;
 
     /// `service_date`'s whole `schedule_services` set (empty clears it).

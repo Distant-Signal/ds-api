@@ -12,7 +12,8 @@
 //! | `fixed_links` | `post_fixed_links` | `reference::upsert_fixed_links` |
 //! | `line_population` | `post_schedule_line_population` | `schedule::summaries::upsert_population_with_summaries` |
 //! | `network_departures` | `post_schedule_network_departures` | `schedule::upsert_schedule_network_departures` |
-//! | `publish_part` | the two chunked routes and `ScheduleChunkParams` | `schedule::SchedulePublishPart`, `schedule::upsert_*_publish_part`, `schedule::finish_*_without_rows` |
+//! | `publish_part` | the two chunked routes and `ScheduleChunkParams` | `schedule::SchedulePublishPart`, `schedule::upsert_*_publish_part_with_digests`, `schedule::finish_*_without_rows_with_digests` |
+//! | `stored_digests`, `table_content`, `prune_digests` | none | `schedule::{load_digests, prune_digests_before}`, and one read of the table ([`crate::unchanged`]) |
 //! | `services` | `post_schedule_services` | `schedule::services::replace_for_date`, then `schedule::turnarounds::replace_inferred_for_date` (no api route; best effort) |
 //! | `associations` | none | `schedule::associations::replace_for_date` (DS-152; best effort, logged by the caller) |
 //! | `record_completed_publish`, `last_completed_publish` | `/schedule-reference-publishes` | `schedule::{insert,last_completed}_schedule_reference_publish` |
@@ -35,10 +36,14 @@ use sqlx::PgPool;
 
 use ds_store::schedule::reference_signals::{self, RunLock};
 
-use super::{ChunkPart, DatedProduct, LinePopulation, PublishSink, RunLockLost, Signal, SinkError};
+use super::{
+    ChunkPart, DatedProduct, LinePopulation, PublishSink, RunLockLost, Signal, SinkError,
+    StoredDigests,
+};
+use crate::unchanged::{self, TableContent};
 
 /// The `operation` labels this sink records.
-pub(crate) const OPERATIONS: [&str; 12] = [
+pub(crate) const OPERATIONS: [&str; 15] = [
     "stanox_crs",
     "tiploc_crs",
     "tiploc_locations",
@@ -46,6 +51,9 @@ pub(crate) const OPERATIONS: [&str; 12] = [
     "line_population",
     "network_departures",
     "publish_part",
+    "stored_digests",
+    "table_content",
+    "prune_digests",
     "services",
     "turnarounds",
     "associations",
@@ -87,6 +95,7 @@ const RUN_LOCK_APPLICATION_NAME: &str = "distant-signal-schedule-reference-lock"
 /// names, spec §14.1) and every `db_writes_total` series at 0.
 pub(crate) fn register_metrics() {
     ds_store::schedule::register_schedule_publish_metrics();
+    unchanged::register_metrics();
     ds_store::writes::register(&OPERATIONS);
 }
 
@@ -265,9 +274,18 @@ impl PublishSink for DbSink<'_> {
         product: DatedProduct,
         rows: &[serde_json::Value],
         part: ChunkPart<'_>,
-    ) -> Result<(), SinkError> {
+    ) -> Result<u64, SinkError> {
         use ds_store::schedule as store;
-        timed("publish_part", async {
+        #[cfg(test)]
+        let fault = fault::next();
+        #[cfg(test)]
+        if fault == Some(fault::Fault::Before) {
+            return Err(fault::error());
+        }
+        let written = timed("publish_part", async {
+            // Empty unless unchanged dates may be skipped, and then the
+            // digest table is not touched.
+            let digests: Vec<super::DatedDigest> = part.digest.into_iter().collect();
             let total_rows = part.final_total_rows.map(|n| n as u64);
             let last_chunk = total_rows.is_some();
             let publish_part = store::SchedulePublishPart::new(
@@ -286,18 +304,20 @@ impl PublishSink for DbSink<'_> {
                 .map_err(refused)?;
                 match product {
                     DatedProduct::DestinationDepartures => {
-                        store::finish_schedule_destination_departures_publish_without_rows(
+                        store::finish_schedule_destination_departures_publish_without_rows_with_digests(
                             &self.pool,
                             publish_part,
                             service_date,
+                            &digests,
                         )
                         .await
                     }
                     DatedProduct::CallingPointsFull => {
-                        store::finish_schedule_calling_points_full_publish_without_rows(
+                        store::finish_schedule_calling_points_full_publish_without_rows_with_digests(
                             &self.pool,
                             publish_part,
                             service_date,
+                            &digests,
                         )
                         .await
                     }
@@ -306,25 +326,70 @@ impl PublishSink for DbSink<'_> {
                 match product {
                     DatedProduct::DestinationDepartures => {
                         let rows: Vec<store::ScheduleDestinationDeparturesRow> = typed(rows)?;
-                        store::upsert_schedule_destination_departures_publish_part(
+                        store::upsert_schedule_destination_departures_publish_part_with_digests(
                             &self.pool,
                             &rows,
                             publish_part,
+                            &digests,
                         )
                         .await
                     }
                     DatedProduct::CallingPointsFull => {
                         let rows: Vec<store::ScheduleCallingPointsFullRow> = typed(rows)?;
-                        store::upsert_schedule_calling_points_full_publish_part(
+                        store::upsert_schedule_calling_points_full_publish_part_with_digests(
                             &self.pool,
                             &rows,
                             publish_part,
+                            &digests,
                         )
                         .await
                     }
                 }
             };
-            written.map(drop).map_err(db_error)
+            written
+                .map(|part| part.written + part.deleted)
+                .map_err(db_error)
+        })
+        .await;
+        #[cfg(test)]
+        if fault == Some(fault::Fault::After) {
+            return Err(fault::error());
+        }
+        written
+    }
+
+    async fn stored_digests(&self, product: DatedProduct) -> Result<StoredDigests, SinkError> {
+        timed("stored_digests", async {
+            ds_store::schedule::load_digests(&self.pool, product.table())
+                .await
+                .map_err(db_error)
+        })
+        .await
+    }
+
+    async fn table_content(
+        &self,
+        product: DatedProduct,
+        service_date: chrono::NaiveDate,
+    ) -> Result<TableContent, SinkError> {
+        timed("table_content", async {
+            unchanged::read_table_content(&self.pool, product, service_date)
+                .await
+                .map_err(db_error)
+        })
+        .await
+    }
+
+    async fn prune_digests(
+        &self,
+        product: DatedProduct,
+        before: chrono::NaiveDate,
+    ) -> Result<(), SinkError> {
+        timed("prune_digests", async {
+            ds_store::schedule::prune_digests_before(&self.pool, product.table(), before)
+                .await
+                .map(drop)
+                .map_err(db_error)
         })
         .await
     }
@@ -447,6 +512,54 @@ impl PublishSink for DbSink<'_> {
         reference_signals::settled_delivery(&self.pool)
             .await
             .map_err(db_error)
+    }
+}
+
+/// Lets a test stop a publish at any chunk, before the database sees it or
+/// after it committed, as a killed process or a dropped connection would.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    use super::SinkError;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        Before,
+        After,
+    }
+
+    thread_local! {
+        /// Chunks left until every chunk fails, and how.
+        static AT: Cell<Option<(usize, Fault)>> = const { Cell::new(None) };
+    }
+
+    /// Fails chunk `part` (from 0) and every later one. `After` applies to
+    /// that chunk; the later ones never reach the database.
+    pub(crate) fn at_part(part: usize, fault: Fault) {
+        AT.with(|at| at.set(Some((part, fault))));
+    }
+
+    pub(crate) fn clear() {
+        AT.with(|at| at.set(None));
+    }
+
+    pub(super) fn next() -> Option<Fault> {
+        AT.with(|at| match at.get() {
+            None => None,
+            Some((0, fault)) => {
+                at.set(Some((0, Fault::Before)));
+                Some(fault)
+            }
+            Some((left, fault)) => {
+                at.set(Some((left - 1, fault)));
+                None
+            }
+        })
+    }
+
+    pub(super) fn error() -> SinkError {
+        SinkError::Transient(anyhow::anyhow!("scripted fault"))
     }
 }
 

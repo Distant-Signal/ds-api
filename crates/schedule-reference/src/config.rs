@@ -98,6 +98,33 @@ pub(crate) struct Config {
     )]
     pub forward_publish_days: i64,
 
+    /// Skip a date of `schedule_destination_departures` or
+    /// `schedule_calling_points_full` whose rows are the ones published
+    /// last time and still in the table (`SCHEDULE_SKIP_UNCHANGED_DATES`,
+    /// chart value `scheduleFeed.reference.skipUnchangedDates`). Off by
+    /// default: every date is published in full. See `crate::unchanged`.
+    #[arg(
+        long,
+        env = "SCHEDULE_SKIP_UNCHANGED_DATES",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub skip_unchanged_dates: bool,
+
+    /// With `skip_unchanged_dates`: skip nothing, publish every date in
+    /// full and record its digest again
+    /// (`SCHEDULE_FORCE_FULL_PUBLISH`, chart value
+    /// `scheduleFeed.reference.forceFullPublish`). A publish with no
+    /// completion marker at all does the same without it. No effect while
+    /// `skip_unchanged_dates` is off: every publish is a full one then.
+    #[arg(
+        long,
+        env = "SCHEDULE_FORCE_FULL_PUBLISH",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub force_full_publish: bool,
+
     /// The static line catalogue -- same `--lines-dir`/`LINES_DIR`
     /// `value_parser` pattern as `crates/aggregator/src/config.rs`'s own
     /// field of the same name. Used to build the per-line TIPLOC set this
@@ -237,6 +264,15 @@ mod tests {
                 "{out_of_range} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn unchanged_dates_are_published_unless_switched_on() {
+        let config = parse(&[]);
+        assert!(!config.skip_unchanged_dates);
+        assert!(!config.force_full_publish);
+        assert!(parse(&["--skip-unchanged-dates", "true"]).skip_unchanged_dates);
+        assert!(parse(&["--force-full-publish", "true"]).force_full_publish);
     }
 
     #[test]

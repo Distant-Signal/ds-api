@@ -34,6 +34,7 @@ mod parser;
 mod shutdown;
 mod sink;
 mod stanox_tiebreak;
+mod unchanged;
 
 use std::time::Duration;
 
@@ -1240,6 +1241,7 @@ async fn poll_once(
             &delivery.mca_path,
             &records,
             &tiploc_crs_records,
+            unchanged::SkipMode::of(config, state.last_processed_delivery.as_deref()),
             &mut outcome,
         )
         .await;
@@ -1811,12 +1813,17 @@ fn log_new_unresolved_booked_tiplocs(
 /// `publish_schedule_line_population`, which unions them via
 /// `crs_to_tiploc_map` (see that function's own doc comment for the
 /// `AFK`/`EBD`/`SFA`/`POO`-class gap this closes).
+///
+/// `skip_mode` says whether the two chunked per-date products may skip a
+/// date whose rows have not changed ([`unchanged`]); every other product is
+/// published either way.
 async fn publish_cif_derived_products(
     sink: &impl PublishSink,
     config: &Config,
     mca_path: &std::path::Path,
     stanox_crs_records: &[common::StanoxCrsRecord],
     tiploc_crs_records: &[common::TiplocCrsRecord],
+    skip_mode: unchanged::SkipMode,
     outcome: &mut CycleOutcome,
 ) {
     // See the `today` comment below for why London-local. Computed before the
@@ -1923,6 +1930,7 @@ async fn publish_cif_derived_products(
             .next()
             .is_some()
     });
+    let mut unchanged = unchanged::UnchangedDates::load(sink, skip_mode, &index).await;
     for date in dates {
         if !outcome.run_lock_held(sink).await {
             return;
@@ -1934,6 +1942,7 @@ async fn publish_cif_derived_products(
             date,
             tiploc_crs_records,
             window_has_schedules,
+            unchanged.as_mut(),
             outcome,
         )
         .await;
@@ -1947,6 +1956,7 @@ async fn publish_cif_derived_products(
             &index,
             date,
             window_has_schedules,
+            unchanged.as_mut(),
             outcome,
         )
         .await;
@@ -1961,6 +1971,9 @@ async fn publish_cif_derived_products(
         // Sixth, best effort: the date's CIF joins and divides (DS-152),
         // for the late-start prediction's cap. Never a tracked product.
         publish_schedule_associations(sink, &associations, date).await;
+    }
+    if let Some(unchanged) = unchanged {
+        unchanged.finish(sink, today).await;
     }
 }
 
@@ -2426,29 +2439,38 @@ fn schedule_destination_departures_row_iter(
     by_destination
         .into_iter()
         .flat_map(move |(destination_crs, departures)| {
-            departures.into_iter().map(move |d| {
-                serde_json::json!({
-                    "service_date": today,
-                    "destination_crs": destination_crs,
-                    "scheduled": d.scheduled,
-                    "day_offset": d.day_offset,
-                    "train_uid": d.uid,
-                    "origin_crs": d.origin_crs,
-                    "true_origin_crs": d.true_origin_crs,
-                    "calling_point_arrival": d.calling_point_arrival,
-                    "destination_arrival": d.destination_arrival,
-                    "destination_arrival_day_offset": d.destination_arrival_day_offset,
-                    "operator_atoc": d.operator_atoc,
-                    "headcode": d.headcode,
-                    "rsid": d.rsid,
-                    "public_departure": d.public_departure,
-                    "public_calling_point_arrival": d.public_calling_point_arrival,
-                    "public_destination_arrival": d.public_destination_arrival,
-                    "can_board": d.can_board,
-                    "can_alight": d.can_alight,
-                })
-            })
+            departures
+                .into_iter()
+                .map(move |d| destination_departure_row(today, &destination_crs, &d))
         })
+}
+
+/// One `schedule_destination_departures` row.
+fn destination_departure_row(
+    today: chrono::NaiveDate,
+    destination_crs: &str,
+    d: &schedule_query::DestinationDeparture,
+) -> serde_json::Value {
+    serde_json::json!({
+        "service_date": today,
+        "destination_crs": destination_crs,
+        "scheduled": d.scheduled,
+        "day_offset": d.day_offset,
+        "train_uid": d.uid,
+        "origin_crs": d.origin_crs,
+        "true_origin_crs": d.true_origin_crs,
+        "calling_point_arrival": d.calling_point_arrival,
+        "destination_arrival": d.destination_arrival,
+        "destination_arrival_day_offset": d.destination_arrival_day_offset,
+        "operator_atoc": d.operator_atoc,
+        "headcode": d.headcode,
+        "rsid": d.rsid,
+        "public_departure": d.public_departure,
+        "public_calling_point_arrival": d.public_calling_point_arrival,
+        "public_destination_arrival": d.public_destination_arrival,
+        "can_board": d.can_board,
+        "can_alight": d.can_alight,
+    })
 }
 
 /// The destination-keyed sibling of `publish_schedule_network_departures`
@@ -2489,6 +2511,10 @@ fn schedule_destination_departures_row_iter(
 ///    (`crates/api/src/routes/mod.rs:86`) with ~3.3x headroom, but it is
 ///    sent in [`PUBLISH_CHUNK_ROWS`]-row chunks anyway, as one diff publish
 ///    -- see [`post_date_scoped_rows_in_chunks`] for the chunk contract.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "every sibling takes its inputs individually; see publish_schedule_line_population"
+)]
 async fn publish_schedule_destination_departures(
     sink: &impl PublishSink,
     config: &Config,
@@ -2496,6 +2522,7 @@ async fn publish_schedule_destination_departures(
     today: chrono::NaiveDate,
     tiploc_crs_records: &[common::TiplocCrsRecord],
     window_has_schedules: bool,
+    mut unchanged: Option<&mut unchanged::UnchangedDates<'_>>,
     outcome: &mut CycleOutcome,
 ) {
     let key = product::destination_departures(today);
@@ -2521,6 +2548,24 @@ async fn publish_schedule_destination_departures(
     let result = publish_with_retry(sink, &config.publish_retry, &key, async || {
         let by_destination =
             schedule_query::departures_by_destination_crs(index, today, now, &tiploc_to_crs);
+        if let Some(unchanged) = unchanged.as_deref_mut() {
+            let sorted = unchanged::sorted_departures(by_destination);
+            return unchanged
+                .publish_or_skip(
+                    sink,
+                    DatedProduct::DestinationDepartures,
+                    today,
+                    || {
+                        sorted.iter().flat_map(|(destination_crs, departures)| {
+                            departures
+                                .iter()
+                                .map(|d| destination_departure_row(today, destination_crs, d))
+                        })
+                    },
+                    empty_publish(today, window_has_schedules),
+                )
+                .await;
+        }
         let rows = schedule_destination_departures_row_iter(by_destination, today);
         post_date_scoped_row_stream(
             sink,
@@ -2597,18 +2642,25 @@ fn schedule_calling_points_full_rows(
 /// [`schedule_calling_points_full_rows`], lazily -- one schedule is resolved
 /// at a time, as the publish pulls rows into a chunk (see
 /// [`post_date_scoped_row_stream`]).
+fn schedule_calling_points_full_row_iter(
+    index: &schedule_query::ScheduleIndex,
+    date: chrono::NaiveDate,
+) -> impl Iterator<Item = serde_json::Value> + '_ {
+    calling_point_rows_of(index, index.uids(), date)
+}
+
+/// [`schedule_calling_points_full_row_iter`] for `uids`, in their order.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     reason = "a schedule has at most a few hundred calling points"
 )]
-fn schedule_calling_points_full_row_iter(
-    index: &schedule_query::ScheduleIndex,
+fn calling_point_rows_of<'a>(
+    index: &'a schedule_query::ScheduleIndex,
+    uids: impl Iterator<Item = &'a str> + 'a,
     date: chrono::NaiveDate,
-) -> impl Iterator<Item = serde_json::Value> + '_ {
-    index
-        .uids()
-        .filter_map(move |uid| index.schedule_for_uid(uid, date))
+) -> impl Iterator<Item = serde_json::Value> + 'a {
+    uids.filter_map(move |uid| index.schedule_for_uid(uid, date))
         .filter(|resolved| !resolved.cancelled)
         .flat_map(move |resolved| {
             // Every call a passenger may use in EITHER direction (a
@@ -2704,6 +2756,7 @@ async fn publish_schedule_calling_points_full(
     index: &schedule_query::ScheduleIndex,
     date: chrono::NaiveDate,
     window_has_schedules: bool,
+    mut unchanged: Option<&mut unchanged::UnchangedDates<'_>>,
     outcome: &mut CycleOutcome,
 ) {
     let key = product::calling_points_full(date);
@@ -2713,6 +2766,18 @@ async fn publish_schedule_calling_points_full(
     // A fresh lazy row iterator (and so a fresh `publish_id`) per attempt --
     // see `publish_with_retry`.
     let result = publish_with_retry(sink, &config.publish_retry, &key, async || {
+        if let Some(unchanged) = unchanged.as_deref_mut() {
+            let uids = unchanged.uids();
+            return unchanged
+                .publish_or_skip(
+                    sink,
+                    DatedProduct::CallingPointsFull,
+                    date,
+                    || calling_point_rows_of(index, uids.iter().copied(), date),
+                    empty_publish(date, window_has_schedules),
+                )
+                .await;
+        }
         let rows = schedule_calling_points_full_row_iter(index, date);
         post_date_scoped_row_stream(
             sink,
@@ -3016,6 +3081,15 @@ fn lines_to_publish<'a>(
 /// retry until the next delivery.
 const PUBLISH_CHUNK_ROWS: usize = 50_000;
 
+/// [`PUBLISH_CHUNK_ROWS`], or what a test set to split small dates.
+fn publish_chunk_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = unchanged::test_chunk_rows::get() {
+        return rows;
+    }
+    PUBLISH_CHUNK_ROWS
+}
+
 /// POSTs `rows` to a date-scoped, wholesale-replace ingest route in
 /// [`PUBLISH_CHUNK_ROWS`]-sized chunks, as ONE publish that `api` applies as
 /// a diff.
@@ -3095,6 +3169,22 @@ async fn post_date_scoped_row_stream(
     rows: impl Iterator<Item = serde_json::Value>,
     empty: EmptyPublish,
 ) -> anyhow::Result<()> {
+    publish_row_stream(sink, product, rows, empty, None)
+        .await
+        .map(drop)
+}
+
+/// [`post_date_scoped_row_stream`], with the date's digest for the final
+/// chunk to store ([`unchanged`]; `None` stores nothing). Returns how many
+/// rows the publish wrote and deleted.
+async fn publish_row_stream(
+    sink: &impl PublishSink,
+    product: DatedProduct,
+    rows: impl Iterator<Item = serde_json::Value>,
+    empty: EmptyPublish,
+    digest: Option<sink::DatedDigest>,
+) -> anyhow::Result<u64> {
+    let chunk_rows = publish_chunk_rows();
     let noun = product.noun();
     let mut rows = rows.peekable();
     let exact_total = match rows.size_hint() {
@@ -3125,6 +3215,7 @@ async fn post_date_scoped_row_stream(
             first_chunk: true,
             final_total_rows: Some(0),
             empty_service_date: Some(service_date),
+            digest,
         };
         sink.ensure_run_lock_held()
             .await
@@ -3144,10 +3235,11 @@ async fn post_date_scoped_row_stream(
     let publish_id = new_publish_id();
     let mut posted_rows = 0usize;
     let mut index = 0usize;
-    let mut chunk: Vec<serde_json::Value> = Vec::with_capacity(PUBLISH_CHUNK_ROWS);
+    let mut changed = 0u64;
+    let mut chunk: Vec<serde_json::Value> = Vec::with_capacity(chunk_rows);
     loop {
         chunk.clear();
-        chunk.extend(rows.by_ref().take(PUBLISH_CHUNK_ROWS));
+        chunk.extend(rows.by_ref().take(chunk_rows));
         let last_chunk = rows.peek().is_none();
         let first_chunk = index == 0;
         posted_rows += chunk.len();
@@ -3157,7 +3249,7 @@ async fn post_date_scoped_row_stream(
         } else {
             exact_total.map_or_else(
                 || "?".to_string(),
-                |total| total.div_ceil(PUBLISH_CHUNK_ROWS).to_string(),
+                |total| total.div_ceil(chunk_rows).to_string(),
             )
         };
         let part = ChunkPart {
@@ -3165,12 +3257,14 @@ async fn post_date_scoped_row_stream(
             first_chunk,
             final_total_rows,
             empty_service_date: None,
+            digest: digest.filter(|_| last_chunk),
         };
         // Every chunk: the final one deletes what the date no longer has.
         sink.ensure_run_lock_held()
             .await
             .map_err(anyhow::Error::new)?;
-        sink.publish_part(product, &chunk, part)
+        changed += sink
+            .publish_part(product, &chunk, part)
             .await
             .map_err(|err: SinkError| {
                 let message = format!(
@@ -3189,7 +3283,7 @@ async fn post_date_scoped_row_stream(
                 }
             })?;
         if last_chunk {
-            return Ok(());
+            return Ok(changed);
         }
         index += 1;
     }
@@ -4794,6 +4888,8 @@ LTWVRMPTN 2211 22113     TF";
                 progress_stall_secs: 1800,
             },
             forward_publish_days: config::DEFAULT_FORWARD_PUBLISH_DAYS,
+            skip_unchanged_dates: false,
+            force_full_publish: false,
             startup_backoff: FAST_BACKOFF,
             publish_retry: config::PublishRetry {
                 attempts: 3,
@@ -6579,6 +6675,7 @@ mod db_sink_tests {
             first_chunk: true,
             final_total_rows: Some(2),
             empty_service_date: None,
+            digest: None,
         };
         let refused = [
             db.tiploc_locations(&[]).await.unwrap_err(),
@@ -6782,8 +6879,31 @@ mod publish_memory_harness {
             _product: DatedProduct,
             rows: &[serde_json::Value],
             _part: ChunkPart<'_>,
+        ) -> impl Future<Output = Result<u64, SinkError>> {
+            ready(encode(rows).map(|()| 0))
+        }
+
+        fn stored_digests(
+            &self,
+            _product: DatedProduct,
+        ) -> impl Future<Output = Result<sink::StoredDigests, SinkError>> {
+            ready(Ok(sink::StoredDigests::new()))
+        }
+
+        fn table_content(
+            &self,
+            _product: DatedProduct,
+            _service_date: chrono::NaiveDate,
+        ) -> impl Future<Output = Result<unchanged::TableContent, SinkError>> {
+            ready(Ok(unchanged::TableContent::default()))
+        }
+
+        fn prune_digests(
+            &self,
+            _product: DatedProduct,
+            _before: chrono::NaiveDate,
         ) -> impl Future<Output = Result<(), SinkError>> {
-            ready(encode(rows))
+            ready(Ok(()))
         }
 
         fn services(
