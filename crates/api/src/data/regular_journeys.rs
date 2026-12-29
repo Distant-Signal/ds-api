@@ -693,6 +693,24 @@ async fn lock_pair_rows(
     .await?)
 }
 
+/// Locks `user_id`'s regular journeys, for a change that deletes their days by
+/// date (time away). The notifier adds a day with its regular journey locked,
+/// and checks time away again under that lock, so a day being added now is
+/// waited for and seen, and a later one sees the change. Weaker than `FOR
+/// UPDATE`, which would also make a change to one of their days wait.
+pub(crate) async fn wait_for_new_occurrences(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "SELECT id FROM journey_templates WHERE user_id = $1 ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(user_id)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 /// Deletes `user_id`'s untouched occurrences (journeys made from a
 /// regular journey, [`occurrence_untouched_sql`]) that haven't started and
 /// whose every leg is dated from `first` (or London's today, if later) to
@@ -741,13 +759,10 @@ pub(crate) async fn delete_untouched_occurrences(
             .bind(journey_id)
     };
     let doomed = read(None).fetch_all(&mut **tx).await?;
+    lock_occurrences(tx, user_id, &doomed).await?;
     let mut deleted = Vec::new();
     for journey_id in doomed {
-        // Read again once it is locked: its owner may have been changing it.
-        sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
-            .bind(journey_id)
-            .execute(&mut **tx)
-            .await?;
+        // Read again now that it is locked: its owner may have been changing it.
         if read(Some(journey_id))
             .fetch_optional(&mut **tx)
             .await?
@@ -758,6 +773,24 @@ pub(crate) async fn delete_untouched_occurrences(
         }
     }
     Ok(deleted)
+}
+
+/// Locks `user_id`'s `journeys` and then all their trains, for a transaction
+/// that deletes them one by one: that would take a train before the next
+/// journey (`data::account`, "Lock order").
+async fn lock_occurrences(
+    tx: &mut sqlx::PgConnection,
+    user_id: &str,
+    journeys: &[i64],
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "SELECT id FROM journeys WHERE id = ANY($1) AND user_id = $2 ORDER BY id FOR UPDATE",
+    )
+    .bind(journeys)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    journeys::lock_journey_trains(tx, journeys, user_id, []).await
 }
 
 /// How far ahead `pausedUntil` may be, in days from London's today.
@@ -936,6 +969,8 @@ pub async fn skip(
         tx.rollback().await?;
         return Ok(SkipOutcome::Started);
     }
+    let doomed: Vec<i64> = occurrences.iter().map(|(id, _)| *id).collect();
+    lock_occurrences(&mut tx, user_id, &doomed).await?;
     let mut deleted = Vec::new();
     for (journey_id, _) in occurrences {
         journeys::record_template_occurrence_skips(&mut tx, journey_id).await?;

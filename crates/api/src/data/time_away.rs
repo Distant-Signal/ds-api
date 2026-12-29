@@ -124,6 +124,8 @@ pub enum SaveOutcome {
     TooMany,
     /// No such period of the user's ([`update`]).
     NotFound,
+    /// The account was deleted while the request ran.
+    NoAccount,
 }
 
 /// Adds a period for `user_id` and deletes their untouched journeys inside
@@ -140,10 +142,18 @@ pub async fn create(
     now: DateTime<Utc>,
 ) -> anyhow::Result<SaveOutcome> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    // Not `FOR UPDATE`: a request that is saving a journey needs the user's
+    // row for its foreign key, and may hold a train this deletes next.
+    let user: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if user.is_none() {
+        tx.rollback().await?;
+        return Ok(SaveOutcome::NoAccount);
+    }
+    regular_journeys::wait_for_new_occurrences(&mut tx, user_id).await?;
     let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM user_away_periods WHERE user_id = $1")
             .bind(user_id)
@@ -197,8 +207,9 @@ pub async fn update(
     // Before anything else of the user's, as account deletion takes them.
     if !crate::data::account::hold_account(&mut tx, user_id).await? {
         tx.rollback().await?;
-        return Ok(SaveOutcome::NotFound);
+        return Ok(SaveOutcome::NoAccount);
     }
+    regular_journeys::wait_for_new_occurrences(&mut tx, user_id).await?;
     let period: Option<TimeAwayPeriod> = sqlx::query_as(
         "UPDATE user_away_periods SET starts_on = $3, ends_on = $4, label = $5 \
          WHERE id = $1 AND user_id = $2 RETURNING id, public_id, starts_on, ends_on, label",

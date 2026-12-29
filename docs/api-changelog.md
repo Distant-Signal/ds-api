@@ -18,6 +18,20 @@ Show it as a change of platforms at that station.
   of shared journeys, have the station's name alone when the first or last leg is
   such a walk. So does the calendar feed. Name a journey from these.
 
+## 2026-12-29: one person's changes at the same moment (DS-1227, DS-1228)
+
+- Sharing a train with a group, renaming or untracking one, picking a leg's train,
+  adding a leg before another, saving a leg's ticket or pausing a regular journey, at
+  the same moment as another change to a journey that uses the train, could be a
+  `500`. Each now waits for the other.
+- When the account was just deleted, these are a `401` ("session expired or
+  unknown"), with or without an `Idempotency-Key`: adding or changing a time-away
+  period, making a journey (`POST /Journeys`, `/Journeys/itinerary` and
+  `/Journeys/irish-train`) or a regular one (`POST /JourneyTemplates`), and tracking
+  a train (`POST /Train/track` and `/Train/by-uid/{uid}/{date}/track`).
+  `POST /Journeys/{id}/legs/{legId}/train` is a `404`. Most were a `500`; changing a
+  time-away period and adding a leg without a key were a `404`.
+
 ## 2026-12-29: a journey changed during a pause (DS-1233)
 
 Accepting a suggestion on a regular journey's day, or moving the day, while the

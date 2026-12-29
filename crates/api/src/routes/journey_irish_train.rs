@@ -215,6 +215,14 @@ fn internal(err: &anyhow::Error) -> RouteError {
     if let Some((status, message)) = crate::data::quota::response_for(err) {
         return RouteError::Legacy(status, message);
     }
+    if let Some((status, message)) = crate::data::account::deleted_response_for(err) {
+        return RouteError::Coded {
+            status,
+            code: "invalid_token",
+            message,
+            retry_after_secs: None,
+        };
+    }
     tracing::error!(error = ?err, "track an Iarnród Éireann train");
     RouteError::Legacy(
         StatusCode::INTERNAL_SERVER_ERROR,

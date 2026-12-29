@@ -13,6 +13,15 @@ use sqlx::PgPool;
 
 /// Waits until `count` other connections to this database wait for a lock.
 pub(crate) async fn wait_for_lock_waiters(pool: &PgPool, count: i64) {
+    assert!(lock_waiters_seen(pool, count).await, "nothing waited");
+}
+
+/// Whether `count` other connections to this database come to wait for a lock
+/// within five seconds.
+///
+/// For a test that lets go of its own locks before it fails: after a panic
+/// that holds one, [`FixtureCleanup`]'s deletes can wait for it for ever.
+pub(crate) async fn lock_waiters_seen(pool: &PgPool, count: i64) -> bool {
     for _ in 0..200 {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pg_stat_activity \
@@ -23,11 +32,11 @@ pub(crate) async fn wait_for_lock_waiters(pool: &PgPool, count: i64) {
         .await
         .expect("read pg_stat_activity");
         if waiting >= count {
-            return;
+            return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    panic!("nothing waited");
+    false
 }
 
 /// The fabricated train UIDs the journeys and train route/data tests create

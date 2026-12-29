@@ -21,14 +21,11 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 
+use crate::data::account::{self, NO_ACCOUNT};
 use crate::data::delegated::{self, IdempotencyClaim};
 
 /// The longest `Idempotency-Key` accepted (the column's own limit).
 pub(crate) const MAX_KEY_LENGTH: usize = 200;
-
-/// The 401 for an account deleted while its request ran, as a session of it
-/// gets afterwards.
-pub(crate) const NO_ACCOUNT: &str = "session expired or unknown";
 
 type Refused = (StatusCode, String);
 
@@ -122,6 +119,9 @@ fn failed(operation: &'static str) -> impl Fn(anyhow::Error) -> Refused {
         if let Some(unavailable) = crate::unavailable::response_for(&err) {
             return unavailable;
         }
+        if let Some(deleted) = account::deleted_response_for(&err) {
+            return deleted;
+        }
         tracing::error!(error = ?err, operation, "idempotent request failed");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -194,6 +194,10 @@ pub(crate) async fn begin(
             .map_err(|err| failed("release idempotency key")(err.into()))?;
         return answer;
     }
+    // The claim holds the account; without one, this does.
+    account::require_account(&mut tx, user_id)
+        .await
+        .map_err(failed("read the account"))?;
     Ok(Begun::Fresh(tx))
 }
 

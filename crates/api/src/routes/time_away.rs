@@ -92,6 +92,10 @@ fn saved(outcome: SaveOutcome) -> Result<Json<TimeAwayResponse>, (StatusCode, St
             StatusCode::NOT_FOUND,
             "no time away with that id".to_string(),
         )),
+        SaveOutcome::NoAccount => Err((
+            StatusCode::UNAUTHORIZED,
+            crate::data::account::NO_ACCOUNT.to_string(),
+        )),
     }
 }
 

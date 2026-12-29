@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use super::idempotency::{KeyedJson, keep_resolution_status};
 use crate::auth::hash_session_token;
 use crate::data::users::insert_session;
-use crate::test_support::{FixtureCleanup, wait_for_lock_waiters};
+use crate::test_support::{FixtureCleanup, lock_waiters_seen, wait_for_lock_waiters};
 use crate::unavailable::UNAVAILABLE_BODY;
 
 const USER: &str = "TEST-IDEMPOTENCY-USER";
@@ -34,20 +34,25 @@ async fn setup() -> (PgPool, FixtureCleanup, axum::Router) {
     }
     let cleanup = FixtureCleanup::new(&pool, statements).await;
     for user in [USER, OTHER] {
-        sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1)")
-            .bind(user)
-            .execute(&pool)
-            .await
-            .unwrap();
-        insert_session(&pool, &hash_session_token(&cookie(user)), user, 14)
-            .await
-            .unwrap();
+        sign_up(&pool, user).await;
     }
     let router = crate::app::Router::new()
         .merge(super::journeys::router())
         .merge(super::journey_templates::router())
+        .merge(super::train::router())
         .with_state(crate::test_support::inert_app(pool.clone()));
     (pool, cleanup, router)
+}
+
+async fn sign_up(pool: &PgPool, user: &str) {
+    sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1)")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    insert_session(pool, &hash_session_token(&cookie(user)), user, 14)
+        .await
+        .unwrap();
 }
 
 fn cookie(user: &str) -> String {
@@ -664,6 +669,58 @@ async fn changes_to_both_halves_of_a_pair_at_once_wait_for_each_other() {
     assert_eq!(count(&pool, "journey_templates", USER).await, 0);
 }
 
+/// The answer to `request` when `user`'s account is deleted while it runs,
+/// step by step as `data::account::delete_account` does. The request must
+/// wait for the deletion, and hold nothing the deletion needs.
+async fn during_account_deletion(
+    pool: &PgPool,
+    user: &str,
+    request: impl Future<Output = (StatusCode, Value)>,
+) -> (StatusCode, Value) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut request = std::pin::pin!(request);
+    let mut answer = None;
+    let waited = tokio::select! {
+        early = &mut request => {
+            answer = Some(early);
+            false
+        }
+        waited = lock_waiters_seen(pool, 1) => waited,
+    };
+    let failure = if waited {
+        sqlx::query("SET LOCAL lock_timeout = '1s'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let deleted = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await;
+        deleted
+            .err()
+            .map(|err| format!("the deletion gave way: {err}"))
+    } else {
+        Some("the request did not wait for the deletion".to_owned())
+    };
+    let Some(failure) = failure else {
+        tx.commit().await.unwrap();
+        return request.await;
+    };
+    // Every lock goes before the panic: the fixture cleanup it runs would
+    // wait for one for ever.
+    tx.rollback().await.unwrap();
+    if answer.is_none() {
+        answer = Some(request.await);
+    }
+    pool.close().await;
+    panic!("{failure}, and got {answer:?}");
+}
+
 /// An account deleted while a save with a key runs: the save waits for it
 /// holding nothing the deletion needs, and is then signed out.
 #[tokio::test]
@@ -682,32 +739,63 @@ async fn a_save_during_account_deletion_neither_blocks_it_nor_fails() {
             )
             .await;
         }
-        let mut tx = pool.begin().await.unwrap();
-        // As `data::account::delete_account` does, step by step.
-        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-            .bind(user)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        let save = {
-            let (router, body) = (router.clone(), body.clone());
-            tokio::spawn(async move { post(&router, user, uri, Some("key"), &body).await })
-        };
-        wait_for_lock_waiters(&pool, 1).await;
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(user)
-            .execute(&mut *tx)
-            .await
-            .expect("the deletion is not the one to give way");
-        tx.commit().await.unwrap();
+        let save = post(&router, user, uri, Some("key"), &body);
         assert_eq!(
-            save.await.unwrap(),
+            during_account_deletion(&pool, user, save).await,
             (
                 StatusCode::UNAUTHORIZED,
                 json!("session expired or unknown")
             )
         );
     }
+}
+
+/// The same without a key, on every route that makes a journey or a regular
+/// one (DS-1228).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_save_without_a_key_during_account_deletion_is_signed_out() {
+    use crate::data::account::{AccountDeleted, delete_account};
+    use crate::data::journeys::{IrishTrainToTrack, track_irish_train_on_its_own};
+
+    let (pool, _cleanup, router) = setup().await;
+    let today = crate::routes::london_today();
+    let departure = Utc::now() + Duration::hours(1);
+    let pin = json!({"origin_crs": "WAT", "service_date": today, "scheduled_departure": departure});
+    let template =
+        json!({"mode": "manual", "legs": [{"originCrs": "WAT", "destinationCrs": "RDG"}]});
+    let by_uid = format!("/Train/by-uid/Z99901/{today}/track");
+    let mut requests = saves().to_vec();
+    requests.extend([
+        ("/JourneyTemplates", template),
+        ("/Train/track", pin),
+        (by_uid.as_str(), Value::Null),
+    ]);
+    for (uri, body) in requests {
+        let save = post(&router, USER, uri, None, &body);
+        let saved = during_account_deletion(&pool, USER, save).await;
+        let signed_out = json!("session expired or unknown");
+        assert_eq!(saved, (StatusCode::UNAUTHORIZED, signed_out), "{uri}");
+        sign_up(&pool, USER).await;
+        // The request itself is a good one.
+        let (status, saved) = post(&router, USER, uri, None, &body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {saved}");
+        delete_account(&pool, USER).await.unwrap();
+        sign_up(&pool, USER).await;
+    }
+
+    let train = IrishTrainToTrack {
+        train_uid: "ie:ZI99",
+        service_date: today,
+        origin_name: "Dublin Connolly",
+        destination_name: "Cork",
+        scheduled_departure: None,
+        pin_origin_ref: None,
+    };
+    let err = track_irish_train_on_its_own(&pool, "TEST-IDEMPOTENCY-NOBODY", &train)
+        .await
+        .unwrap_err();
+    assert!(err.is::<AccountDeleted>(), "{err:?}");
 }
 
 /// A save that would wait too long for another request's row gives its
