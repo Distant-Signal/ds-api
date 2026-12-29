@@ -2560,14 +2560,14 @@ fn apply_leg_snapshots<T: HasLegSnapshot>(rows: &mut [T]) {
 /// The `fl` (first leg) and `ll` (last leg) laterals the shared-journey
 /// lists name a journey from: the first leg's origin, place and date and
 /// the last leg's destination and place, each through
-/// [`crate::data::journeys::leg_crs_sql`] and `leg_place_sql`, so a train
+/// [`crate::data::journeys::leg_crs_sql`] and `journey_end_place_sql`, so a train
 /// leg saved without station codes is named by its train's route (DS-144).
 fn first_last_legs_sql() -> String {
-    use crate::data::journeys::{LegEnd, leg_crs_sql, leg_place_sql};
+    use crate::data::journeys::{LegEnd, journey_end_place_sql, leg_crs_sql};
     let first_origin = leg_crs_sql(LegEnd::Origin, "jl5", "fts", "ftr");
-    let first_place = leg_place_sql(LegEnd::Origin, "jl5");
+    let first_place = journey_end_place_sql(LegEnd::Origin, "jl5");
     let last_destination = leg_crs_sql(LegEnd::Destination, "jl4", "lts", "ltr");
-    let last_place = leg_place_sql(LegEnd::Destination, "jl4");
+    let last_place = journey_end_place_sql(LegEnd::Destination, "jl4");
     format!(
         "CROSS JOIN LATERAL ( \
              SELECT {first_origin} AS origin_crs, {first_place} AS origin_place, \
