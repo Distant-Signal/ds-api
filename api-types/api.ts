@@ -2179,7 +2179,13 @@ alternatives: Array<RegularPlanOption>,
  * The stations the plan went via (the original changes); empty when
  * it was planned without them.
  */
-via: Array<string>, };
+via: Array<string>, 
+/**
+ * When `status` is `pending`, the timetables that don't have the day:
+ * the trains' first, then each network's. Empty otherwise, or when they
+ * couldn't be told.
+ */
+missing: Array<MissingTimetable>, };
 
 /**
  * What `GET /Journeys/{id}/repeat` found.
@@ -3304,6 +3310,27 @@ export type MaterializeTemplateRequest = {
 serviceDate: string, };
 
 export type MaterializeTemplateResponse = { journeyId: number, journeyPublicId: string, legIds: Array<number>, legPublicIds: Array<string>, };
+
+/**
+ * A timetable a `pending` answer waits for.
+ */
+export type MissingTimetable = { 
+/**
+ * The Tube, DLR or tram network, as a leg's `transitNetwork`; `null`
+ * for trains.
+ */
+network: string | null, 
+/**
+ * `not_out_yet` (an earlier date may do), `ended` (its last day has
+ * gone, so no date will) or `absent` (there is none, or it has nothing
+ * on that day).
+ */
+reason: MissingTimetableReason, };
+
+/**
+ * Why there is no timetable for a day.
+ */
+export type MissingTimetableReason = "not_out_yet" | "ended" | "absent";
 
 /**
  * `POST /Journeys/{id}/move`'s body.

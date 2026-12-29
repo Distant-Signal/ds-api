@@ -896,6 +896,24 @@ pub async fn network_covers(pool: &PgPool, network: &str, date: NaiveDate) -> Re
     .context("transit coverage")
 }
 
+/// The last day `network`'s active timetable has a service on, within its
+/// horizon; `None` when it has no timetable.
+pub async fn last_service_day(pool: &PgPool, network: &str) -> Result<Option<NaiveDate>> {
+    sqlx::query_scalar(
+        "SELECT MAX(d.service_date) FROM transit_networks n \
+           JOIN transit_feed_versions v ON v.network = n.network \
+                AND v.feed_version = n.active_feed_version \
+           JOIN transit_service_days d ON d.network = n.network \
+                AND d.feed_version = n.active_feed_version \
+                AND d.service_date BETWEEN v.horizon_from AND v.horizon_to \
+         WHERE n.network = $1",
+    )
+    .bind(network)
+    .fetch_one(pool)
+    .await
+    .context("transit last service day")
+}
+
 /// Each of `networks`' active feed, by network: the transit half of the
 /// graph cache's key ([`crate::data::trip_planning::GraphMarker`]), so a
 /// new feed version, or the same one activated again, invalidates the

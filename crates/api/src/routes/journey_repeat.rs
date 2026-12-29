@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::{App, Router};
 use crate::auth::AuthenticatedUser;
 use crate::auth::delegated::{DelegatedOrSessionUser, ReadScope};
-use crate::data::journey_repeat::{self, Attempt, Basis, Unsupported};
+use crate::data::journey_repeat::{self, Attempt, Basis, MissingReason, Unsupported};
 use crate::data::journey_replace::{self, Replacement};
 use crate::data::journey_revisions::{Reason, RevisionMeta};
 use crate::data::regular_journeys::{self, PlanOptions};
@@ -90,7 +90,8 @@ struct RepeatParams {
 pub(crate) enum RepeatStatus {
     /// A choice, and maybe alternatives.
     Planned,
-    /// No timetable for the date yet.
+    /// No timetable for the date, or for one of the journey's rides on it
+    /// (`missing` says which, and why).
     Pending,
     /// Nothing suitable: no way there, or, with a Tube, DLR or tram ride,
     /// none that leaves before the night ends. Those that leave after it
@@ -98,6 +99,19 @@ pub(crate) enum RepeatStatus {
     NoService,
     /// The journey can't be planned again (`unsupported` says why).
     Unsupported,
+}
+
+/// A timetable a `pending` answer waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MissingTimetable {
+    /// The Tube, DLR or tram network, as a leg's `transitNetwork`; `null`
+    /// for trains.
+    network: Option<String>,
+    /// `not_out_yet` (an earlier date may do), `ended` (its last day has
+    /// gone, so no date will) or `absent` (there is none, or it has nothing
+    /// on that day).
+    reason: MissingReason,
 }
 
 /// `GET /Journeys/{id}/repeat`'s body.
@@ -132,6 +146,10 @@ pub(crate) struct RepeatResponse {
     /// The stations the plan went via (the original changes); empty when
     /// it was planned without them.
     via: Vec<String>,
+    /// When `status` is `pending`, the timetables that don't have the day:
+    /// the trains' first, then each network's. Empty otherwise, or when they
+    /// couldn't be told.
+    missing: Vec<MissingTimetable>,
 }
 
 fn hh_mm(time: NaiveTime) -> String {
@@ -171,6 +189,7 @@ fn unsupported(
         choice: None,
         alternatives: Vec::new(),
         via: Vec::new(),
+        missing: Vec::new(),
     }
 }
 
@@ -199,6 +218,50 @@ async fn planned_ends(
     }
     let [origin, destination] = ends;
     Ok(Some((origin, destination, networks)))
+}
+
+/// The timetables that don't have `date`: the trains', then those of the
+/// `networks` in the planner (one switched off isn't coming). Empty when one
+/// can't be read: it only explains an answer that stands without it.
+async fn missing_timetables(
+    app: &App,
+    date: NaiveDate,
+    today: NaiveDate,
+    networks: &[String],
+) -> Vec<MissingTimetable> {
+    read_missing_timetables(&app.database, date, today, networks)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = ?err, %date, "repeat: couldn't tell which timetable is missing");
+            Vec::new()
+        })
+}
+
+async fn read_missing_timetables(
+    pool: &sqlx::PgPool,
+    date: NaiveDate,
+    today: NaiveDate,
+    networks: &[String],
+) -> anyhow::Result<Vec<MissingTimetable>> {
+    let mut missing = Vec::new();
+    let mut add = |network: Option<&String>, last: Option<NaiveDate>| {
+        missing.push(MissingTimetable {
+            network: network.cloned(),
+            reason: journey_repeat::missing_reason(last, date, today),
+        });
+    };
+    if !crate::data::queries::schedule_destination_departures_published_for(pool, date).await? {
+        let range = crate::data::queries::schedule_destination_departures_date_range(pool).await?;
+        add(None, range.map(|(_, last)| last));
+    }
+    let enabled = transit_planning::enabled_networks();
+    for network in networks.iter().filter(|network| enabled.contains(network)) {
+        if !transit_planning::network_covers(pool, network, date).await? {
+            let last = transit_planning::last_service_day(pool, network).await?;
+            add(Some(network), last);
+        }
+    }
+    Ok(missing)
 }
 
 /// The ways there from `query`'s target on its date (as `departures`), and
@@ -344,11 +407,13 @@ async fn repeat(
         choice: None,
         alternatives: Vec::new(),
         via: Vec::new(),
+        missing: Vec::new(),
     };
     if !crate::data::queries::schedule_destination_departures_published_for(&app.database, date)
         .await
         .map_err(internal("read timetable"))?
     {
+        response.missing = missing_timetables(app, date, today, &shape.networks).await;
         return Ok(response);
     }
 
@@ -417,7 +482,10 @@ async fn repeat(
                 tracing::debug!(%status, "repeat: gave up the second attempt, kept the first");
                 break;
             }
-            Ok(None) => return Ok(response),
+            Ok(None) => {
+                response.missing = missing_timetables(app, date, today, &shape.networks).await;
+                return Ok(response);
+            }
             Err(err) => return Err(err.into()),
         };
         let planned = regular_plan_routes::plan_options(app, &itineraries, searched, now).await;
@@ -459,6 +527,8 @@ async fn repeat(
             || crate::routes::trips::transit_published(app, date, &networks).await?
         {
             response.status = RepeatStatus::NoService;
+        } else {
+            response.missing = missing_timetables(app, date, today, &networks).await;
         }
         return Ok(response);
     };

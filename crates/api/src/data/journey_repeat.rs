@@ -136,6 +136,29 @@ pub enum Unsupported {
     Incomplete,
 }
 
+/// Why there is no timetable for a day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(rename = "MissingTimetableReason")]
+pub enum MissingReason {
+    /// It doesn't go as far as that day yet: an earlier one may do.
+    NotOutYet,
+    /// Its last day is before today, and there is no newer one.
+    Ended,
+    /// There is none, or it has nothing on that day but has later ones.
+    Absent,
+}
+
+/// Why a timetable whose last day is `last` (`None`: there is none) doesn't
+/// have `date`, which it doesn't.
+pub fn missing_reason(last: Option<NaiveDate>, date: NaiveDate, today: NaiveDate) -> MissingReason {
+    match last {
+        Some(last) if last < today => MissingReason::Ended,
+        Some(last) if last < date => MissingReason::NotOutYet,
+        _ => MissingReason::Absent,
+    }
+}
+
 /// The route [`shape`] reads from a journey's legs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
@@ -829,6 +852,19 @@ mod tests {
             shape(&[ride, train("G00003", "SN", "VIC", "BTN", (9, 56), (11, 0))]),
             Err(Unsupported::Waypoints)
         );
+    }
+
+    #[test]
+    fn a_timetable_is_missing_for_a_reason() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let today = day(10);
+        let why = |last, date| missing_reason(last, date, today);
+        assert_eq!(why(Some(day(12)), day(13)), MissingReason::NotOutYet);
+        assert_eq!(why(Some(today), day(11)), MissingReason::NotOutYet);
+        assert_eq!(why(Some(day(9)), today), MissingReason::Ended);
+        assert_eq!(why(Some(day(9)), day(20)), MissingReason::Ended);
+        assert_eq!(why(Some(day(20)), day(12)), MissingReason::Absent);
+        assert_eq!(why(None, day(12)), MissingReason::Absent);
     }
 
     #[test]

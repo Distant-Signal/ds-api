@@ -3,6 +3,22 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: which timetable a pending repeat waits for (DS-1219)
+
+`GET /Journeys/{id}/repeat` has a new field, `missing`: when `status` is `pending`,
+the timetables that don't have the day, else an empty list. Each has
+
+- `network`: the Tube, DLR or tram network, as a leg's `transitNetwork`, or `null`
+  for trains;
+- `reason`: `not_out_yet` (it doesn't go as far as that day yet, so an earlier date
+  may do), `ended` (its last day has gone and there is no newer one, so another
+  date won't help) or `absent` (there is none, or it has nothing on that day but has
+  later ones, so a later date may do).
+
+More than one can be missing. A journey with only Tube, DLR or tram rides needs the
+trains' timetable for the day too, so it can have `network: null` as well. The list is also empty when a timetable couldn't be
+read, so keep a general sentence for `pending`. Nothing else changes.
+
 ## 2026-12-29: repeat a journey with no train (DS-1216)
 
 `GET /Journeys/{id}/repeat` plans a journey that has a Tube, DLR or tram ride saved
