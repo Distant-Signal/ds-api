@@ -10,8 +10,10 @@
 //!
 //! - hasn't started, has never had a break and has only its booked plan
 //!   (`journey_revisions::still_planning`'s rule);
-//! - has no train its owner picked (a `manual` train leg): the owner's pick
-//!   is never replaced, nor suggested over;
+//! - has no train its owner picked (a `manual` train leg), and wasn't moved
+//!   or replaced by them, to a way with a train or without: the owner's
+//!   choice (`regular_plan::owner_picked_sql`) is never replaced, nor
+//!   suggested over;
 //! - is due: never planned, planned against an older schedule publish
 //!   (`regular_plan_marker`), or the morning check (the first tick after
 //!   `REGULAR_PLAN_SWEEP_MORNING_CHECK_HOUR`, 05:00, London time on the
@@ -211,6 +213,7 @@ struct Candidate {
 /// limit.
 fn candidates_sql() -> String {
     let started = regular_journeys::occurrence_started_sql("j", "$1", "$2");
+    let picked = regular_plan::owner_picked_sql("j.id");
     format!(
         "SELECT j.id AS journey_id, j.user_id, d.service_date, jt.default_match_mode, \
                 jt.origin_crs, jt.destination_crs, \
@@ -233,8 +236,7 @@ fn candidates_sql() -> String {
            AND NOT EXISTS (SELECT 1 FROM journey_breaks b WHERE b.journey_id = j.id) \
            AND NOT EXISTS (SELECT 1 FROM journey_revisions r \
                            WHERE r.journey_id = j.id AND r.revision_no > 1) \
-           AND NOT EXISTS (SELECT 1 FROM journey_legs m WHERE m.journey_id = j.id \
-                           AND m.kind = 'train' AND m.match_mode = 'manual') \
+           AND NOT {picked} \
            AND NOT {started} \
            AND (j.regular_plan_status IS NULL \
                 OR j.regular_plan_marker IS DISTINCT FROM $3 \
@@ -303,6 +305,20 @@ fn target_instant(date: NaiveDate, time: NaiveTime, day_offset: i16) -> Option<D
     common::zone::london_to_utc_earliest(day.and_time(time))
 }
 
+/// A transaction with the journey locked. In a statement of its own: an update
+/// that waited for a move would check the owner's choice as it was before.
+async fn lock_journey(
+    app: &App,
+    journey_id: i64,
+) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = app.database.begin().await?;
+    sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
+        .bind(journey_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// Records `pending` (with the marker, so the occurrence waits for the next
 /// publish or the morning check rather than every tick) unless the
 /// occurrence already has a plan, which is then left as it is.
@@ -312,16 +328,20 @@ async fn mark_pending(
     marker: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Outcome> {
-    sqlx::query(
+    let mut tx = lock_journey(app, candidate.journey_id).await?;
+    sqlx::query(&format!(
         "UPDATE journeys SET regular_plan_status = 'pending', regular_plan_marker = $2, \
                 regular_planned_at = $3 \
-         WHERE id = $1 AND (regular_plan_status IS NULL OR regular_plan_status = 'pending')",
-    )
+         WHERE id = $1 AND (regular_plan_status IS NULL OR regular_plan_status = 'pending') \
+           AND NOT {}",
+        regular_plan::owner_picked_sql("$1")
+    ))
     .bind(candidate.journey_id)
     .bind(marker)
     .bind(now)
-    .execute(&app.database)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(Outcome::Pending)
 }
 
@@ -336,21 +356,23 @@ async fn store(
     now: DateTime<Utc>,
     outcome: Outcome,
 ) -> anyhow::Result<Outcome> {
-    let written = sqlx::query(
+    let mut tx = lock_journey(app, candidate.journey_id).await?;
+    let written = sqlx::query(&format!(
         "UPDATE journeys SET regular_plan = $2, regular_plan_status = $3, \
                 regular_plan_marker = $4, regular_planned_at = $5 \
          WHERE id = $1 AND regular_planned_at IS NOT DISTINCT FROM $6 \
-           AND NOT EXISTS (SELECT 1 FROM journey_legs m WHERE m.journey_id = $1 \
-                           AND m.kind = 'train' AND m.match_mode = 'manual')",
-    )
+           AND NOT {}",
+        regular_plan::owner_picked_sql("$1")
+    ))
     .bind(candidate.journey_id)
     .bind(Json(plan))
     .bind(status)
     .bind(marker)
     .bind(now)
     .bind(candidate.regular_planned_at)
-    .execute(&app.database)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(if written.rows_affected() == 1 {
         outcome
     } else {

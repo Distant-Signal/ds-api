@@ -495,6 +495,18 @@ pub fn choose(
     Some((choice, reason, alternatives))
 }
 
+/// SQL: whether the owner chose how to travel on the occurrence with the id
+/// `{journey_id}`, so that the sweep leaves it alone: a train they picked, or
+/// a plan of their own, which may have no train.
+pub(crate) fn owner_picked_sql(journey_id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM journey_legs pk_l WHERE pk_l.journey_id = {journey_id} \
+                  AND pk_l.kind = 'train' AND pk_l.match_mode = 'manual') \
+          OR {})",
+        crate::data::journey_revisions::owner_planned_sql(journey_id)
+    )
+}
+
 /// Writes an occurrence's plan, status, marker (`None` keeps it) and
 /// `regular_planned_at = now`.
 pub async fn write(

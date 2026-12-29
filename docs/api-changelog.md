@@ -3,6 +3,14 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: a regular journey's day moved to a way with no train (DS-1217)
+
+A day of a regular journey that its owner moved (`POST /Journeys/{id}/move`), or
+replaced before it started (`POST /Journeys/{id}/legs/{legId}/replace`), stays as
+they left it even when the new way has no train. The day's plan put the usual
+trains back, and pausing the regular journey or time away deleted the day. Both
+already kept a day with a train the owner picked. No fields change.
+
 ## 2026-12-29: requests during an account deletion (DS-1213)
 
 - A change to a journey whose account is deleted while it runs is a `404`. It could

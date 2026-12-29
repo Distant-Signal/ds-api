@@ -21,6 +21,11 @@
 //!   rollout) is read as "revision 1 is the current plan": a change writes
 //!   revision 1 first ([`ensure_booked`]).
 //!
+//! A change the owner makes to the whole plan before it starts (a move, a
+//! replacement, a regular journey's option accepted) refreshes revision 1 and
+//! leaves its mark there ([`mark_owner_planned`]): nothing plans that day for
+//! them again ([`owner_planned_sql`]).
+//!
 //! The compensation baseline (§9.2) starts on revision 1 and moves to a
 //! passenger-fault or chosen revision.
 
@@ -639,6 +644,34 @@ pub async fn prepare_replacement(
     }
 }
 
+/// Records on revision 1 that the owner chose the journey's plan, which may
+/// have no train to show it: the `user_choice` of a later revision, on the
+/// booked one. It isn't served ([`list_revisions`]), as the booked plan has no
+/// cause. The caller holds the journey row lock.
+pub async fn mark_owner_planned(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE journey_revisions SET cause = 'user_choice' \
+         WHERE journey_id = $1 AND revision_no = 1",
+    )
+    .bind(journey_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// SQL: whether the owner chose the plan of the journey with the id
+/// `{journey_id}` ([`mark_owner_planned`]).
+pub(crate) fn owner_planned_sql(journey_id: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM journey_revisions op_r \
+                 WHERE op_r.journey_id = {journey_id} AND op_r.revision_no = 1 \
+                   AND op_r.cause = 'user_choice')"
+    )
+}
+
 /// One revision leg as served by `GET /Journeys/{id}/revisions`.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -716,7 +749,8 @@ pub struct Revision {
 /// Every revision of a journey with its legs, newest first.
 pub async fn list_revisions(pool: &PgPool, journey_id: i64) -> anyhow::Result<Vec<Revision>> {
     let mut revisions: Vec<Revision> = sqlx::query_as(
-        "SELECT id, revision_no, created_at, reason, cause, fault, break_id, \
+        "SELECT id, revision_no, created_at, reason, \
+                CASE WHEN revision_no > 1 THEN cause END AS cause, fault, break_id, \
                 (SELECT b.public_id FROM journey_breaks b WHERE b.id = break_id) \
                     AS break_public_id, \
                 actor, is_compensation_baseline \
