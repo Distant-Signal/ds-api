@@ -32,7 +32,10 @@
 //! A journey with an Irish train (there is no Irish timetable to plan
 //! from), a stop of over [`WAYPOINT_DWELL_MINUTES`] between two rides (a
 //! waypoint visit, which a plan from A to B would leave out), a train leg
-//! with no train or no stations, or no train at all is [`Unsupported`].
+//! with no train or no stations, or neither a train nor a ride with its
+//! timetable link (a bus or a walk has no timetable to plan from) is
+//! [`Unsupported`]. With such rides and no train there is no usual train to
+//! look for: the choice is the way that arrives first.
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use serde::Serialize;
@@ -121,14 +124,15 @@ pub async fn source_legs(
 pub enum Unsupported {
     /// An Irish train: there is no Irish timetable to plan from.
     Irish,
-    /// Only Tube, DLR or tram rides, with no train; or it starts or ends at
-    /// a stop whose timetable isn't available any more.
+    /// It starts or ends at a Tube, DLR or tram stop whose timetable isn't
+    /// available any more.
     Transit,
     /// A waypoint visit between two rides, or a regular journey planned
     /// with waypoints.
     Waypoints,
-    /// No train leg, one with no train or no stations, a ride with no
-    /// times, or a journey back to where it started.
+    /// No train, nor a Tube, DLR or tram ride with its timetable; a train
+    /// leg with no train or no stations, a ride with no times, or a journey
+    /// back to where it started.
     Incomplete,
 }
 
@@ -155,9 +159,10 @@ pub struct Shape {
     /// Whether to plan with the Tube, DLR and tram timetables.
     pub transit: bool,
     /// How long after the first ride the first train left: 0 when that is
-    /// the first ride.
+    /// the first ride, or there is no train.
     pub first_train_after: Duration,
-    /// The train legs as the plan sweep's usual itinerary.
+    /// The train legs as the plan sweep's usual itinerary; none when the
+    /// journey has only rides.
     pub usual: UsualItinerary,
 }
 
@@ -306,13 +311,6 @@ pub fn shape(legs: &[SourceLeg]) -> Result<Shape, Unsupported> {
         .iter()
         .filter(|leg| leg.kind == LEG_KIND_TRAIN)
         .collect();
-    if trains.is_empty() {
-        return Err(if transit {
-            Unsupported::Transit
-        } else {
-            Unsupported::Incomplete
-        });
-    }
     let mut ends = Vec::with_capacity(trains.len());
     for train in &trains {
         let (Some(origin), Some(destination)) = (
@@ -372,12 +370,14 @@ pub fn shape(legs: &[SourceLeg]) -> Result<Shape, Unsupported> {
     networks.sort();
     networks.dedup();
     // A ride first: the day asked for is that ride's, not the train's.
-    let base_date = if transit {
-        london_clock(first.departure).0
-    } else {
-        trains[0].service_date
+    let base_date = match trains.first() {
+        Some(train) if !transit => train.service_date,
+        _ => london_clock(first.departure).0,
     };
-    let first_train = trains[0].booked_departure.unwrap_or(first.departure);
+    let first_train = trains
+        .first()
+        .and_then(|train| train.booked_departure)
+        .unwrap_or(first.departure);
     Ok(Shape {
         origin,
         destination,
@@ -793,9 +793,26 @@ mod tests {
         assert!(!kept.transit);
         assert_eq!((kept.origin.as_str(), kept.leading.len()), ("VIC", 1));
 
+        // With no train there are no usual ones to look for.
+        let alone = shape(&[
+            walk("Home", "Euston", (7, 30), (7, 40)),
+            ride.clone(),
+            tube(VICTORIA, "940GZZLUGPK", (8, 0), (8, 2)),
+        ])
+        .unwrap();
         assert_eq!(
-            shape(std::slice::from_ref(&ride)),
-            Err(Unsupported::Transit)
+            (alone.origin.as_str(), alone.destination.as_str()),
+            (EUSTON, "940GZZLUGPK")
+        );
+        assert!(alone.transit && alone.usual.legs.is_empty());
+        assert!(alone.vias.is_empty() && alone.stations.is_empty());
+        assert_eq!((alone.leading.len(), alone.networks.len()), (1, 1));
+        assert_eq!(alone.first_departure, at(7, 45));
+        assert_eq!(alone.last_arrival, Some(at(8, 2)));
+        // A bus or a walk alone has no timetable to plan from.
+        assert_eq!(
+            shape(&[walk("Home", "Euston", (7, 30), (7, 40))]),
+            Err(Unsupported::Incomplete)
         );
         // Out and back.
         assert_eq!(

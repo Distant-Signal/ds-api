@@ -3,6 +3,25 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: repeat a journey with no train (DS-1216)
+
+`GET /Journeys/{id}/repeat` plans a journey that has a Tube, DLR or tram ride saved
+with its timetable link (`transitNetwork`) and no train. It answered `unsupported:
+"transit"`. No fields change.
+
+- `reason` is `best`, as there is no usual train: `choice` is the way that arrives
+  first, leaving at or after `time`. `choice` and `alternatives` may have no
+  `train` leg. A client should offer them to save all the same: `POST
+  /Journeys/itinerary` and `POST /Journeys/{id}/move` take them.
+- The operators, vias, avoids and changes of the regular journey it came from are for
+  trains, and aren't applied to it.
+- `status: "pending"` can also mean that the ride's network has no timetable for the
+  day.
+- `unsupported: "transit"` is now only for a journey that starts or ends at a stop
+  whose timetable isn't available any more.
+- A journey with only buses, walks, or rides saved without their timetable is still
+  `unsupported: "incomplete"`.
+
 ## 2026-12-29: a regular journey's day moved to a way with no train (DS-1217)
 
 A day of a regular journey that its owner moved (`POST /Journeys/{id}/move`), or

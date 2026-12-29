@@ -1426,9 +1426,8 @@ async fn a_tram_journey_without_its_timetable_is_not_planned() {
     // Trains are published that day, trams aren't.
     let (_, body) = repeat(&router, &token, journey, &format!("date={DIRECT_ONLY}")).await;
     assert_eq!(body["status"], "pending", "{body}");
-    let (_, body) = repeat(&router, &token, only_tram, &query).await;
-    assert_eq!(body["status"], "unsupported", "{body}");
-    assert_eq!(body["unsupported"], "transit", "{body}");
+    let (_, body) = repeat(&router, &token, only_tram, &format!("date={DIRECT_ONLY}")).await;
+    assert_eq!(body["status"], "pending", "{body}");
     let (_, rail_on) = repeat(&router, &token, rail, &query).await;
     assert_eq!(rail_on["status"], "planned", "{rail_on}");
 
@@ -1439,9 +1438,163 @@ async fn a_tram_journey_without_its_timetable_is_not_planned() {
     assert_eq!(body["status"], "unsupported", "{body}");
     assert_eq!(body["unsupported"], "transit", "{body}");
     assert_eq!(body["originalTime"], Value::Null, "{body}");
+    let (_, body) = repeat(&router, &token, only_tram, &query).await;
+    assert_eq!(body["status"], "unsupported", "{body}");
+    assert_eq!(body["unsupported"], "transit", "{body}");
     // A journey with trains only is the same with the network on or off.
     let (_, rail_off) = repeat(&router, &token, rail, &query).await;
     assert_eq!(rail_off, rail_on);
+}
+
+/// A journey with no train is planned again from the time of its first ride,
+/// saved again and moved, by those who may (DS-1216).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_journey_with_only_a_tram_repeats_and_moves() {
+    use crate::routes::delegated_db_tests::{Auth, grant, harness, send, token as bearer_token};
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, false).await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let viewer = seed_user(&pool, VIEWER).await;
+    let other = seed_user(&pool, OTHER).await;
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let (date, next) = (day(DAY1), day(DAY2));
+    let journey = save(
+        &router,
+        &token,
+        json!([
+            {"kind": "untracked", "transitMode": "walk", "originName": "Home",
+             "destinationName": "Bbb", "plannedDeparture": london(date, 7, 25),
+             "plannedArrival": london(date, 7, 35)},
+            tram(STOP_B, STOP_A, london(date, 7, 40), london(date, 8, 10)),
+        ]),
+    )
+    .await;
+
+    let query = format!("date={DAY2}");
+    let (status, body) = repeat(&router, &token, journey, &query).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "planned", "{body}");
+    assert_eq!(body["originalTime"], "07:40", "{body}");
+    // No train to be the usual one: the first there.
+    assert_eq!(body["reason"], "best", "{body}");
+    let choice = &body["choice"];
+    assert_eq!(modes(choice), ["walk", "tram"], "{body}");
+    let ride = &choice["legs"][1];
+    assert_eq!(ride["plannedDeparture"], json!(london(next, 7, 40)));
+    assert_eq!(ride["transitNetwork"], NETWORK, "{body}");
+    assert_eq!(
+        choice["legs"][0]["plannedArrival"],
+        json!(london(next, 7, 35))
+    );
+    let later: Vec<&Value> = body["alternatives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| &option["legs"][1]["plannedDeparture"])
+        .collect();
+    assert_eq!(
+        later,
+        [
+            &json!(london(next, 7, 50)),
+            &json!(london(next, 8, 0)),
+            &json!(london(next, 8, 10)),
+            &json!(london(next, 8, 20))
+        ],
+        "{body}"
+    );
+
+    // Saved, and planned again: the same answer.
+    let again = save(&router, &token, request_legs(choice)).await;
+    let (_, second) = repeat(&router, &token, again, &query).await;
+    assert_eq!(second["choice"], *choice, "{second}");
+
+    // The owner, a group it is shared with, and an app of the owner's.
+    let (status, _) = repeat(&router, &viewer, journey, &query).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    share(&pool, journey).await;
+    let (status, shared) = repeat(&router, &viewer, journey, &query).await;
+    assert_eq!((status, &shared), (StatusCode::OK, &body));
+    let (status, _) = repeat(&router, &other, journey, &query).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let h = harness(pool.clone()).await;
+    grant(&h, &token, &["journeys:read"]).await;
+    let bearer = bearer_token(&h, USER, "journeys:read", 0);
+    let uri = format!("/Journeys/{journey}/repeat?{query}");
+    let reply = send(&h, "GET", &uri, &Auth::Bearer(&bearer), None, &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json(), body);
+
+    // Moved to a later tram that day.
+    let (_, preview) = repeat(
+        &router,
+        &token,
+        journey,
+        &format!("date={DAY1}&time=08:15&basis=current"),
+    )
+    .await;
+    assert_eq!(
+        preview["choice"]["legs"][1]["plannedDeparture"],
+        json!(london(date, 8, 20)),
+        "{preview}"
+    );
+    let (status, moved) = call(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey}/move"),
+        &token,
+        Some(json!({"legs": request_legs(&preview["choice"])})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert!(moved.get("timetableNotSaved").is_none(), "{moved}");
+}
+
+/// What a regular journey asks of its trains isn't asked of a day with none.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_regular_journeys_train_options_leave_a_tram_only_day_alone() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, false).await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let date = day(DAY1);
+    let ride = tram(STOP_B, STOP_A, london(date, 7, 40), london(date, 8, 10));
+    let journey = save(&router, &token, json!([ride])).await;
+    let query = format!("date={DAY2}");
+    let (_, plain) = repeat(&router, &token, journey, &query).await;
+    assert_eq!(plain["status"], "planned", "{plain}");
+
+    let template: i64 =
+        sqlx::query_scalar("INSERT INTO journey_templates (user_id) VALUES ($1) RETURNING id")
+            .bind(USER)
+            .fetch_one(&pool)
+            .await
+            .expect("template");
+    exec(
+        &pool,
+        &format!("UPDATE journeys SET source_template_id = {template} WHERE id = {journey}"),
+    )
+    .await;
+    for options in [
+        json!({"operator": "SW"}),
+        json!({"via": "ZTB"}),
+        json!({"avoid": "ZZT"}),
+        json!({"waypoints": "ZTB"}),
+    ] {
+        sqlx::query("UPDATE journey_templates SET plan_options = $2 WHERE id = $1")
+            .bind(template)
+            .bind(&options)
+            .execute(&pool)
+            .await
+            .expect("options");
+        let (status, body) = repeat(&router, &token, journey, &query).await;
+        assert_eq!((status, &body), (StatusCode::OK, &plain), "{options}");
+    }
 }
 
 /// TT0003 to ZZT, the 07:00 tram and TB0001 from ZTB: it goes the same way
