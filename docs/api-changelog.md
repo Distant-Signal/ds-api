@@ -40,6 +40,9 @@ already kept a day with a train the owner picked. No fields change.
   train, saving a leg's ticket, changing time away, and sharing a train, a journey or
   a custom line with a group. A new invite link is refused as for someone who isn't
   an admin.
+- Saving a leg's ticket (`PUT /Journeys/{id}/legs/{legId}/ticket`) is also a `404`
+  when the leg's train is untracked or changed for another while it runs. It was a
+  `500`.
 - `DELETE /public/account` that meets another request of the same user at the
   wrong moment is run once more before it answers. It could be a `500`.
 
