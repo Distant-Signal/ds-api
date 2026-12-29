@@ -3,7 +3,8 @@
 //! the network's timetable on read (matched, retimed, not in the timetable,
 //! no timetable for the date), its line's disruption shows, an edit that
 //! keeps its stops keeps it timetabled, the save refuses a bad network or
-//! line, and going back to an earlier plan restores its stops and line.
+//! line, and going back to an earlier plan restores its stops and line. An
+//! itinerary saves with no train, and with a ride the timetable no longer has.
 //!
 //! The network is `ds_store::test_support::transit`'s hand-made one under a
 //! test-only id: line `blue` from `9400ZZTTAAA` to `9400ZZTTBBB` (30
@@ -23,6 +24,8 @@ use crate::data::transit_planning::set_switch_for_tests;
 
 const NETWORK: &str = "test-jtt";
 const USER: &str = "TEST-TIMETABLED-LEGS";
+const VIEWER: &str = "TEST-TIMETABLED-LEGS-VIEWER";
+const STRANGER: &str = "TEST-TIMETABLED-LEGS-STRANGER";
 
 /// A Wednesday in winter, so London time is UTC.
 fn today() -> NaiveDate {
@@ -39,29 +42,38 @@ async fn connect() -> PgPool {
 }
 
 async fn cleanup_user(pool: &PgPool) {
+    cleanup_one(pool, USER).await;
+}
+
+async fn cleanup_one(pool: &PgPool, user: &str) {
     for sql in [
         "DELETE FROM journeys WHERE user_id = $1",
         "DELETE FROM journey_idempotency_keys WHERE user_id = $1",
+        "DELETE FROM delegated_deletions WHERE user_id = $1",
         "DELETE FROM sessions WHERE user_id = $1",
         "DELETE FROM users WHERE id = $1",
     ] {
-        sqlx::query(sql).bind(USER).execute(pool).await.expect(sql);
+        sqlx::query(sql).bind(user).execute(pool).await.expect(sql);
     }
 }
 
 async fn session(pool: &PgPool) -> String {
+    session_of(pool, USER).await
+}
+
+async fn session_of(pool: &PgPool, user: &str) -> String {
     sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1) ON CONFLICT DO NOTHING")
-        .bind(USER)
+        .bind(user)
         .execute(pool)
         .await
         .expect("seed user");
-    let raw = format!("raw-timetabled-{USER}");
+    let raw = format!("raw-timetabled-{user}");
     sqlx::query(
         "INSERT INTO sessions (id, user_id, expires_at) VALUES ($1, $2, now() + INTERVAL '1 day') \
          ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id, expires_at = EXCLUDED.expires_at",
     )
     .bind(hash_session_token(&raw))
-    .bind(USER)
+    .bind(user)
     .execute(pool)
     .await
     .expect("seed session");
@@ -555,5 +567,513 @@ async fn a_tfl_leg_names_the_live_arrivals_that_reach_its_stop() {
     );
     cleanup_user(&pool).await;
     cleanup(&pool, TFL_NETWORK).await;
+    cleanup(&pool, NETWORK).await;
+}
+
+/// `USER`'s journey of a walk, the 07:00 tram and a walk, as a plan with no
+/// train is saved.
+fn rides_only(day: NaiveDate) -> Value {
+    let mut ride = tram_leg(&at(day, "07:00"), &at(day, "07:30"));
+    ride.as_object_mut().unwrap().remove("mode");
+    ride["kind"] = json!("untracked");
+    ride["originName"] = json!("Aaa");
+    ride["destinationName"] = json!("Bbb");
+    let walk = |from: &str, to: &str, departure: &str, arrival: &str| {
+        json!({
+            "kind": "untracked", "transitMode": "walk", "originName": from,
+            "destinationName": to, "plannedDeparture": at(day, departure),
+            "plannedArrival": at(day, arrival),
+        })
+    };
+    json!({ "customName": "By tram", "legs": [
+        walk("Home", "Aaa", "06:50", "06:58"),
+        ride,
+        walk("Bbb", "Work", "07:30", "07:40"),
+    ]})
+}
+
+async fn save(
+    router: &axum::Router,
+    cookie: &str,
+    key: Option<&str>,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/Journeys/itinerary")
+        .header(header::COOKIE, format!("distant_signal_session={cookie}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(key) = key {
+        request = request.header("idempotency-key", key);
+    }
+    let request = request.body(Body::from(body.to_string())).unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
+    )
+}
+
+/// The network, line and stops saved for the journey's legs that have a
+/// stop or a network, in order.
+async fn saved_rides(
+    pool: &PgPool,
+    journey_id: i64,
+) -> Vec<(
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
+    sqlx::query_as(
+        "SELECT transit_network, transit_line_id, origin_stop_id, destination_stop_id \
+         FROM journey_legs WHERE journey_id = $1 AND transit_mode = 'tram' ORDER BY leg_order",
+    )
+    .bind(journey_id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// A journey with no train saves in one request and works everywhere a
+/// journey does: its page, the lists, a group, its calendar event, the
+/// alternatives, and taking its legs away one by one.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test code: one scenario, read top to bottom"
+)]
+async fn an_itinerary_with_no_train_is_a_journey_everywhere() {
+    const GROUP: &str = "TEST-TIMETABLED-LEGS-GROUP";
+    let _now = crate::routes::pin_london_now_for_tests(
+        Utc.with_ymd_and_hms(2099, 11, 4, 5, 0, 0).unwrap(),
+    );
+    let _switch = set_switch_for_tests(&[NETWORK]);
+    let pool = connect().await;
+    let drop_group = || async {
+        sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(GROUP)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for user in [VIEWER, STRANGER] {
+            cleanup_one(&pool, user).await;
+        }
+    };
+    drop_group().await;
+    cleanup_user(&pool).await;
+    seed(&pool, NETWORK, today()).await;
+    let cookie = session(&pool).await;
+    let viewer = session_of(&pool, VIEWER).await;
+    let stranger = session_of(&pool, STRANGER).await;
+    let router = router(pool.clone());
+    let day = today();
+
+    let (status, saved) = save(&router, &cookie, None, &rides_only(day)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(saved["trackingId"].is_null(), "{saved}");
+    assert!(saved["trackingPublicId"].is_null(), "{saved}");
+    assert_eq!(saved["legId"], saved["legs"][0]["legId"]);
+    for leg in saved["legs"].as_array().unwrap() {
+        assert_eq!(leg["kind"], "untracked");
+        assert!(leg["trackingId"].is_null());
+        assert!(leg.get("timetableNotSaved").is_none(), "{leg}");
+    }
+    let journey_id = saved["journeyId"].as_i64().unwrap();
+    let page = format!("/Journeys/{journey_id}");
+
+    let (status, detail) = send(&router, "GET", &page, &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["legs"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["legs"][1]["timetable"]["state"], "matched");
+    assert!(detail["legs"][1]["delayRepay"].is_null(), "{detail}");
+
+    // Nobody else reads it until it is shared with a group they are in.
+    for (who, cookie) in [("viewer", &viewer), ("stranger", &stranger)] {
+        let (status, _) = send(&router, "GET", &page, cookie, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{who}");
+    }
+    sqlx::query("INSERT INTO groups (id, name, created_by) VALUES ($1, 'Trams', $2)")
+        .bind(GROUP)
+        .bind(USER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO group_members (group_id, user_id, role) \
+         VALUES ($1, $2, 'owner'), ($1, $3, 'member')",
+    )
+    .bind(GROUP)
+    .bind(USER)
+    .bind(VIEWER)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        crate::data::groups::add_journey_to_group(&pool, GROUP, journey_id, USER)
+            .await
+            .unwrap()
+    );
+    let (status, shared) = send(&router, "GET", &page, &viewer, None).await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    assert_eq!(shared["isOwner"], false);
+    let (status, _) = send(&router, "GET", &page, &stranger, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let row = crate::data::groups::list_group_journeys(&pool, GROUP)
+        .await
+        .unwrap()
+        .pop()
+        .expect("the group lists it");
+    assert_eq!(row.leg_count, 3);
+    assert_eq!(row.kind, "untracked");
+    assert!(row.planned_departure.is_some());
+
+    // The owner's list, and the calendar event with the last leg's end.
+    let row = || async {
+        crate::data::journeys::list_journeys_for_user(
+            &pool,
+            USER,
+            crate::data::journeys::ListInclude::OWN,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .expect("the list has it")
+    };
+    let listed = row().await;
+    assert_eq!((listed.leg_count, listed.train_leg_count), (3, 0));
+    assert!(!listed.travelled);
+    let facts = crate::data::calendar_feed::JourneyFacts::from(&listed);
+    assert_eq!(
+        facts.planned_end,
+        Some(Utc.with_ymd_and_hms(2099, 11, 4, 7, 40, 0).unwrap())
+    );
+    assert!(!facts.has_train_leg);
+
+    // There is no train to find another for.
+    let ride = saved["legs"][1]["legId"].as_i64().unwrap();
+    let (status, answer) = send(
+        &router,
+        "GET",
+        &format!("{page}/legs/{ride}/alternatives?cause=choice"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+
+    // Over once its last leg has arrived.
+    sqlx::query(
+        "UPDATE journey_legs SET planned_departure = planned_departure - INTERVAL '90 years', \
+                planned_arrival = planned_arrival - INTERVAL '90 years' WHERE journey_id = $1",
+    )
+    .bind(journey_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let listed = row().await;
+    assert!(listed.travelled);
+    assert_eq!(listed.finished_leg_count, 3);
+
+    // Only the owner takes legs away; the last one takes the journey.
+    let legs: Vec<i64> = saved["legs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|leg| leg["legId"].as_i64().unwrap())
+        .collect();
+    let (status, _) = send(
+        &router,
+        "DELETE",
+        &format!("{page}/legs/{}", legs[1]),
+        &viewer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for leg in [legs[1], legs[0], legs[2]] {
+        let (status, _) = send(&router, "GET", &page, &cookie, None).await;
+        assert_eq!(status, StatusCode::OK, "before leg {leg} goes");
+        let (status, answer) = send(
+            &router,
+            "DELETE",
+            &format!("{page}/legs/{leg}"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    }
+    let (status, _) = send(&router, "GET", &page, &cookie, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    drop_group().await;
+    cleanup_user(&pool).await;
+    cleanup(&pool, NETWORK).await;
+}
+
+/// A ride the timetable no longer has is saved without its link and the
+/// answer says why; a malformed one is refused and leaves the key unused;
+/// a retry gets the first answer even when the timetable is back.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test code: one scenario, read top to bottom"
+)]
+async fn a_ride_not_in_the_timetable_is_saved_without_its_link() {
+    let _now = crate::routes::pin_london_now_for_tests(
+        Utc.with_ymd_and_hms(2099, 11, 4, 5, 0, 0).unwrap(),
+    );
+    let switch = set_switch_for_tests(&[NETWORK]);
+    let pool = connect().await;
+    cleanup_user(&pool).await;
+    seed(&pool, NETWORK, today()).await;
+    let cookie = session(&pool).await;
+    let router = router(pool.clone());
+    let day = today();
+    let with = |field: &str, value: Value| {
+        let mut body = rides_only(day);
+        body["legs"][1][field] = value;
+        body
+    };
+    let some = |value: &str| Some(value.to_owned());
+    // A ride as it is sent by a client that knows nothing of networks.
+    let no_network = |origin: Value| {
+        let mut body = with("originStopId", origin);
+        let ride = body["legs"][1].as_object_mut().unwrap();
+        for field in ["transitNetwork", "transitLineId", "headsign"] {
+            ride.remove(field);
+        }
+        body
+    };
+    let both_unknown = || {
+        let mut body = with("transitLineId", json!("purple"));
+        body["legs"][1]["destinationStopId"] = json!("9400ZZTTZZZ");
+        body
+    };
+
+    for (body, why, stops) in [
+        (
+            with("transitLineId", json!("purple")),
+            "line_unknown",
+            (some(A), some(B)),
+        ),
+        (
+            with("transitNetwork", json!("nowhere")),
+            "network_unavailable",
+            (some(A), some(B)),
+        ),
+        (
+            with("transitNetwork", json!("test-no-feed")),
+            "network_unavailable",
+            (some(A), some(B)),
+        ),
+        (
+            with("destinationStopId", json!("9400ZZTTZZZ")),
+            "stop_unknown",
+            (some(A), None),
+        ),
+        (
+            with("originStopId", json!("9400ZZTTZZZ")),
+            "stop_unknown",
+            (None, some(B)),
+        ),
+        (
+            no_network(json!("9400ZZTTZZZ")),
+            "stop_unknown",
+            (None, some(B)),
+        ),
+        // The line is unknown too: only the stop is given.
+        (both_unknown(), "stop_unknown", (some(A), None)),
+    ] {
+        let (status, saved) = save(&router, &cookie, None, &body).await;
+        assert_eq!(status, StatusCode::OK, "{why}: {saved}");
+        assert_eq!(saved["legs"][1]["timetableNotSaved"], why, "{saved}");
+        assert!(saved["legs"][0].get("timetableNotSaved").is_none());
+        let (_, detail) = send(
+            &router,
+            "GET",
+            &format!("/Journeys/{}", saved["journeyId"]),
+            &cookie,
+            None,
+        )
+        .await;
+        for field in ["originName", "destinationName"] {
+            assert_eq!(detail["legs"][1][field], body["legs"][1][field], "{detail}");
+        }
+        assert_eq!(
+            saved_rides(&pool, saved["journeyId"].as_i64().unwrap()).await,
+            [(None, None, stops.0, stops.1)],
+            "{why}"
+        );
+    }
+
+    // Malformed is still a 400, and the key can be used again.
+    for (field, value) in [
+        ("transitLineId", json!(format!("{NETWORK}:blue"))),
+        ("transitLineId", Value::Null),
+        ("transitNetwork", json!("Not A Network")),
+        ("headsign", json!("x".repeat(101))),
+        ("originStopId", json!("not a stop")),
+        ("transitMode", json!("bus")),
+    ] {
+        let (status, answer) = save(&router, &cookie, Some("ride"), &with(field, value)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {answer}");
+    }
+
+    let mut nameless = with("originStopId", json!("9400ZZTTZZZ"));
+    nameless["legs"][1]["originName"] = Value::Null;
+    let (status, answer) = save(&router, &cookie, Some("ride"), &nameless).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(
+        answer.as_str().unwrap().contains("needs its originName"),
+        "{answer}"
+    );
+
+    // The network is off: its tram stops are unknown too.
+    drop(switch);
+    let switch = set_switch_for_tests(&[]);
+    let (status, saved) = save(&router, &cookie, Some("ride"), &rides_only(day)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["legs"][1]["timetableNotSaved"], "stop_unknown");
+    assert_eq!(
+        saved_rides(&pool, saved["journeyId"].as_i64().unwrap()).await,
+        [(None, None, None, None)]
+    );
+    drop(switch);
+
+    // Back on, the same key gives the first answer; a new one links it.
+    let _switch = set_switch_for_tests(&[NETWORK]);
+    let (status, again) = save(&router, &cookie, Some("ride"), &rides_only(day)).await;
+    assert_eq!((status, &again), (StatusCode::OK, &saved));
+    let (status, linked) = save(&router, &cookie, Some("ride-2"), &rides_only(day)).await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    assert!(linked["legs"][1].get("timetableNotSaved").is_none());
+    let journey_id = linked["journeyId"].as_i64().unwrap();
+    assert_eq!(
+        saved_rides(&pool, journey_id).await,
+        [(some(NETWORK), some("blue"), some(A), some(B))]
+    );
+
+    // Replacing a leg says nothing about a link, so it still refuses.
+    let leg = linked["legs"][1]["legId"].as_i64().unwrap();
+    let (status, answer) = send(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey_id}/legs/{leg}/replace"),
+        &cookie,
+        Some(json!({
+            "cause": "choice",
+            "legs": [with("transitLineId", json!("purple"))["legs"][1]],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+    cleanup_user(&pool).await;
+    cleanup(&pool, NETWORK).await;
+}
+
+/// The parts of a journey with no train that its page doesn't show: its
+/// operator filter, when to leave, the account export and "Save again".
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (a migrated database); --test-threads=1"]
+async fn a_journey_with_no_train_has_a_filter_a_leave_by_an_export_and_a_way_back() {
+    crate::data::recently_deleted::set_for_tests(true, 7);
+    let _now = crate::routes::pin_london_now_for_tests(
+        Utc.with_ymd_and_hms(2099, 11, 4, 5, 0, 0).unwrap(),
+    );
+    let _switch = set_switch_for_tests(&[NETWORK]);
+    let pool = connect().await;
+    cleanup_user(&pool).await;
+    seed(&pool, NETWORK, today()).await;
+    let cookie = session(&pool).await;
+    let router = router(pool.clone());
+
+    // An operator known only from the timetable of the rides' day.
+    let owner = ds_store::test_support::schedule_fixture_pool(&pool).await;
+    let unseed = "DELETE FROM schedule_services WHERE uid = 'TESTJTT'";
+    sqlx::query(unseed).execute(&owner).await.unwrap();
+    sqlx::query(
+        "INSERT INTO schedule_services (service_date, uid, mode, stp, operator_atoc) \
+         VALUES ($1, 'TESTJTT', 'train', 'P', 'Z8')",
+    )
+    .bind(today())
+    .execute(&owner)
+    .await
+    .unwrap();
+    let mut body = rides_only(today());
+    body["operatorFilter"] = json!({"mode": "only", "entries": ["Z9"]});
+    let (status, answer) = save(&router, &cookie, None, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    body["operatorFilter"] = json!({"mode": "only", "entries": ["Z8"]});
+    let (status, saved) = save(&router, &cookie, None, &body).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let journey_id = saved["journeyId"].as_i64().unwrap();
+    let page = format!("/Journeys/{journey_id}");
+    let (_, detail) = send(&router, "GET", &page, &cookie, None).await;
+    assert_eq!(detail["operatorFilter"]["mode"], "only", "{detail}");
+
+    let (status, leave) = send(
+        &router,
+        "PUT",
+        &format!("{page}/station-buffer"),
+        &cookie,
+        Some(json!({ "minutes": 10 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{leave}");
+    let time = |value: &Value| value.as_str().unwrap().parse::<chrono::DateTime<Utc>>();
+    assert_eq!(
+        time(&leave["leaveBy"]["at"]).unwrap(),
+        Utc.with_ymd_and_hms(2099, 11, 4, 6, 40, 0).unwrap(),
+        "{leave}"
+    );
+
+    let export = crate::data::account::export_account(&pool, USER)
+        .await
+        .expect("export")
+        .expect("the user exists");
+    let export = serde_json::to_value(&export).unwrap();
+    let legs = export["journeys"][0]["legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 3, "{export}");
+    assert_eq!(legs[1]["origin_stop_id"], A, "{export}");
+
+    let (status, answer) = send(&router, "DELETE", &page, &cookie, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let deletion: i64 = sqlx::query_scalar("SELECT id FROM delegated_deletions WHERE user_id = $1")
+        .bind(USER)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (status, restored) = send(
+        &router,
+        "POST",
+        &format!("/Journeys/recently-deleted/{deletion}/restore"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{restored}");
+    let outcomes: Vec<_> = restored["legs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|leg| leg["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes, ["untracked"; 3], "{restored}");
+    let rides = saved_rides(&pool, restored["journeyId"].as_i64().unwrap()).await;
+    assert_eq!(rides.len(), 1);
+    assert_eq!(rides[0].2.as_deref(), Some(A), "its stops are back");
+    sqlx::query(unseed).execute(&owner).await.unwrap();
+
+    cleanup_user(&pool).await;
     cleanup(&pool, NETWORK).await;
 }

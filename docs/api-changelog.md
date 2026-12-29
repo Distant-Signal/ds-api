@@ -3,6 +3,43 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: save a journey with no train (DS-1195)
+
+Two changes to `POST /Journeys/itinerary`. A request that worked before gets
+the same answer.
+
+- **No train needed.** An itinerary now needs at least one train, Tube, DLR or
+  tram leg (`transitMode` `tube`, `dlr` or `tram`), not at least one train. When
+  it has no train leg, the answer's `trackingId` and `trackingPublicId` are
+  `null`. They are never `null` when there is one. Walks, buses and other modes
+  alone are still `400 invalid_itinerary`.
+- **A ride the timetable no longer has is saved.** When a Tube, DLR or tram
+  leg's `transitNetwork`, `transitLineId` or stop ids are well formed but not in
+  our data at the moment, the leg is saved without `transitNetwork`,
+  `transitLineId` and `headsign`, instead of the whole itinerary being a `400`.
+  Its leg in the answer then has `timetableNotSaved`, absent otherwise:
+  - `network_unavailable`: the network is unknown or has no timetable now
+  - `line_unknown`: the line isn't in the network's timetable
+  - `stop_unknown`: a stop isn't known. That stop id is left out too, and the
+    names stay. A leg sent with stop ids and no `transitNetwork` can have this
+    too. It is also the reason when a tram network is switched off, and the only
+    one given when the network or line is unknown as well.
+- An unknown stop is still a `400` when its place name (`originName` or
+  `destinationName`) wasn't sent, as nothing would say where that end is. It is
+  also still a `400` on a `metro` leg.
+- Malformed values are still a `400`: a line id with its network in front
+  (`tfl:victoria`), a missing line or stop id, a `headsign` over 100 characters,
+  or a network on a leg that isn't Tube, DLR or tram.
+- A retry with the same `Idempotency-Key` and body gets the first answer,
+  `timetableNotSaved` included, even if the timetable has the ride by then. To
+  link it, save again with a new key. A `400` leaves the key unused, so it can
+  be sent again with a corrected body.
+- `POST /Journeys`, `POST /Journeys/{id}/legs`, `POST
+  /Journeys/{id}/legs/{legId}/replace` and `POST /Journeys/{id}/move` still
+  answer `400` for such a ride or stop.
+- The calendar event of a journey with no train ends when its last leg does.
+  Before, it had an end only with a single leg.
+
 ## 2026-12-28: a later search moves on past the last journey (DS-1067)
 
 Fixes to `GET /Trips/plan`, and one new field, `resumeFrom`. Asking again from a minute after the

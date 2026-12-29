@@ -219,7 +219,7 @@ app gets the same message as plain text.
 | Status | `error` | When |
 |---|---|---|
 | 400 | `idempotency_key_required` | No, or a malformed, `Idempotency-Key` |
-| 400 | `invalid_itinerary` | Bad JSON, 0 or more than 20 legs, a bad UID, CRS code or name, a date past the tracking horizon, the journey or tracked-train cap |
+| 400 | `invalid_itinerary` | Bad JSON, 0 or more than 20 legs, no train, Tube, DLR or tram leg, a bad UID, CRS code or name, a date past the tracking horizon, the journey or tracked-train cap |
 | 409 | `idempotency_conflict` | The key was used for a different body |
 | 422 | `train_does_not_call_at_origin` | The train doesn't stop at `originCrs` on that date (a pass is not a stop) |
 | 422 | `train_does_not_call_at_destination` | The train doesn't stop at `destinationCrs` on that date |
@@ -234,6 +234,13 @@ that UID and date). A train not in it yet is saved unchecked, as before,
 and resolves through tracking. The first failing leg wins; with more than
 one leg its message starts `Leg N: `, N counting untracked legs too. Nothing is saved on any error, and
 the `Idempotency-Key` stays unused. Code: `crates/api/src/data/leg_validation.rs`.
+
+A Tube, DLR or tram ride whose network, line or stop is well formed but no
+longer in the data is not an error. It is saved without its timetable link,
+and its leg in the answer has `timetableNotSaved` (`network_unavailable`,
+`line_unknown` or `stop_unknown`). A stop we don't know is left out the same way
+when the leg names no network; send `originName` and `destinationName` with the
+stop ids, because an unknown stop with no name is a 400.
 
 ## Retention
 

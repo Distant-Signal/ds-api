@@ -17,7 +17,18 @@
 //!   delete it later (§5.5a).
 //!
 //! Either caller may send 1 to [`MAX_ITINERARY_LEGS`] legs, the journey's
-//! own leg cap, at least one of them a train leg.
+//! own leg cap, at least one of them a train or a Tube, DLR or tram ride
+//! (since 2026-12-29; before, a train). With no train leg `trackingId` and
+//! `trackingPublicId` are `null`. Walks and buses alone are refused: there
+//! is no service in them to look up or follow, and `POST /Journeys` saves
+//! one as a leg.
+//!
+//! A ride whose `transitNetwork`, `transitLineId` or stops are well formed
+//! but not in the data now is saved without its timetable link, and without
+//! an unknown stop's id (with or without a network). Its leg in the answer
+//! has `timetableNotSaved`
+//! (`journeys::attach_ride_or_leave_out`). `POST .../replace` and `POST
+//! .../move`, which take the same legs, still refuse it.
 //!
 //! Optional `"operatorFilter": {"mode": "only", "entries": ["VT", "LT"]}`
 //! (2026-10-31): the `/plan` operator filter the route was planned with
@@ -161,6 +172,13 @@ pub(crate) struct ItineraryLegResponse {
     #[serde(default = "train_kind")]
     #[ts(as = "crate::ts_values::JourneyLegKind")]
     kind: String,
+    /// Why something sent for this Tube, DLR or tram ride was not saved: its
+    /// `transitNetwork`, `transitLineId` and `headsign`, and with
+    /// `stop_unknown` the stop id we don't know. Absent when all of it was
+    /// (additive, 2026-12-29).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    timetable_not_saved: Option<journeys::TimetableNotSaved>,
 }
 
 fn train_kind() -> String {
@@ -169,7 +187,7 @@ fn train_kind() -> String {
 
 /// A superset of `POST /Journeys`' response, so the web planner's
 /// `onCreated` handler takes either: `legId` is the first leg's,
-/// `trackingId` the first TRAIN leg's (an itinerary always has one).
+/// `trackingId` the first TRAIN leg's, `null` when there is none.
 #[derive(Debug, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ItineraryResponse {
@@ -184,11 +202,11 @@ pub(crate) struct ItineraryResponse {
     #[serde(default)]
     leg_public_id: String,
     // Deprecated (DS-534): use `tracking_public_id`.
-    tracking_id: i64,
-    // The first train leg's tracking opaque id; absent from a response
-    // stored before DS-534.
+    tracking_id: Option<i64>,
+    // The first train leg's tracking opaque id, `null` with `tracking_id`;
+    // absent from a response stored before DS-534.
     #[serde(default)]
-    tracking_public_id: String,
+    tracking_public_id: Option<String>,
     #[ts(as = "Option<crate::ts_values::ResolutionStatus>")]
     resolution_status: Option<String>,
     legs: Vec<ItineraryLegResponse>,
@@ -339,7 +357,7 @@ fn invalid(message: impl Into<String>) -> RouteError {
 
 /// The body's `operatorFilter`, parsed and checked: a `400` for an
 /// unknown mode, a malformed or unknown entry (as `/Trips/plan` judges
-/// them, against the train legs' service dates), or no entry at all.
+/// them, against the legs' dates), or no entry at all.
 async fn check_operator_filter(
     app: &App,
     request: Option<&crate::data::journey_operator_filter::OperatorFilterRequest>,
@@ -353,9 +371,9 @@ async fn check_operator_filter(
     if !codes.is_empty() {
         let mut dates: Vec<NaiveDate> = legs
             .iter()
-            .filter_map(|leg| match leg {
-                ValidLeg::Train { service_date, .. } => Some(*service_date),
-                ValidLeg::Untracked { .. } => None,
+            .map(|leg| match leg {
+                ValidLeg::Train { service_date, .. } => *service_date,
+                ValidLeg::Untracked { leg, .. } => common::zone::london_date(leg.planned_departure),
             })
             .collect();
         dates.sort_unstable();
@@ -381,8 +399,8 @@ async fn check_operator_filter(
 
 /// Parses and validates the body: the leg count, each train leg's UID,
 /// overrides and date horizon, each untracked leg's fields
-/// (`journeys::validate_untracked_leg`), at least one train leg, and the
-/// custom name.
+/// (`journeys::validate_untracked_leg`), at least one train or Tube, DLR or
+/// tram ride, and the custom name.
 fn validate(
     body: &[u8],
     max_legs: usize,
@@ -404,8 +422,16 @@ fn validate(
     for leg in &request.legs {
         legs.push(validate_leg(leg, london_today)?);
     }
-    if !legs.iter().any(|leg| matches!(leg, ValidLeg::Train { .. })) {
-        return Err(invalid("An itinerary needs at least one train leg."));
+    let has_a_ride = legs.iter().any(|leg| match leg {
+        ValidLeg::Train { .. } => true,
+        ValidLeg::Untracked { leg, .. } => {
+            crate::data::timetabled_legs::MODES.contains(&leg.transit_mode.as_str())
+        }
+    });
+    if !has_a_ride {
+        return Err(invalid(
+            "An itinerary needs at least one train, Tube, DLR or tram leg.",
+        ));
     }
     Ok((request, custom_name, legs))
 }
@@ -645,15 +671,56 @@ async fn peek_idempotency_key(
 }
 
 /// Each validated leg ready to save: a train leg's shared `trains` row
-/// found or created, an untracked leg's `TfL` stops checked. Shared with
-/// `POST /Journeys/{id}/legs/{legId}/replace`.
+/// found or created, an untracked leg's `TfL` stops checked. For `POST
+/// /Journeys/{id}/legs/{legId}/replace` and `POST /Journeys/{id}/move`,
+/// which refuse a ride that isn't in the timetable now.
 pub(crate) async fn resolve_legs(
     app: &App,
     legs: &[ValidLeg],
 ) -> Result<Vec<journeys::ItineraryLeg>, RouteError> {
+    let resolved = resolve_legs_with(app, legs, UnusableRide::Refuse).await?;
+    Ok(resolved.into_iter().map(|(leg, _)| leg).collect())
+}
+
+/// What becomes of a well-formed ride whose network, line or stop isn't in
+/// the data now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnusableRide {
+    /// A `400`.
+    Refuse,
+    /// Saved without its timetable link.
+    LeaveOut,
+}
+
+/// [`resolve_legs`], each leg with why its ride's timetable link was left
+/// out, if it was.
+async fn resolve_legs_with(
+    app: &App,
+    legs: &[ValidLeg],
+    unusable: UnusableRide,
+) -> Result<Vec<(journeys::ItineraryLeg, Option<journeys::TimetableNotSaved>)>, RouteError> {
     let mut resolved = Vec::with_capacity(legs.len());
     for leg in legs {
         match leg {
+            ValidLeg::Untracked {
+                leg,
+                origin_stop_id,
+                destination_stop_id,
+                ride,
+            } if unusable == UnusableRide::LeaveOut => {
+                let (leg, not_saved) = journeys::attach_ride_or_leave_out(
+                    &app.database,
+                    leg.clone(),
+                    (origin_stop_id.as_deref(), destination_stop_id.as_deref()),
+                    ride.transit_network.as_deref(),
+                    ride.transit_line_id.as_deref(),
+                    ride.headsign.as_deref(),
+                )
+                .await
+                .map_err(internal("check the leg's stops and timetable"))?
+                .map_err(invalid)?;
+                resolved.push((journeys::ItineraryLeg::Untracked(leg), not_saved));
+            }
             ValidLeg::Untracked {
                 leg,
                 origin_stop_id,
@@ -679,7 +746,7 @@ pub(crate) async fn resolve_legs(
                 .await
                 .map_err(internal("check the leg's timetable"))?
                 .map_err(invalid)?;
-                resolved.push(journeys::ItineraryLeg::Untracked(leg));
+                resolved.push((journeys::ItineraryLeg::Untracked(leg), None));
             }
             ValidLeg::Train {
                 train_uid,
@@ -695,13 +762,16 @@ pub(crate) async fn resolve_legs(
                 )
                 .await
                 .map_err(internal("find or create train"))?;
-                resolved.push(journeys::ItineraryLeg::Train {
-                    trains_id,
-                    service_date: *service_date,
-                    origin_crs: origin_crs.clone(),
-                    destination_crs: destination_crs.clone(),
-                    booked: *booked,
-                });
+                resolved.push((
+                    journeys::ItineraryLeg::Train {
+                        trains_id,
+                        service_date: *service_date,
+                        origin_crs: origin_crs.clone(),
+                        destination_crs: destination_crs.clone(),
+                        booked: *booked,
+                    },
+                    None,
+                ));
             }
         }
     }
@@ -825,7 +895,11 @@ async fn save_itinerary(
     }
 
     check_legs_call(app, &mut legs).await?;
-    let resolved = resolve_legs(app, &legs).await?;
+    let (resolved, not_saved): (Vec<_>, Vec<_>) =
+        resolve_legs_with(app, &legs, UnusableRide::LeaveOut)
+            .await?
+            .into_iter()
+            .unzip();
 
     // From here on, only the transaction's own connection.
     let mut tx = app
@@ -923,14 +997,12 @@ async fn save_itinerary(
         .await
         .map_err(internal("store the operator filter"))?;
     }
-    let (Some(&(first_leg_id, _)), Some(first_tracking_id)) = (
-        created.first(),
-        created.iter().find_map(|&(_, tracking_id)| tracking_id),
-    ) else {
+    let Some(&(first_leg_id, _)) = created.first() else {
         return Err(internal("create journey from itinerary")(anyhow::anyhow!(
-            "an itinerary with a train leg created none"
+            "an itinerary created no legs"
         )));
     };
+    let first_tracking_id = created.iter().find_map(|&(_, tracking_id)| tracking_id);
     // On the transaction's own connection: the rows are not committed yet.
     let created_leg_ids: Vec<i64> = created.iter().map(|&(leg_id, _)| leg_id).collect();
     let created_tracking_ids: Vec<i64> = created
@@ -958,25 +1030,32 @@ async fn save_itinerary(
         leg_id: first_leg_id,
         leg_public_id: crate::data::public_id::lookup(&leg_public_ids, first_leg_id),
         tracking_id: first_tracking_id,
-        tracking_public_id: crate::data::public_id::lookup(&tracking_public_ids, first_tracking_id),
+        tracking_public_id: crate::data::public_id::lookup_opt(
+            &tracking_public_ids,
+            first_tracking_id,
+        ),
         resolution_status: None,
         legs: created
             .iter()
-            .map(|&(leg_id, tracking_id)| ItineraryLegResponse {
-                leg_id,
-                leg_public_id: crate::data::public_id::lookup(&leg_public_ids, leg_id),
-                tracking_id,
-                tracking_public_id: crate::data::public_id::lookup_opt(
-                    &tracking_public_ids,
+            .zip(not_saved)
+            .map(
+                |(&(leg_id, tracking_id), timetable_not_saved)| ItineraryLegResponse {
+                    leg_id,
+                    leg_public_id: crate::data::public_id::lookup(&leg_public_ids, leg_id),
                     tracking_id,
-                ),
-                kind: if tracking_id.is_some() {
-                    journeys::LEG_KIND_TRAIN
-                } else {
-                    journeys::LEG_KIND_UNTRACKED
-                }
-                .to_string(),
-            })
+                    tracking_public_id: crate::data::public_id::lookup_opt(
+                        &tracking_public_ids,
+                        tracking_id,
+                    ),
+                    kind: if tracking_id.is_some() {
+                        journeys::LEG_KIND_TRAIN
+                    } else {
+                        journeys::LEG_KIND_UNTRACKED
+                    }
+                    .to_string(),
+                    timetable_not_saved,
+                },
+            )
             .collect(),
         created_via,
     };
@@ -1186,15 +1265,30 @@ mod tests {
     }
 
     #[test]
-    fn untracked_legs_are_refused_when_malformed_or_alone() {
+    fn an_itinerary_may_be_rides_with_no_train() {
+        let walk = untracked_leg("").replace(r#""tube""#, r#""walk""#);
+        for mode in ["tube", "dlr", "tram"] {
+            let ride = untracked_leg("").replace(r#""tube""#, &format!(r#""{mode}""#));
+            let body = format!(r#"{{"legs":[{walk},{ride},{walk}]}}"#);
+            let (_, _, legs) = validate(body.as_bytes(), MAX_ITINERARY_LEGS, today()).unwrap();
+            assert_eq!(legs.len(), 3, "{mode}");
+        }
+    }
+
+    #[test]
+    fn untracked_legs_are_refused_when_malformed_or_without_a_ride() {
         let message = |body: String| match validate(body.as_bytes(), MAX_ITINERARY_LEGS, today()) {
             Err(RouteError::Coded { message, .. }) => message,
             other => panic!("expected a 400, got {other:?}"),
         };
-        assert_eq!(
-            message(format!(r#"{{"legs":[{}]}}"#, untracked_leg(""))),
-            "An itinerary needs at least one train leg."
-        );
+        for mode in ["walk", "bus", "ferry", "transfer", "metro"] {
+            let leg = untracked_leg("").replace(r#""tube""#, &format!(r#""{mode}""#));
+            assert_eq!(
+                message(format!(r#"{{"legs":[{leg},{leg}]}}"#)),
+                "An itinerary needs at least one train, Tube, DLR or tram leg.",
+                "{mode}"
+            );
+        }
         assert!(
             message(format!(
                 r#"{{"legs":[{},{{"trainUid":"C12345","serviceDate":"2026-10-21"}}]}}"#,
