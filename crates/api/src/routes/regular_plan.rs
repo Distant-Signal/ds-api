@@ -75,6 +75,10 @@ async fn post_accept(
         async {
             require_owner(&app, journey_id, &user.id).await?;
             let now = now_utc();
+            // The options are stored as the page shows them, after these.
+            let edits = regular_plan::read_edits(&app.database, journey_id)
+                .await
+                .map_err(internal("read the day's edits"))?;
             let (plan, status, _, planned_at) =
                 regular_plan::read_stored(&app.database, journey_id)
                     .await
@@ -115,14 +119,10 @@ async fn post_accept(
             let legs = option.itinerary_legs(&trains).ok_or_else(|| {
                 internal("resolve regular plan legs")(anyhow::anyhow!("a train was not resolved"))
             })?;
-            let leg_ids: Vec<(i64,)> = sqlx::query_as(
-                "SELECT id FROM journey_legs WHERE journey_id = $1 ORDER BY leg_order",
-            )
-            .bind(journey_id)
-            .fetch_all(&app.database)
-            .await
-            .map_err(|err| internal("read journey legs")(err.into()))?;
-            let (Some((first,)), Some((last,))) = (leg_ids.first(), leg_ids.last()) else {
+            let day = regular_plan::read_day(&app.database, journey_id)
+                .await
+                .map_err(internal("read journey legs"))?;
+            let (Some(first), Some(last)) = (day.first(), day.last()) else {
                 return Err(no_plan());
             };
             let accepted = StoredPlan {
@@ -134,8 +134,8 @@ async fn post_accept(
                 &Replacement {
                     journey_id,
                     user_id: &user.id,
-                    from_leg_id: *first,
-                    through_leg_id: Some(*last),
+                    from_leg_id: first.id,
+                    through_leg_id: Some(last.id),
                     legs: &legs,
                     meta: RevisionMeta::user_choice(),
                     trigger_fate: "not_used",
@@ -147,6 +147,7 @@ async fn post_accept(
                         status: "committed",
                         marker: None,
                         read_planned_at: planned_at,
+                        read_edits: &edits,
                         sweep: false,
                     }),
                     moved: None,

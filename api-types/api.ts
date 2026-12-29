@@ -4248,7 +4248,8 @@ status: RegularPlanStatus,
  */
 plannedAt: string | null, 
 /**
- * `null` while `pending` or `no_service`.
+ * `null` while `pending` or `no_service`, and while `committed` when no
+ * option goes with the legs the owner added or deleted.
  */
 reason: RegularPlanReason | null, choice: RegularPlanOption | null, alternatives: Array<RegularPlanOption>, 
 /**

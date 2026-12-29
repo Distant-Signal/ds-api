@@ -26,6 +26,7 @@ use sqlx::PgPool;
 
 use crate::data::journey_revisions::{self, RevisionMeta};
 use crate::data::journeys::{self, ItineraryLeg, MAX_LEGS_PER_JOURNEY};
+use crate::data::regular_plan::{self, NewLeg, OwnerEdits, Placed};
 
 /// One replacement.
 #[derive(Debug, Clone)]
@@ -33,7 +34,8 @@ pub struct Replacement<'a> {
     pub journey_id: i64,
     pub user_id: &'a str,
     /// The first leg replaced, and the last (inclusive); `None`: just the
-    /// first.
+    /// first. With `regular`, the legs its owner added to the day stay,
+    /// whatever these are (`regular_plan::place`).
     pub from_leg_id: i64,
     pub through_leg_id: Option<i64>,
     pub legs: &'a [ItineraryLeg],
@@ -91,20 +93,23 @@ pub enum Freeze {
 /// What a regular journey's plan (regular journeys spec 2026-11-06 §6.2)
 /// writes with a replacement. The replacement is refused
 /// ([`Replaced::Changed`]) when `journeys.regular_planned_at` is no longer
-/// `read_planned_at` (the plan changed since it was read), when the
-/// journey is no longer still being planned (a break, a later revision, or
-/// it has started), or, for the sweep (`sweep`), when the owner chose how to
-/// travel since (`regular_plan::owner_picked_sql`).
+/// `read_planned_at` (the plan changed since it was read), when the owner's
+/// edits are no longer `read_edits` or the new legs have no place among those
+/// they added, when the journey is no longer still being planned (a break, a
+/// later revision, or it has started), or, for the sweep (`sweep`), when the
+/// owner chose how to travel since (`regular_plan::owner_picked_sql`).
 #[derive(Debug, Clone)]
 pub struct RegularWrite<'a> {
     /// The plan to store; with `sweep`, its `sweepLegIds` become the new
     /// train legs.
-    pub plan: &'a crate::data::regular_plan::StoredPlan,
+    pub plan: &'a regular_plan::StoredPlan,
     /// `journeys.regular_plan_status` afterwards.
     pub status: &'a str,
     /// `journeys.regular_plan_marker` afterwards; `None` keeps it.
     pub marker: Option<&'a str>,
     pub read_planned_at: Option<DateTime<Utc>>,
+    /// The edits `plan` was made for.
+    pub read_edits: &'a OwnerEdits,
     /// The sweep committed it: the new train legs are `auto`, as a
     /// sweep-committed leg always is.
     pub sweep: bool,
@@ -257,7 +262,7 @@ async fn replace_on(
     if let Some(regular) = regular {
         let (planned_at, picked): (Option<DateTime<Utc>>, bool) = sqlx::query_as(&format!(
             "SELECT regular_planned_at, {} FROM journeys WHERE id = $1",
-            crate::data::regular_plan::owner_picked_sql("$1")
+            regular_plan::owner_picked_sql("$1")
         ))
         .bind(journey_id)
         .fetch_one(&mut *tx)
@@ -281,18 +286,49 @@ async fn replace_on(
     {
         return Ok(Replaced::Changed);
     }
-    let Some(from) = current.iter().position(|leg| leg.id == from_leg_id) else {
-        return Ok(Replaced::NotFound);
+    let mut around = None;
+    if let Some(regular) = regular {
+        let edits = regular_plan::read_edits(&mut *tx, journey_id).await?;
+        if edits != *regular.read_edits {
+            return Ok(Replaced::Changed);
+        }
+        if edits != OwnerEdits::default() {
+            let day = regular_plan::read_day(&mut *tx, journey_id).await?;
+            let new: Vec<NewLeg<'_>> = legs.iter().map(NewLeg::from).collect();
+            around = regular_plan::place(&day, &edits.added, &new);
+            if around.is_none() {
+                return Ok(Replaced::Changed);
+            }
+        }
+    }
+    let (from, through, order) = if let Some(around) = around {
+        around
+    } else {
+        let Some(from) = current.iter().position(|leg| leg.id == from_leg_id) else {
+            return Ok(Replaced::NotFound);
+        };
+        let through = match through_leg_id {
+            None => from,
+            Some(id) => match current.iter().position(|leg| leg.id == id) {
+                None => return Ok(Replaced::NotFound),
+                Some(index) if index < from => return Ok(Replaced::BadRange),
+                Some(index) => index,
+            },
+        };
+        let order = (0..legs.len()).map(Placed::New).collect();
+        (from, through, order)
     };
-    let through = match through_leg_id {
-        None => from,
-        Some(id) => match current.iter().position(|leg| leg.id == id) {
-            None => return Ok(Replaced::NotFound),
-            Some(index) if index < from => return Ok(Replaced::BadRange),
-            Some(index) => index,
-        },
-    };
-    let replaced = &current[from..=through];
+    let kept_ids: Vec<i64> = order
+        .iter()
+        .filter_map(|placed| match placed {
+            Placed::Kept(id) => Some(*id),
+            Placed::New(_) => None,
+        })
+        .collect();
+    let replaced: Vec<&LegRow> = current[from..=through]
+        .iter()
+        .filter(|leg| !kept_ids.contains(&leg.id))
+        .collect();
     let replaced_ids: Vec<i64> = replaced.iter().map(|leg| leg.id).collect();
     match freeze {
         Freeze::Arrived => {
@@ -309,7 +345,7 @@ async fn replace_on(
             }
         }
     }
-    let remaining = current.len() - replaced.len() + legs.len();
+    let remaining = current.len() - (through - from + 1) + order.len();
     if i64::try_from(remaining).unwrap_or(i64::MAX) > MAX_LEGS_PER_JOURNEY || remaining == 0 {
         return Ok(Replaced::AtCap);
     }
@@ -344,8 +380,8 @@ async fn replace_on(
         Some(position.map_or(i32::try_from(from + 1)?, |(p,)| p))
     };
 
-    let from_order = replaced[0].leg_order;
-    let through_order = replaced[replaced.len() - 1].leg_order;
+    let from_order = current[from].leg_order;
+    let through_order = current[through].leg_order;
     // What an `Idempotency-Key` retry needs to recognise a replaced leg it
     // is named by its opaque id after the row is gone (see
     // `replaced_legs`).
@@ -365,9 +401,9 @@ async fn replace_on(
     // Later legs move along by the difference, through negative values
     // (`UNIQUE (journey_id, leg_order)` is checked row by row). The
     // replaced run spans at least its own length (orders are distinct), so
-    // they land at or after `from_order + legs.len()`, clear of the new
+    // they land at or after `from_order + order.len()`, clear of the new
     // legs.
-    let shift = i32::try_from(legs.len())? - i32::try_from(replaced.len())?;
+    let shift = i32::try_from(order.len())? - i32::try_from(through - from + 1)?;
     if shift != 0 {
         sqlx::query(
             "UPDATE journey_legs SET leg_order = -(leg_order + $3) \
@@ -385,29 +421,50 @@ async fn replace_on(
         .execute(&mut *tx)
         .await?;
     }
-    let mut new_leg_ids = Vec::with_capacity(legs.len());
+    // Out of the way of the new legs until each gets its place among them.
+    if !kept_ids.is_empty() {
+        sqlx::query("UPDATE journey_legs SET leg_order = -leg_order WHERE id = ANY($1)")
+            .bind(&kept_ids)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut new_leg_ids = Vec::with_capacity(order.len());
     let mut new_train_leg_ids = Vec::new();
     let mut new_subscriptions: Vec<i64> = Vec::new();
-    for (offset, leg) in legs.iter().enumerate() {
-        let (leg_id, tracking_id) = journeys::insert_itinerary_leg(
-            &mut *tx,
-            journey_id,
-            user_id,
-            from_order + i32::try_from(offset)?,
-            leg,
-        )
-        .await?;
+    for (offset, placed) in order.iter().enumerate() {
+        let leg_order = from_order + i32::try_from(offset)?;
+        let leg = match placed {
+            Placed::New(index) => &legs[*index],
+            Placed::Kept(id) => {
+                sqlx::query("UPDATE journey_legs SET leg_order = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(leg_order)
+                    .execute(&mut *tx)
+                    .await?;
+                continue;
+            }
+        };
+        let (leg_id, tracking_id) =
+            journeys::insert_itinerary_leg(&mut *tx, journey_id, user_id, leg_order, leg).await?;
         new_leg_ids.push(leg_id);
         if tracking_id.is_some() {
             new_train_leg_ids.push(leg_id);
         }
         new_subscriptions.extend(tracking_id);
     }
+    // The tickets a withdrawn train left on the legs replaced: theirs again, on
+    // the new train.
+    let (loose, others) =
+        regular_plan::loose_tickets_of(&mut *tx, journey_id, &replaced_ids).await?;
+    let loose_left = (!loose.is_empty() && !new_subscriptions.is_empty()).then_some(others);
     // The only write to the journey's row here: on a second one Postgres checks
     // its reference to the regular journey again, and waits for a pause, which
     // waits for the journey.
     if let Some(regular) = regular {
         let mut plan = regular.plan.clone();
+        if loose_left.is_some() {
+            plan.loose_tickets.clone_from(&loose_left);
+        }
         if regular.sweep {
             sqlx::query("UPDATE journey_legs SET match_mode = 'auto' WHERE id = ANY($1)")
                 .bind(&new_train_leg_ids)
@@ -417,7 +474,7 @@ async fn replace_on(
         } else {
             plan.sweep_leg_ids.clear();
         }
-        crate::data::regular_plan::write(
+        regular_plan::write(
             &mut *tx,
             journey_id,
             &plan,
@@ -426,15 +483,26 @@ async fn replace_on(
             now,
         )
         .await?;
-    } else {
-        let sql = if moved.is_some() {
+    } else if moved.is_some() {
+        sqlx::query(
             "UPDATE journeys SET regular_plan = NULL, regular_plan_status = NULL, \
                     regular_plan_marker = NULL, regular_planned_at = NULL, updated_at = now() \
-             WHERE id = $1"
-        } else {
-            "UPDATE journeys SET updated_at = now() WHERE id = $1"
-        };
-        sqlx::query(sql).bind(journey_id).execute(&mut *tx).await?;
+             WHERE id = $1",
+        )
+        .bind(journey_id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE journeys SET updated_at = now(), \
+                    regular_plan = CASE WHEN $2::jsonb IS NULL THEN regular_plan \
+                        ELSE jsonb_set(regular_plan, '{looseTickets}', $2::jsonb) END \
+             WHERE id = $1",
+        )
+        .bind(journey_id)
+        .bind(loose_left.as_ref().map(sqlx::types::Json))
+        .execute(&mut *tx)
+        .await?;
     }
 
     // Each replaced train's subscription is released; its tickets go to
@@ -450,6 +518,7 @@ async fn replace_on(
             .or_else(|| new_subscriptions.first().copied());
         journeys::release_leg_subscription(&mut *tx, user_id, old, move_to, true).await?;
     }
+    regular_plan::put_back(&mut *tx, user_id, &loose, &new_subscriptions).await?;
 
     let previous_no: i32 =
         sqlx::query_scalar("SELECT MAX(revision_no) FROM journey_revisions WHERE journey_id = $1")

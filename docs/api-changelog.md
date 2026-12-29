@@ -46,6 +46,32 @@ More than one can be missing. A journey with only Tube, DLR or tram rides needs 
 trains' timetable for the day too, so it can have `network: null` as well. The list is also empty when a timetable couldn't be
 read, so keep a general sentence for `pending`. Nothing else changes.
 
+## 2026-12-29: legs changed on a regular journey's day (DS-1226)
+
+A leg its owner adds to, edits on or deletes from a day of a regular journey (`POST`,
+`PUT` and `DELETE` under `/Journeys/{id}/legs`) stays as they left it. No fields change.
+
+- The day's plan takes the place of the day's own legs only, and an added leg keeps its
+  id and its place among them. It was dropped. `POST /Journeys/{id}/regular-plan/accept`
+  does the same.
+- A deleted leg isn't planned again. The options in `regularPlan` are without it (their
+  `legs`, `departure`, `arrival` and `changeCount`), so an accept saves what they show.
+  An option that goes another way than what is left of the day isn't one of them.
+- Adding, editing or deleting a leg can change the options, and then `plannedAt`: read
+  the journey again before an accept, which is a 409 `plan_changed` with the old one. When
+  the choice itself no longer goes, `status` is `pending` for a few minutes, until the day
+  is planned again. While `committed`, `choice` and `reason` can now be `null`.
+- `status` is also `no_service` when no option goes with what is left of the day. A train
+  we chose that is then withdrawn from the timetable comes off its leg, which is
+  `unmatched` again. A day with no leg of its own left isn't planned.
+- That goes for any day, edited or not, also once its plan has broken, and an open break
+  then ends, and also once its target time has passed. It stayed on. A day on which its owner
+  replaced one of our trains is left alone, as is a train a break says is cancelled, and a
+  day they said they aren't travelling on.
+- The withdrawn train's ticket details are kept, and go on the leg's next train, ours or the
+  one they pick.
+- Pausing the regular journey and time away keep an edited day. They deleted it.
+
 ## 2026-12-29: repeat a journey with no train (DS-1216)
 
 `GET /Journeys/{id}/repeat` plans a journey that has a Tube, DLR or tram ride saved
