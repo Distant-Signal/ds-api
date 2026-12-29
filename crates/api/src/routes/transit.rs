@@ -29,7 +29,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Timelike, Utc};
 use common::transit::{is_id, is_stop_id};
 use ds_store::transit::{disruptions, read};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,11 @@ const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 100;
 /// The line timetable's default window.
 const DEFAULT_WINDOW_S: i32 = 3 * 3600;
+/// Until this time the service day is the day before: the trams and trains
+/// running then are the last of its evening (its `24:xx`). 04:00, but 03:00
+/// for `TfL`, whose timetable lists what starts after that under the new day.
+const NIGHT_ENDS_S: i32 = 4 * 3600;
+const TFL_NIGHT_ENDS_S: i32 = 3 * 3600;
 
 type Reply<T> = Result<([(header::HeaderName, &'static str); 1], Json<T>), (StatusCode, String)>;
 
@@ -570,6 +575,25 @@ fn bad_request(what: &str) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, what.to_owned())
 }
 
+/// The service day and the start of the line timetable's window when the
+/// request names neither: an hour ago, on the hour, on the evening before's
+/// timetable until the network's night ends.
+fn default_timetable_start(network: &str, now: DateTime<FixedOffset>) -> (NaiveDate, i32) {
+    let night_ends_s = if network == "tfl" {
+        TFL_NIGHT_ENDS_S
+    } else {
+        NIGHT_ENDS_S
+    };
+    let now_s = i32::try_from(now.num_seconds_from_midnight()).unwrap_or(0);
+    let today = now.date_naive();
+    match today.pred_opt() {
+        Some(yesterday) if now_s < night_ends_s => {
+            (yesterday, (now_s + 24 * 3600 - 3600) / 3600 * 3600)
+        }
+        _ => (today, (now_s - 3600).max(0) / 3600 * 3600),
+    }
+}
+
 async fn get_line_timetable(
     State(app): State<App>,
     Path((network, line)): Path<(String, String)>,
@@ -580,7 +604,8 @@ async fn get_line_timetable(
         return Err(not_found("line"));
     }
     let now = super::london_now();
-    let date = query.date.unwrap_or_else(|| now.date_naive());
+    let (now_date, now_from_s) = default_timetable_start(&network, now);
+    let date = query.date.unwrap_or(now_date);
     let direction = query.direction.unwrap_or_else(|| "outbound".to_owned());
     if !["outbound", "inbound"].contains(&direction.as_str()) {
         return Err(bad_request("direction must be outbound or inbound"));
@@ -588,7 +613,8 @@ async fn get_line_timetable(
     let now_s = i32::try_from(now.num_seconds_from_midnight()).unwrap_or(0);
     let from_s = match query.from.as_deref() {
         Some(text) => parse_hhmm(text).ok_or_else(|| bad_request("from must be HH:MM"))?,
-        // An hour ago, on the hour.
+        None if query.date.is_none() => now_from_s,
+        // A day asked for: an hour ago, on the hour, by the clock.
         None => (now_s - 3600).max(0) / 3600 * 3600,
     };
     let to_s = match query.to.as_deref() {
@@ -1062,6 +1088,41 @@ mod tests {
     }
 
     #[test]
+    fn the_default_timetable_follows_the_evening_past_midnight() {
+        for (now, date, from) in [
+            ("2027-01-09T23:30:00Z", "2027-01-09", 22),
+            // After midnight, still Saturday's trams, until 04:00.
+            ("2027-01-10T00:20:00Z", "2027-01-09", 23),
+            ("2027-01-10T03:59:00Z", "2027-01-09", 26),
+            ("2027-01-10T04:00:00Z", "2027-01-10", 3),
+            // The clocks go back at 02:00: 01:30 twice, then 02:30.
+            ("2026-10-25T00:30:00Z", "2026-10-24", 24),
+            ("2026-10-25T01:30:00Z", "2026-10-24", 24),
+            ("2026-10-25T02:30:00Z", "2026-10-24", 25),
+            // They go forward at 01:00: 00:30, then 02:30.
+            ("2027-03-28T00:30:00Z", "2027-03-27", 23),
+            ("2027-03-28T01:30:00Z", "2027-03-27", 25),
+        ] {
+            assert_eq!(
+                default_timetable_start("metrolink", common::zone::london_local(at(now))),
+                (date.parse().unwrap(), from * 3600),
+                "{now}"
+            );
+        }
+        // TfL's new day starts at 03:00.
+        for (now, date, from) in [
+            ("2027-01-10T02:59:00Z", "2027-01-09", 25),
+            ("2027-01-10T03:00:00Z", "2027-01-10", 2),
+        ] {
+            assert_eq!(
+                default_timetable_start("tfl", common::zone::london_local(at(now))),
+                (date.parse().unwrap(), from * 3600),
+                "{now}"
+            );
+        }
+    }
+
+    #[test]
     fn hhmm_parses_to_a_timetable_day() {
         assert_eq!(parse_hhmm("07:05"), Some(7 * 3600 + 300));
         assert_eq!(parse_hhmm("25:00"), Some(25 * 3600));
@@ -1231,6 +1292,33 @@ mod db_tests {
         let (status, _, _) = get(&lit, &format!("/transit/{NETWORK}/stops/nope")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         cleanup(&pool, NETWORK).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL (a migrated database)"]
+    async fn just_after_midnight_the_timetable_is_the_evening_befores() {
+        const NIGHT: &str = "test-night";
+        let pool = ds_store::test_support::connect().await;
+        let wednesday = NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
+        seed(&pool, NIGHT, wednesday).await;
+        let app = app(pool.clone(), &[NIGHT]);
+        let _pin = crate::routes::pin_london_now_for_tests("2026-10-14T23:20:00Z".parse().unwrap());
+        // 00:20 on Thursday: Wednesday's last trams, not Thursday's first.
+        let (status, _, body) = get(&app, &format!("/transit/{NIGHT}/lines/blue/timetable")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["date"], "2026-10-14");
+        let trips: Vec<&str> = body["trips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["tripId"].as_str().unwrap())
+            .collect();
+        assert_eq!(trips, ["T2350", "T2450"]);
+        // A date asked for keeps its own clock's hour, not the night's.
+        let uri = format!("/transit/{NIGHT}/lines/blue/timetable?date=2026-10-14&to=07:00");
+        let (_, _, body) = get(&app, &uri).await;
+        assert_eq!(body["trips"][0]["tripId"], "T0600");
+        cleanup(&pool, NIGHT).await;
     }
 
     /// The `TfL` design §7, §8.2: the `tfl` network's lines take `TfL`'s own

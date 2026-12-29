@@ -3,6 +3,25 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: a line's timetable opens on last night's service day after midnight (DS-14)
+
+`GET /public/transit/{network}/lines/{line}/timetable` with no `date` used the
+calendar day, so just after midnight it answered with a day whose first tram was
+hours away. Until 04:00 in London (03:00 for `tfl`) it now uses the day before, from
+the hour before now on its clock: at 00:20 on Sunday, `date` is Saturday and the
+window is `23:00` to `26:00`. The answer's `date` says which day it is. No fields
+change.
+
+- A `from` without a `date` is on that day too: at 00:20, `from=08:00` is yesterday's
+  08:00, not the morning to come. Send `date` with `from` to choose the day.
+- A request that gives `date` is as before, yesterday's included. `from` and `to`
+  still take times past midnight (`from=22:00&to=26:00`), which is how to see an
+  evening to its end.
+- Manchester Metrolink's trams after midnight are on the evening they end once
+  ds-pollers has its own DS-14 change: Friday's last tram, at 01:49 on Saturday, was
+  listed at 01:49 on Friday. That goes for this route, the stop boards and
+  `GET /Trips/plan`, where they are on `date`'s plan past midnight, as trains are.
+
 ## 2026-12-29: how many options to compare (DS-1223)
 
 `GET /Trips/plan?results=options` takes `count`, 1 to 5: how many options to look
