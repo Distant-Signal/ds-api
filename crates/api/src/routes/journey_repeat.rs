@@ -22,23 +22,24 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use chrono::{NaiveDate, NaiveTime, Timelike};
+use chrono::{DateTime, NaiveDate, NaiveTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Router};
 use crate::auth::AuthenticatedUser;
 use crate::auth::delegated::{DelegatedOrSessionUser, ReadScope};
-use crate::data::journey_repeat::{self, Basis, Unsupported};
+use crate::data::journey_repeat::{self, Attempt, Basis, Unsupported};
 use crate::data::journey_replace::{self, Replacement};
 use crate::data::journey_revisions::{Reason, RevisionMeta};
 use crate::data::regular_journeys::{self, PlanOptions};
 use crate::data::regular_plan::{self, ChoiceReason, PlanOption};
-use crate::data::trip_planning_itinerary::TimeBound;
-use crate::data::{journey_breaks, journeys};
+use crate::data::trip_planning_itinerary::{PlannedItinerary, TimeBound};
+use crate::data::{journey_breaks, journeys, transit_planning};
 use crate::routes::journey_itinerary::RouteError;
 use crate::routes::journey_ref::JourneyId;
 use crate::routes::journey_replan::{internal, now_utc, replaced_response, require_owner};
-use crate::routes::trips::ReplanSlot;
+use crate::routes::regular_plan as regular_plan_routes;
+use crate::routes::trips::{MAX_VIAS, ReplanQuery, ReplanSlot};
 
 pub fn router() -> Router {
     Router::new()
@@ -68,11 +69,12 @@ fn bad_request(message: &'static str) -> RouteError {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RepeatParams {
-    /// `YYYY-MM-DD`, today or later; default today if the first train's
+    /// `YYYY-MM-DD`, today or later; default today if the first ride's
     /// time is still ahead today, else tomorrow.
     #[serde(default)]
     date: Option<NaiveDate>,
-    /// `HH:MM` London; default the first train's booked time.
+    /// `HH:MM` London, when to leave; default the first ride's own time (a
+    /// train's booked one).
     #[serde(default)]
     time: Option<String>,
     /// `booked` (default: revision 1) or `current` (the plan as it stands,
@@ -90,7 +92,9 @@ pub(crate) enum RepeatStatus {
     Planned,
     /// No timetable for the date yet.
     Pending,
-    /// No way there that day.
+    /// Nothing suitable: no way there, or, with a Tube, DLR or tram ride,
+    /// none that leaves before the night ends. Those that leave after it
+    /// are in `alternatives`, for a client to show.
     NoService,
     /// The journey can't be planned again (`unsupported` says why).
     Unsupported,
@@ -108,16 +112,22 @@ pub(crate) struct RepeatResponse {
     date: NaiveDate,
     /// `HH:MM`.
     time: String,
-    /// The first train's booked London time in the plan read, `HH:MM`;
-    /// `null` when unsupported.
+    /// The first ride's London time in the plan read, `HH:MM`: the first
+    /// train's booked one, or the planned one of a Tube, DLR or tram ride
+    /// before it. `null` when unsupported.
     original_time: Option<String>,
     /// As a regular plan's: `usual` (the same trains), `same_operator` or
     /// `best`.
     reason: Option<ChoiceReason>,
     /// Ready to save: train legs as `POST /Journeys/itinerary` takes them
-    /// (`trainUid`, `serviceDate`, `originCrs`, `destinationCrs`) and the
-    /// untracked legs before and after the trains, moved with them.
+    /// (`trainUid`, `serviceDate`, `originCrs`, `destinationCrs`), the
+    /// Tube, DLR and tram rides and walks between them, and the untracked
+    /// legs before and after, moved with them.
     choice: Option<PlanOption>,
+    /// Other ways there: first the other route's best, or the one that arrives
+    /// first, then the rest by departure. When `status` is `no_service`, or
+    /// `pending` for a ride between two trains, there is no `choice` but these
+    /// may still be ways that leave after the night ends: show them.
     alternatives: Vec<PlanOption>,
     /// The stations the plan went via (the original changes); empty when
     /// it was planned without them.
@@ -142,6 +152,90 @@ async fn template_options(app: &App, journey_id: i64) -> Result<PlanOptions, Rou
     Ok(row
         .and_then(|(options,)| regular_journeys::decode_stored(options))
         .unwrap_or_default())
+}
+
+fn unsupported(
+    why: Unsupported,
+    date: Option<NaiveDate>,
+    time: Option<NaiveTime>,
+    now: DateTime<Utc>,
+) -> RepeatResponse {
+    let time = time.unwrap_or_default();
+    RepeatResponse {
+        status: RepeatStatus::Unsupported,
+        unsupported: Some(why),
+        date: date.unwrap_or_else(|| journey_repeat::default_date(time, now)),
+        time: hh_mm(time),
+        original_time: None,
+        reason: None,
+        choice: None,
+        alternatives: Vec::new(),
+        via: Vec::new(),
+    }
+}
+
+/// The search's ends: `shape`'s, with a transit stop's station node in the
+/// place of its id, and the networks of those. `None` when a stop isn't in
+/// a timetable of the planner's.
+async fn planned_ends(
+    app: &App,
+    shape: &journey_repeat::Shape,
+) -> Result<Option<(String, String, Vec<String>)>, RouteError> {
+    let enabled = transit_planning::enabled_networks();
+    let mut networks = Vec::new();
+    let mut ends = [shape.origin.clone(), shape.destination.clone()];
+    for end in &mut ends {
+        if !transit_planning::looks_like_naptan(end) {
+            continue;
+        }
+        let Some((network, station)) = transit_planning::find_station(&app.database, &enabled, end)
+            .await
+            .map_err(internal("read the transit stops"))?
+        else {
+            return Ok(None);
+        };
+        networks.push(network);
+        *end = station;
+    }
+    let [origin, destination] = ends;
+    Ok(Some((origin, destination, networks)))
+}
+
+/// The ways there from `query`'s target on its date (as `departures`), and
+/// the service date their minutes count from. A journey with a ride
+/// (`near` is for it only: `transit_departures`) in the small hours is also
+/// one of the night before's service date: its last Tubes and trains are
+/// still running, so that date is searched past its midnight together with
+/// `query`'s own, unless it has no timetable.
+async fn ways_there(
+    app: &App,
+    query: ReplanQuery,
+    near: Option<ReplanQuery>,
+) -> Result<Option<(NaiveDate, Vec<PlannedItinerary>)>, (StatusCode, String)> {
+    let slot = ReplanSlot::Request;
+    let date = query.date;
+    if !query.transit {
+        let found = regular_plan_routes::departures(app, query, slot).await?;
+        return Ok(found.map(|found| (date, found)));
+    }
+    let at_night = query
+        .depart_after_min()
+        .is_some_and(|from| from < journey_repeat::NIGHT_ENDS_MINUTE);
+    if at_night && let Some(before) = date.pred_opt() {
+        let from_before = |query: ReplanQuery| query.starting_the_day_before(before);
+        let found = regular_plan_routes::transit_departures(
+            app,
+            from_before(query.clone()),
+            near.clone().map(from_before),
+            slot,
+        )
+        .await?;
+        if let Some(found) = found {
+            return Ok(Some((before, found)));
+        }
+    }
+    let found = regular_plan_routes::transit_departures(app, query, near, slot).await?;
+    Ok(found.map(|found| (date, found)))
 }
 
 /// `GET /Journeys/{id}/repeat?date=&time=&basis=`: see the module doc.
@@ -205,40 +299,29 @@ async fn repeat(
     let legs = journey_repeat::source_legs(&app.database, journey_id, basis)
         .await
         .map_err(internal("read journey plan"))?;
-    let options = template_options(app, journey_id).await?;
+    let mut options = template_options(app, journey_id).await?;
+    // Asked of the search itself: the plan options' own checks are the
+    // sweep's, which plans trains only.
+    let template_transit = options
+        .transit
+        .take()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("true"));
     let shape = if options
         .waypoints
         .as_deref()
         .is_some_and(|w| !w.trim().is_empty())
     {
         Err(Unsupported::Waypoints)
-    } else if options
-        .transit
-        .as_deref()
-        .is_some_and(|t| t.trim().eq_ignore_ascii_case("true"))
-    {
-        Err(Unsupported::Transit)
     } else {
         journey_repeat::shape(&legs)
     };
-    let shape = match shape {
+    let mut shape = match shape {
         Ok(shape) => shape,
-        Err(why) => {
-            let time = time.unwrap_or_default();
-            return Ok(RepeatResponse {
-                status: RepeatStatus::Unsupported,
-                unsupported: Some(why),
-                date: params
-                    .date
-                    .unwrap_or_else(|| journey_repeat::default_date(time, now)),
-                time: hh_mm(time),
-                original_time: None,
-                reason: None,
-                choice: None,
-                alternatives: Vec::new(),
-                via: Vec::new(),
-            });
-        }
+        Err(why) => return Ok(unsupported(why, params.date, time, now)),
+    };
+    shape.transit |= template_transit;
+    let Some((origin, destination, transit_ends)) = planned_ends(app, &shape).await? else {
+        return Ok(unsupported(Unsupported::Transit, params.date, time, now));
     };
     let original = journey_repeat::london_clock(shape.first_departure).1;
     let time = time.unwrap_or(original);
@@ -264,11 +347,24 @@ async fn repeat(
     }
 
     let target = journey_repeat::london_instant(date, time);
-    let usual = journey_repeat::usual_at(&shape.usual, time, original);
+    let usual = journey_repeat::usual_at(&shape.usual, time, original, shape.first_train_after);
     // From a few minutes early, so the same operator's train a little
     // earlier than it used to be is found.
-    let minutes = (time.hour() * 60 + time.minute())
-        .saturating_sub(u32::try_from(regular_plan::SAME_OPERATOR_WINDOW_MINUTES).unwrap_or(0));
+    let window = u32::try_from(regular_plan::SAME_OPERATOR_WINDOW_MINUTES).unwrap_or(0);
+    let clock = time.hour() * 60 + time.minute();
+    let minutes = clock.saturating_sub(window);
+    // The usual trains, looked for by the time they get there.
+    let mut near = shape
+        .last_arrival
+        .filter(|_| shape.transit && time == original)
+        .and_then(|arrival| u32::try_from((arrival - shape.first_departure).num_minutes()).ok())
+        .map(|takes| {
+            let options = PlanOptions {
+                via: Some(shape.stations[..shape.stations.len().min(MAX_VIAS)].join(",")),
+                ..options.clone()
+            };
+            (TimeBound::ArriveBy(clock + takes + window), options)
+        });
     let mut attempts: Vec<(Vec<String>, PlanOptions)> = Vec::new();
     if !shape.vias.is_empty() {
         attempts.push((
@@ -280,51 +376,95 @@ async fn repeat(
         ));
     }
     attempts.push((Vec::new(), options));
+    let planned_query = async |time: TimeBound, options: &PlanOptions| {
+        crate::routes::trips::regular_plan_query(app, &origin, &destination, date, time, 0, options)
+            .await
+            .ok()
+            .map(|mut query| {
+                query.transit = shape.transit;
+                query.transit_ends.clone_from(&transit_ends);
+                query
+            })
+    };
+    let started = std::time::Instant::now();
+    let mut best: Option<Attempt> = None;
+    // The ways found by attempts that had no choice among them.
+    let mut unsuitable: Vec<PlanOption> = Vec::new();
     for (via, options) in attempts {
-        let Ok(query) = crate::routes::trips::regular_plan_query(
-            app,
-            &shape.origin,
-            &shape.destination,
-            date,
-            TimeBound::DepartAfter(minutes),
-            0,
-            &options,
-        )
-        .await
-        else {
+        let Some(query) = planned_query(TimeBound::DepartAfter(minutes), &options).await else {
             continue;
         };
-        let Some(itineraries) =
-            crate::routes::regular_plan::departures(app, query, ReplanSlot::Request)
-                .await
-                .map_err(RouteError::from)?
-        else {
-            return Ok(response);
+        let near = match near.take() {
+            Some((by, options)) => planned_query(by, &options).await,
+            None => None,
         };
-        let planned = crate::routes::regular_plan::plan_options(app, &itineraries, date, now).await;
+        let (searched, itineraries) = match ways_there(app, query, near).await {
+            Ok(Some(found)) => found,
+            // What the first attempt found still stands.
+            Ok(None) if best.is_some() => break,
+            Err((status, _)) if best.is_some() => {
+                tracing::debug!(%status, "repeat: gave up the second attempt, kept the first");
+                break;
+            }
+            Ok(None) => return Ok(response),
+            Err(err) => return Err(err.into()),
+        };
+        let planned = regular_plan_routes::plan_options(app, &itineraries, searched, now).await;
         let Some((choice, reason, alternatives)) =
-            journey_repeat::pick(&usual, date, target, &planned)
+            journey_repeat::pick(&usual, date, target, shape.transit, &planned)
         else {
+            for option in planned {
+                journey_repeat::add_way(&mut unsuitable, option);
+            }
             continue;
         };
         let whole = |index: usize| journey_repeat::with_untracked(&shape, planned[index].clone());
-        response.status = RepeatStatus::Planned;
-        response.reason = Some(reason);
-        response.choice = Some(whole(choice));
-        response.alternatives = alternatives.into_iter().map(whole).collect();
-        response.via = via;
-        metrics::counter!(
-            ds_runtime::metrics::metric_name("api_journey_repeat_total"),
-            "reason" => match reason {
-                ChoiceReason::Usual => "usual",
-                ChoiceReason::SameOperator => "same_operator",
-                ChoiceReason::Best => "best",
-            }
-        )
-        .increment(1);
-        return Ok(response);
+        let attempt = Attempt {
+            reason,
+            choice: whole(choice),
+            alternatives: alternatives.into_iter().map(whole).collect(),
+            via,
+        };
+        let look_on = attempt.look_on(shape.transit, started.elapsed());
+        best = Some(match best {
+            Some(best) => best.or_better(attempt),
+            None => attempt,
+        });
+        if !look_on {
+            break;
+        }
     }
-    response.status = RepeatStatus::NoService;
+    let Some(best) = best else {
+        response.alternatives = journey_repeat::alternatives(date, target, None, &unsuitable)
+            .into_iter()
+            .map(|index| journey_repeat::with_untracked(&shape, unsuitable[index].clone()))
+            .collect();
+        // A ride between two trains, on a day its network has no timetable
+        // for yet. (One at either end was seen by the search.)
+        let enabled = transit_planning::enabled_networks();
+        let mut networks = shape.networks;
+        networks.retain(|network| enabled.contains(network));
+        if networks.is_empty()
+            || crate::routes::trips::transit_published(app, date, &networks).await?
+        {
+            response.status = RepeatStatus::NoService;
+        }
+        return Ok(response);
+    };
+    metrics::counter!(
+        ds_runtime::metrics::metric_name("api_journey_repeat_total"),
+        "reason" => match best.reason {
+            ChoiceReason::Usual => "usual",
+            ChoiceReason::SameOperator => "same_operator",
+            ChoiceReason::Best => "best",
+        }
+    )
+    .increment(1);
+    response.status = RepeatStatus::Planned;
+    response.reason = Some(best.reason);
+    response.choice = Some(best.choice);
+    response.alternatives = best.alternatives;
+    response.via = best.via;
     Ok(response)
 }
 

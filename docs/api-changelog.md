@@ -3,6 +3,44 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: repeat and move a journey with a Tube, DLR or tram ride (DS-1195)
+
+`GET /Journeys/{id}/repeat` now plans a journey that has a train and a ride
+saved with its timetable link (`transitNetwork`), or that came from a regular
+journey planned with `transit=true`. It answered `unsupported: "transit"`
+before. A journey with neither gets the same answer as before.
+
+- The plan runs from the first train or such ride to the last one. The untracked
+  legs before and after are kept and moved, as before.
+- `choice` and `alternatives` have the rides as `untracked` legs, with three new
+  fields as `POST /Journeys/itinerary` and `POST /Journeys/{id}/move` take them:
+  `transitNetwork`, `transitLineId` (without the network in front) and `headsign`.
+  They are left out when a leg has none. A client that drops them still saves a
+  valid leg, without its timetable. The same optional fields are in the types of
+  a regular journey's plan and of a journey's alternatives, which don't have
+  such rides yet.
+- `originalTime` and the default `time` are the first ride's. That is the first
+  train's, as before, unless a Tube, DLR or tram ride comes first.
+- `reason: "usual"` means the same trains. The rides to and from them may be
+  other ones.
+- When the way through the usual changes finds none of the usual trains, the way
+  without them may be planned too. `choice` is then the one with the same operator
+  near the usual time, else the one that arrives first, and the other one's comes
+  first in `alternatives`.
+- A `time` before 04:00 also looks at the trains and Tubes of the service date
+  before, which are still running then.
+- With a ride, a way that leaves over two hours after `time` and after the night
+  (04:00) is not a `choice`. When there is nothing before it, `status` is
+  `no_service`, which now means that nothing suitable leaves before the night
+  ends, not that there is no way at all. The ways found are in `alternatives`, and
+  clients should show them. A long wait by day is still `planned`.
+- An option may have no train, when a Tube, DLR or tram is quicker all the way.
+- `unsupported: "transit"` now means a journey with rides and no train, or one
+  that starts or ends at a stop we no longer have a timetable for. When only the
+  chosen date has no timetable for that stop, `status` is `pending`. So it is when
+  nothing suitable is found and a ride between two trains has no timetable for
+  that date; any other ways found are in `alternatives` then too.
+
 ## 2026-12-29: save a journey with no train (DS-1195)
 
 Two changes to `POST /Journeys/itinerary`. A request that worked before gets

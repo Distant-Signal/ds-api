@@ -928,12 +928,34 @@ async fn a_ride_not_in_the_timetable_is_saved_without_its_link() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {answer}");
     }
 
-    let mut nameless = with("originStopId", json!("9400ZZTTZZZ"));
-    nameless["legs"][1]["originName"] = Value::Null;
-    let (status, answer) = save(&router, &cookie, Some("ride"), &nameless).await;
+    for end in ["origin", "destination"] {
+        let mut nameless = with(&format!("{end}StopId"), json!("9400ZZTTZZZ"));
+        nameless["legs"][1][format!("{end}Name")] = Value::Null;
+        let (status, answer) = save(&router, &cookie, Some("ride"), &nameless).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert!(
+            answer
+                .as_str()
+                .unwrap()
+                .contains(&format!("needs its {end}Name")),
+            "{answer}"
+        );
+    }
+
+    // A `metro` leg has no timetable to lose, so its unknown stop is refused.
+    let mut metro = rides_only(day);
+    metro["legs"].as_array_mut().unwrap().push(json!({
+        "kind": "untracked", "transitMode": "metro", "originName": "Work",
+        "destinationName": "Shops", "originStopId": "940GZZNOWHERE",
+        "plannedDeparture": at(day, "07:40"), "plannedArrival": at(day, "07:50"),
+    }));
+    let (status, answer) = save(&router, &cookie, Some("ride"), &metro).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     assert!(
-        answer.as_str().unwrap().contains("needs its originName"),
+        answer
+            .as_str()
+            .unwrap()
+            .contains("originStopId 940GZZNOWHERE is not a stop we know."),
         "{answer}"
     );
 

@@ -81,6 +81,18 @@ pub enum PlanLeg {
         destination_stop_id: Option<String>,
         planned_departure: DateTime<Utc>,
         planned_arrival: DateTime<Utc>,
+        /// The ride's timetable link, as `POST /Journeys/itinerary` takes it
+        /// (`transitLineId` without the network in front); left out when the
+        /// ride isn't from a transit network's timetable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        transit_network: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        transit_line_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        headsign: Option<String>,
     },
 }
 
@@ -159,6 +171,7 @@ impl PlanOption {
                     destination_stop_id,
                     planned_departure,
                     planned_arrival,
+                    ..
                 } => Some(ItineraryLeg::Untracked(UntrackedLeg {
                     transit_mode: transit_mode.clone(),
                     origin_place: origin_name.clone(),
@@ -240,7 +253,8 @@ pub struct RegularPlanResponse {
 
 /// The planner's itineraries for `date` as options, in the planner's
 /// order, leaving out any with a cancelled train (known from live data),
-/// any that leaves before `now`, and any whose times can't be placed.
+/// any with nothing to follow (no train, Tube, DLR or tram), any that leaves before `now`, and
+/// any whose times can't be placed.
 #[expect(
     clippy::implicit_hasher,
     reason = "the names come from journey_alternatives' lookups, std hasher maps"
@@ -272,10 +286,16 @@ pub fn options_from(
                         ..
                     }
                 )
-            }) || !legs
-                .iter()
-                .any(|leg| matches!(leg, SuggestionLeg::Train { .. }))
-            {
+            }) || !legs.iter().any(|leg| {
+                matches!(
+                    leg,
+                    SuggestionLeg::Train { .. }
+                        | SuggestionLeg::Untracked {
+                            transit_network: Some(_),
+                            ..
+                        }
+                )
+            }) {
                 return None;
             }
             let legs: Vec<PlanLeg> = legs.into_iter().map(plan_leg).collect();
@@ -326,6 +346,9 @@ fn plan_leg(leg: SuggestionLeg) -> PlanLeg {
             destination_stop_id,
             planned_departure,
             planned_arrival,
+            transit_network,
+            transit_line_id,
+            headsign,
         } => PlanLeg::Untracked {
             transit_mode,
             origin_name,
@@ -335,6 +358,9 @@ fn plan_leg(leg: SuggestionLeg) -> PlanLeg {
             destination_stop_id,
             planned_departure,
             planned_arrival,
+            transit_network,
+            transit_line_id,
+            headsign,
         },
     }
 }
@@ -604,6 +630,20 @@ mod tests {
     /// 2099-06-17 is in BST: London is UTC+1.
     fn at(h: u32, m: u32) -> DateTime<Utc> {
         common::zone::london_to_utc_earliest(date().and_hms_opt(h, m, 0).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_leg_stored_without_a_timetable_link_still_reads_and_is_written_the_same() {
+        let stored = serde_json::json!({
+            "kind": "untracked", "transitMode": "tube", "originName": "Euston",
+            "destinationName": null, "lineName": null, "originStopId": null,
+            "destinationStopId": null, "plannedDeparture": "2026-11-02T10:20:00Z",
+            "plannedArrival": "2026-11-02T10:28:00Z",
+        });
+        let leg: PlanLeg = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(serde_json::to_value(leg).unwrap(), stored);
+        let leg: SuggestionLeg = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(serde_json::to_value(leg).unwrap(), stored);
     }
 
     fn option(uid: &str, operator: &str, dep: (u32, u32), arr: (u32, u32)) -> PlanOption {

@@ -18,6 +18,7 @@ use crate::data::alternative_ranking::{self, Candidate, CandidateTrain, Context,
 use crate::data::journeys::{ItineraryLeg, UntrackedLeg};
 use crate::data::operator_groups;
 use crate::data::queries;
+use crate::data::transit_planning::{TransitLeg, TransitLegStop, TransitServiceMode};
 use crate::data::trip_plan_live;
 use crate::data::trip_planning_itinerary::{PlannedItinerary, PlannedLeg};
 
@@ -84,6 +85,18 @@ pub enum SuggestionLeg {
         destination_stop_id: Option<String>,
         planned_departure: DateTime<Utc>,
         planned_arrival: DateTime<Utc>,
+        /// The ride's timetable link, as `POST /Journeys/itinerary` takes it
+        /// (`transitLineId` without the network in front); left out when the
+        /// ride isn't from a transit network's timetable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        transit_network: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        transit_line_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        headsign: Option<String>,
     },
 }
 
@@ -195,6 +208,7 @@ impl Suggestion {
                     destination_stop_id,
                     planned_departure,
                     planned_arrival,
+                    ..
                 } => Some(ItineraryLeg::Untracked(UntrackedLeg {
                     transit_mode: transit_mode.clone(),
                     origin_place: origin_name.clone(),
@@ -476,10 +490,65 @@ pub async fn operator_names(pool: &PgPool, codes: &[String]) -> HashMap<String, 
         .collect()
 }
 
-/// An itinerary's legs as [`SuggestionLeg`]s, `None` when a train leg's
-/// times cannot be placed. A transfer starts when the train before it
-/// arrives (else ends when the next leaves) and lasts its minutes; a change
-/// within one station is left out, as the web planner saves it.
+/// A ride on a transit network's timetable as an untracked leg (never a
+/// train: its UID is only the timetable's), with its timetable link. A
+/// replacement bus is a plain `bus` leg: it has no line, and a bus can't
+/// have a `TfL` stop id. `None` when its times can't be placed.
+fn ride_leg(
+    transit: &TransitLeg,
+    date: NaiveDate,
+    departure_min: u32,
+    arrival_min: u32,
+) -> Option<SuggestionLeg> {
+    let mode = match transit.service_mode {
+        TransitServiceMode::Tram => "tram",
+        TransitServiceMode::Tube => "tube",
+        TransitServiceMode::Dlr => "dlr",
+        TransitServiceMode::ReplacementBus => "bus",
+    };
+    let line_id = transit.line.as_ref().filter(|_| mode != "bus").map(|line| {
+        line.id
+            .strip_prefix(&format!("{}:", transit.network))
+            .unwrap_or(&line.id)
+            .to_owned()
+    });
+    let stop_id = |stop: &TransitLegStop| (mode != "bus").then(|| stop.id.clone());
+    Some(SuggestionLeg::Untracked {
+        transit_mode: mode.to_owned(),
+        origin_name: Some(transit.origin_stop.name.clone()),
+        destination_name: Some(transit.destination_stop.name.clone()),
+        line_name: transit.line.as_ref().map(|line| line.name.clone()),
+        origin_stop_id: stop_id(&transit.origin_stop),
+        destination_stop_id: stop_id(&transit.destination_stop),
+        planned_departure: instant(date, departure_min)?,
+        planned_arrival: instant(date, arrival_min)?,
+        transit_network: line_id.as_ref().map(|_| transit.network.clone()),
+        headsign: transit.headsign.clone().filter(|headsign| {
+            line_id.is_some()
+                && headsign.chars().count() <= crate::data::timetabled_legs::HEADSIGN_MAX_CHARS
+        }),
+        transit_line_id: line_id,
+    })
+}
+
+/// The minutes of the transfers in `legs` before its first ride.
+fn transfer_minutes<'a>(legs: impl Iterator<Item = &'a PlannedLeg>) -> Duration {
+    legs.map_while(|leg| match leg {
+        PlannedLeg::Transfer { minutes, .. } => Some(i64::from((*minutes).max(0))),
+        PlannedLeg::Train { .. } => None,
+    })
+    .fold(Duration::zero(), |sum, minutes| {
+        sum + Duration::minutes(minutes)
+    })
+}
+
+/// An itinerary's legs as [`SuggestionLeg`]s, `None` when a ride's times
+/// cannot be placed. A transfer starts when the ride before it arrives
+/// (else ends when the next leaves) and lasts its minutes; a change within
+/// one station is left out, as the web planner saves it. A Tube, DLR or
+/// tram ride is an untracked leg ([`ride_leg`]); only in an itinerary with
+/// one do transfers in a row follow each other (a walk between two stations
+/// of one hub, then one to the train).
 #[expect(
     clippy::too_many_lines,
     reason = "one match over the two leg kinds, each mapped field by field"
@@ -491,9 +560,16 @@ pub(crate) fn suggestion_legs(
 ) -> Option<Vec<SuggestionLeg>> {
     let date = planned.date;
     let legs = &planned.itinerary.legs;
+    let has_transit = legs.iter().any(PlannedLeg::is_transit);
     let mut out = Vec::with_capacity(legs.len());
     for (index, leg) in legs.iter().enumerate() {
         match leg {
+            PlannedLeg::Train {
+                transit: Some(transit),
+                departure_min,
+                arrival_min,
+                ..
+            } => out.push(ride_leg(transit, date, *departure_min, *arrival_min)?),
             PlannedLeg::Train {
                 train_uid,
                 service_date,
@@ -565,6 +641,7 @@ pub(crate) fn suggestion_legs(
                 line,
                 origin_stop,
                 destination_stop,
+                transit_walk,
                 ..
             } => {
                 let Some(transit_mode) = planned_transfer_mode(leg) else {
@@ -579,25 +656,55 @@ pub(crate) fn suggestion_legs(
                     PlannedLeg::Train { departure_min, .. } => instant(date, *departure_min),
                     PlannedLeg::Transfer { .. } => None,
                 });
-                let Some(start) = before.or_else(|| after.map(|a| a - minutes)) else {
+                let (earlier, later) = if has_transit {
+                    (
+                        transfer_minutes(legs[..index].iter().rev()),
+                        transfer_minutes(legs[index + 1..].iter()),
+                    )
+                } else {
+                    (Duration::zero(), Duration::zero())
+                };
+                let Some(start) = before
+                    .map(|b| b + earlier)
+                    .or_else(|| after.map(|a| a - later - minutes))
+                else {
                     continue;
                 };
                 let place = |stop: &Option<Box<crate::data::tfl_stops::TflStopSummary>>,
-                             crs: &Option<String>| {
-                    stop.as_ref().map(|s| s.name.clone()).or_else(|| {
-                        crs.as_ref()
-                            .map(|code| names.get(code.trim()).cloned().unwrap_or(code.clone()))
-                    })
+                             crs: &Option<String>,
+                             towards_stop: bool| {
+                    stop.as_ref()
+                        .map(|s| s.name.clone())
+                        .or_else(|| {
+                            crs.as_ref()
+                                .map(|code| names.get(code.trim()).cloned().unwrap_or(code.clone()))
+                        })
+                        .or_else(|| {
+                            // The tram or Tube station end of a walk.
+                            transit_walk
+                                .as_ref()
+                                .filter(|walk| walk.towards_stop == towards_stop)
+                                .map(|walk| walk.stop.name.clone())
+                        })
+                };
+                // A walk names its stops but can't have their ids.
+                let stop_id = |stop: &Option<Box<crate::data::tfl_stops::TflStopSummary>>| {
+                    stop.as_ref()
+                        .filter(|_| transit_mode != "walk")
+                        .map(|s| s.id.clone())
                 };
                 out.push(SuggestionLeg::Untracked {
                     transit_mode: transit_mode.to_string(),
-                    origin_name: place(origin_stop, origin_crs),
-                    destination_name: place(destination_stop, destination_crs),
+                    origin_name: place(origin_stop, origin_crs, false),
+                    destination_name: place(destination_stop, destination_crs, true),
                     line_name: line.clone(),
-                    origin_stop_id: origin_stop.as_ref().map(|s| s.id.clone()),
-                    destination_stop_id: destination_stop.as_ref().map(|s| s.id.clone()),
+                    origin_stop_id: stop_id(origin_stop),
+                    destination_stop_id: stop_id(destination_stop),
                     planned_departure: start,
                     planned_arrival: start + minutes,
+                    transit_network: None,
+                    transit_line_id: None,
+                    headsign: None,
                 });
             }
         }
@@ -829,12 +936,16 @@ pub fn build_set(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 
     use super::{
-        Planned, SuggestionLeg, candidate, leaves_before, planned_transfer_mode, transfer_mode,
+        Planned, SuggestionLeg, candidate, leaves_before, planned_transfer_mode, suggestion_legs,
+        transfer_mode,
     };
     use crate::data::tfl_stops::TflStopSummary;
+    use crate::data::transit_planning::{TransitLeg, TransitLegStop, TransitServiceMode};
     use crate::data::trip_planning_itinerary::{PlannedItinerary, PlannedLeg};
 
     #[test]
@@ -957,6 +1068,128 @@ mod tests {
         }
     }
 
+    /// The 10:20 to 10:28 ride from Euston to Victoria on `tfl`.
+    fn ride(service_mode: TransitServiceMode) -> PlannedLeg {
+        let clock = |minute| chrono::NaiveTime::from_hms_opt(10, minute, 0).expect("a time");
+        let date = NaiveDate::from_ymd_opt(2026, 11, 2).expect("date");
+        let stop = |id: &str, name: &str| TransitLegStop {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            platform: None,
+        };
+        let is_bus = service_mode == TransitServiceMode::ReplacementBus;
+        PlannedLeg::Train {
+            train_uid: "tfl:T1".to_owned(),
+            service_date: date,
+            origin_crs: None,
+            destination_crs: None,
+            scheduled_departure: clock(20),
+            scheduled_arrival: clock(28),
+            departure_day_offset: 0,
+            arrival_day_offset: 0,
+            working_departure: clock(20),
+            working_arrival: clock(28),
+            working_departure_day_offset: 0,
+            working_arrival_day_offset: 0,
+            booked_departure_platform: None,
+            booked_arrival_platform: None,
+            public_departure: None,
+            public_arrival: None,
+            public_departure_day_offset: None,
+            public_arrival_day_offset: None,
+            operator: None,
+            headcode: None,
+            service: crate::data::schedule_services::ServiceModeFields::default(),
+            from_tiploc: String::new(),
+            to_tiploc: String::new(),
+            departure_min: 620,
+            arrival_min: 628,
+            live: None,
+            transit: Some(Box::new(TransitLeg {
+                network: "tfl".to_owned(),
+                service_mode,
+                live_tracking: false,
+                realtime: false,
+                service_date: date,
+                scheduled_departure: clock(20),
+                scheduled_arrival: clock(28),
+                departure_day_offset: 0,
+                arrival_day_offset: 0,
+                line: (!is_bus).then(|| crate::data::transit_planning::TransitLegLine {
+                    id: "tfl:victoria".to_owned(),
+                    name: "Victoria".to_owned(),
+                    colour: None,
+                }),
+                headsign: Some("Brixton".to_owned()),
+                origin_crs: None,
+                destination_crs: None,
+                origin_stop: stop("940GZZLUEUS", "Euston"),
+                destination_stop: stop("940GZZLUVIC", "Victoria"),
+                headway_minutes: None,
+                notices: Vec::new(),
+            })),
+        }
+    }
+
+    #[test]
+    fn a_transit_ride_is_an_untracked_leg_and_walks_in_a_row_follow_on() {
+        let json = |legs: Vec<PlannedLeg>| {
+            serde_json::to_value(
+                suggestion_legs(&planned(legs), &HashMap::new(), &HashMap::new()).expect("legs"),
+            )
+            .expect("json")
+        };
+        let legs = json(vec![
+            transfer("WALK", "KGX", None, false, 5),
+            transfer("WALK", "EUS", None, false, 7),
+            ride(TransitServiceMode::Tube),
+            transfer("WALK", "VIC", None, false, 3),
+            transfer("WALK", "PIM", None, true, 4),
+        ]);
+        let times: Vec<(&str, &str)> = legs
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|leg| {
+                assert_eq!(leg["kind"], "untracked", "{leg}");
+                let clock = |field: &str| leg[field].as_str().expect("a time").get(11..16);
+                (
+                    clock("plannedDeparture").expect("a clock"),
+                    clock("plannedArrival").expect("a clock"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            times,
+            [
+                ("10:08", "10:13"),
+                ("10:13", "10:20"),
+                ("10:20", "10:28"),
+                ("10:28", "10:31"),
+                ("10:31", "10:35"),
+            ]
+        );
+        let tube = &legs[2];
+        assert_eq!(tube["transitMode"], "tube");
+        assert_eq!(tube["transitNetwork"], "tfl");
+        assert_eq!(tube["transitLineId"], "victoria");
+        assert_eq!(tube["lineName"], "Victoria");
+        assert_eq!(tube["headsign"], "Brixton");
+        assert_eq!(tube["originStopId"], "940GZZLUEUS");
+        assert_eq!(tube["destinationName"], "Victoria");
+        // A walk names its stops only.
+        assert!(legs[4]["originStopId"].is_null(), "{legs}");
+        assert!(legs[4].get("transitNetwork").is_none(), "{legs}");
+
+        let bus = &json(vec![ride(TransitServiceMode::ReplacementBus)])[0];
+        assert_eq!(bus["transitMode"], "bus");
+        assert_eq!(bus["originName"], "Euston");
+        assert!(bus["originStopId"].is_null(), "{bus}");
+        for field in ["transitNetwork", "transitLineId", "headsign"] {
+            assert!(bus.get(field).is_none(), "{bus}");
+        }
+    }
+
     /// The ranking's "no Tube" pick and its transfer weight see a
     /// cross-station `TRANSFER` as a ride, as they see a `TUBE` link; a
     /// change within one station, or a walk, is not one.
@@ -1015,6 +1248,9 @@ mod tests {
             destination_stop_id: None,
             planned_departure: DateTime::<Utc>::MIN_UTC,
             planned_arrival: DateTime::<Utc>::MIN_UTC,
+            transit_network: None,
+            transit_line_id: None,
+            headsign: None,
         }
     }
 

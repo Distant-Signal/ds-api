@@ -2151,8 +2151,9 @@ date: string,
  */
 time: string, 
 /**
- * The first train's booked London time in the plan read, `HH:MM`;
- * `null` when unsupported.
+ * The first ride's London time in the plan read, `HH:MM`: the first
+ * train's booked one, or the planned one of a Tube, DLR or tram ride
+ * before it. `null` when unsupported.
  */
 originalTime: string | null, 
 /**
@@ -2162,10 +2163,18 @@ originalTime: string | null,
 reason: RegularPlanReason | null, 
 /**
  * Ready to save: train legs as `POST /Journeys/itinerary` takes them
- * (`trainUid`, `serviceDate`, `originCrs`, `destinationCrs`) and the
- * untracked legs before and after the trains, moved with them.
+ * (`trainUid`, `serviceDate`, `originCrs`, `destinationCrs`), the
+ * Tube, DLR and tram rides and walks between them, and the untracked
+ * legs before and after, moved with them.
  */
-choice: RegularPlanOption | null, alternatives: Array<RegularPlanOption>, 
+choice: RegularPlanOption | null, 
+/**
+ * Other ways there: first the other route's best, or the one that arrives
+ * first, then the rest by departure. When `status` is `no_service`, or
+ * `pending` for a ride between two trains, there is no `choice` but these
+ * may still be ways that leave after the night ends: show them.
+ */
+alternatives: Array<RegularPlanOption>, 
 /**
  * The stations the plan went via (the original changes); empty when
  * it was planned without them.
@@ -4233,7 +4242,13 @@ plannedAt: string, };
  * walk saved as an untracked leg (as `POST /Journeys/itinerary` takes
  * it). Times are the timetable's (the booked plan).
  */
-export type RegularPlanLeg = { "kind": "train", trainUid: string, serviceDate: string, originCrs: string | null, originName: string | null, destinationCrs: string | null, destinationName: string | null, departure: string, arrival: string, operator: string | null, operatorName: string | null, } | { "kind": "untracked", transitMode: TransitMode, originName: string | null, destinationName: string | null, lineName: string | null, originStopId: string | null, destinationStopId: string | null, plannedDeparture: string, plannedArrival: string, };
+export type RegularPlanLeg = { "kind": "train", trainUid: string, serviceDate: string, originCrs: string | null, originName: string | null, destinationCrs: string | null, destinationName: string | null, departure: string, arrival: string, operator: string | null, operatorName: string | null, } | { "kind": "untracked", transitMode: TransitMode, originName: string | null, destinationName: string | null, lineName: string | null, originStopId: string | null, destinationStopId: string | null, plannedDeparture: string, plannedArrival: string, 
+/**
+ * The ride's timetable link, as `POST /Journeys/itinerary` takes it
+ * (`transitLineId` without the network in front); left out when the
+ * ride isn't from a transit network's timetable.
+ */
+transitNetwork?: string, transitLineId?: string, headsign?: string, };
 
 /**
  * One way to make the day's journey.
@@ -4481,7 +4496,13 @@ scheduledDeparture: string, scheduledArrival: string, operator: string | null, o
  * running late (additive, DS-141): it could leave earlier. Absent
  * otherwise, and from a set saved before.
  */
-reliesOnLateDeparture?: LateDepartureReliance<string>, } | { "kind": "untracked", transitMode: TransitMode, originName: string | null, destinationName: string | null, lineName: string | null, originStopId: string | null, destinationStopId: string | null, plannedDeparture: string, plannedArrival: string, };
+reliesOnLateDeparture?: LateDepartureReliance<string>, } | { "kind": "untracked", transitMode: TransitMode, originName: string | null, destinationName: string | null, lineName: string | null, originStopId: string | null, destinationStopId: string | null, plannedDeparture: string, plannedArrival: string, 
+/**
+ * The ride's timetable link, as `POST /Journeys/itinerary` takes it
+ * (`transitLineId` without the network in front); left out when the
+ * ride isn't from a transit network's timetable.
+ */
+transitNetwork?: string, transitLineId?: string, headsign?: string, };
 
 /**
  * `train_subscriptions.resolution_status` (its CHECK constraint).

@@ -2,7 +2,7 @@
 //! database (`DATABASE_URL`), on synthetic days. The journey: a bus to ZTA,
 //! TA0001 (SW) ZTA 07:50 to ZTB 08:20, TB0001 (SN) ZTB 08:30 to ZTC 08:50,
 //! then a walk; planned on `DAY1`, at 06:00 London unless a test says
-//! otherwise.
+//! otherwise. The tests with trams add [`seed_trams`]'s network.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -72,8 +72,17 @@ async fn cleanup(pool: &PgPool) -> FixtureCleanup {
             format!("DELETE FROM users WHERE id = '{user}'"),
         ]);
     }
-    statements
-        .push("DELETE FROM tiploc_crs WHERE tiploc IN ('TRPTSA', 'TRPTSB', 'TRPTSC')".to_string());
+    statements.push(
+        "DELETE FROM tiploc_crs WHERE tiploc IN ('TRPTSA', 'TRPTSB', 'TRPTSC', 'ZZTEST')"
+            .to_string(),
+    );
+    statements.extend([
+        "DELETE FROM stations WHERE crs IN ('ZZT', 'ZTB')".to_string(),
+        format!("DELETE FROM transit_feed_versions WHERE network = '{NETWORK}'"),
+        format!("DELETE FROM transit_networks WHERE network = '{NETWORK}'"),
+        format!("DELETE FROM transit_rail_links WHERE network = '{NETWORK}'"),
+        format!("DELETE FROM ingest_freshness WHERE source = 'transit-{NETWORK}-timetable'"),
+    ]);
     for date in [DAY1, DAY2, DIRECT_ONLY, RENAMED, UNPUBLISHED] {
         statements.extend([
             format!("DELETE FROM trains WHERE service_date = '{date}'"),
@@ -89,6 +98,7 @@ fn crs_of(tiploc: &str) -> &'static str {
     match tiploc {
         "TRPTSA" => "ZTA",
         "TRPTSB" => "ZTB",
+        "ZZTEST" => "ZZT",
         _ => "ZTC",
     }
 }
@@ -98,7 +108,8 @@ async fn seed_trains(pool: &PgPool, date: &str, trains: &[Train]) {
         pool,
         "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) VALUES \
          ('TRPTSA', 'ZTA', 'Repeat A', 'RPA', 1), ('TRPTSB', 'ZTB', 'Repeat B', 'RPB', 1), \
-         ('TRPTSC', 'ZTC', 'Repeat C', 'RPC', 1) ON CONFLICT DO NOTHING",
+         ('TRPTSC', 'ZTC', 'Repeat C', 'RPC', 1), ('ZZTEST', 'ZZT', 'Tram A', 'RPT', 1) \
+         ON CONFLICT DO NOTHING",
     )
     .await;
     for (uid, from, to, dep, arr, operator) in trains {
@@ -254,10 +265,41 @@ fn request_legs(option: &Value) -> Value {
                 json!({"kind": "untracked", "transitMode": leg["transitMode"],
                        "originName": leg["originName"], "destinationName": leg["destinationName"],
                        "plannedDeparture": leg["plannedDeparture"],
-                       "plannedArrival": leg["plannedArrival"]})
+                       "plannedArrival": leg["plannedArrival"], "lineName": leg["lineName"],
+                       "originStopId": leg["originStopId"],
+                       "destinationStopId": leg["destinationStopId"],
+                       "transitNetwork": leg["transitNetwork"],
+                       "transitLineId": leg["transitLineId"], "headsign": leg["headsign"]})
             }
         })
         .collect()
+}
+
+/// Shares `USER`'s journey with `VIEWER`, in `GROUP`.
+async fn share(pool: &PgPool, journey: i64) {
+    exec(
+        pool,
+        &format!(
+            "INSERT INTO groups (id, name, created_by) VALUES ('{GROUP}', 'Repeat', '{USER}')"
+        ),
+    )
+    .await;
+    exec(
+        pool,
+        &format!(
+            "INSERT INTO group_members (group_id, user_id, role) VALUES \
+             ('{GROUP}', '{USER}', 'owner'), ('{GROUP}', '{VIEWER}', 'member')"
+        ),
+    )
+    .await;
+    exec(
+        pool,
+        &format!(
+            "INSERT INTO group_journeys (group_id, journey_id, added_by) \
+             VALUES ('{GROUP}', {journey}, '{USER}')"
+        ),
+    )
+    .await;
 }
 
 async fn setup(pool: &PgPool) -> (FixtureCleanup, String) {
@@ -478,29 +520,7 @@ async fn group_viewers_may_repeat_but_others_and_movers_get_404() {
     let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
     let router = router(pool.clone());
     let journey = save_journey(&router, &token).await;
-    exec(
-        &pool,
-        &format!(
-            "INSERT INTO groups (id, name, created_by) VALUES ('{GROUP}', 'Repeat', '{USER}')"
-        ),
-    )
-    .await;
-    exec(
-        &pool,
-        &format!(
-            "INSERT INTO group_members (group_id, user_id, role) VALUES \
-             ('{GROUP}', '{USER}', 'owner'), ('{GROUP}', '{VIEWER}', 'member')"
-        ),
-    )
-    .await;
-    exec(
-        &pool,
-        &format!(
-            "INSERT INTO group_journeys (group_id, journey_id, added_by) \
-             VALUES ('{GROUP}', {journey}, '{USER}')"
-        ),
-    )
-    .await;
+    share(&pool, journey).await;
     let uri = format!("/Journeys/{journey}/repeat?date={DAY2}");
     let (status, body) = call(&router, "GET", &uri, &viewer, None).await;
     assert_eq!(
@@ -841,4 +861,579 @@ async fn a_journey_that_has_started_is_not_moved() {
 
 async fn connect() -> PgPool {
     ds_store::test_support::connect().await
+}
+
+// --- With trams ------------------------------------------------------------
+
+const NETWORK: &str = "test-repeat";
+/// The tram stops: `STOP_A` is at the station ZZT, and `STOP_B`, 30 minutes
+/// away, at ZTB only when a test links them.
+const STOP_A: &str = ds_store::test_support::transit::A;
+const STOP_B: &str = ds_store::test_support::transit::B;
+const TRAM_TRAINS: [Train; 4] = [
+    ("TT0001", "ZZTEST", "TRPTSC", "08:30", "09:00", "SW"),
+    ("TT0002", "ZZTEST", "TRPTSC", "09:00", "09:30", "SW"),
+    ("TT0003", "TRPTSA", "ZZTEST", "06:30", "06:50", "SW"),
+    ("TT0004", "TRPTSA", "ZZTEST", "07:00", "07:20", "GW"),
+];
+
+/// The `ds_store` test feed on `DAY1` and `DAY2` (trams from `STOP_A` at
+/// 06:00 and 07:00, a replacement bus at 08:00, a tram back at 07:30), with
+/// a tram back every 10 minutes from 07:40 to 08:40, and [`TRAM_TRAINS`].
+async fn seed_trams(pool: &PgPool, link_b: bool) {
+    use common::transit::{RailLinkKind, TimetableRows, TransitRailLink};
+    use ds_store::test_support::transit::{feed, seed_feed};
+    let (mut parts, mut manifest) = feed(NETWORK, day(DAY2));
+    for (part, _) in &mut parts {
+        match &mut part.rows {
+            TimetableRows::Trips(trips) => {
+                let back = trips
+                    .iter()
+                    .find(|trip| trip.pattern_id == "in")
+                    .expect("a tram back")
+                    .clone();
+                for minutes in (460..=520).step_by(10) {
+                    let mut trip = back.clone();
+                    trip.trip_id = format!("T{minutes}");
+                    trip.start_s = minutes * 60;
+                    trips.push(trip);
+                }
+                manifest.counts.trips = trips.len().try_into().unwrap();
+            }
+            TimetableRows::RailLinks(links) if link_b => links.push(TransitRailLink {
+                stop_id: STOP_B.to_owned(),
+                crs: "ZTB".to_owned(),
+                tiploc: "TRPTSB".to_owned(),
+                kind: RailLinkKind::Interchange,
+                note: None,
+            }),
+            _ => {}
+        }
+    }
+    seed_feed(pool, &parts, &manifest, day(DAY2)).await;
+    exec(
+        pool,
+        "INSERT INTO stations (crs, name, latitude, longitude) VALUES \
+         ('ZZT', 'Tram A', 53.4, -2.2), ('ZTB', 'Repeat B', 53.4, -2.2) ON CONFLICT DO NOTHING",
+    )
+    .await;
+    for date in [DAY1, DAY2] {
+        seed_trains(pool, date, &TRAM_TRAINS).await;
+    }
+}
+
+/// A tram ride as `POST /Journeys/itinerary` takes it.
+fn tram(from: &str, to: &str, departs: DateTime<Utc>, arrives: DateTime<Utc>) -> Value {
+    json!({"kind": "untracked", "transitMode": "tram", "originStopId": from,
+           "destinationStopId": to, "plannedDeparture": departs, "plannedArrival": arrives,
+           "transitNetwork": NETWORK, "transitLineId": "blue"})
+}
+
+async fn save(router: &axum::Router, token: &str, legs: Value) -> i64 {
+    let (status, body) = call(
+        router,
+        "POST",
+        "/Journeys/itinerary",
+        token,
+        Some(json!({ "legs": legs })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for leg in body["legs"].as_array().unwrap() {
+        assert!(leg.get("timetableNotSaved").is_none(), "{body}");
+    }
+    body["journeyId"].as_i64().expect("journey id")
+}
+
+/// A walk to `STOP_B`, the 07:40 tram, and TT0001 at 08:30 to ZTC, on
+/// `DAY1`.
+async fn save_tram_first(router: &axum::Router, token: &str) -> i64 {
+    let date = day(DAY1);
+    save(
+        router,
+        token,
+        json!([
+            {"kind": "untracked", "transitMode": "walk", "originName": "Home",
+             "destinationName": "Bbb", "plannedDeparture": london(date, 7, 25),
+             "plannedArrival": london(date, 7, 35)},
+            tram(STOP_B, STOP_A, london(date, 7, 40), london(date, 8, 10)),
+            {"trainUid": "TT0001", "serviceDate": DAY1, "originCrs": "ZZT", "destinationCrs": "ZTC"},
+        ]),
+    )
+    .await
+}
+
+async fn repeat(
+    router: &axum::Router,
+    token: &str,
+    journey: i64,
+    query: &str,
+) -> (StatusCode, Value) {
+    let uri = format!("/Journeys/{journey}/repeat?{query}");
+    call(router, "GET", &uri, token, None).await
+}
+
+fn modes(option: &Value) -> Vec<&str> {
+    option["legs"]
+        .as_array()
+        .expect("legs")
+        .iter()
+        .map(|leg| leg["transitMode"].as_str().unwrap_or("train"))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_tram_to_the_train_repeats_and_what_it_answers_can_be_saved() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, false).await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_tram_first(&router, &token).await;
+    let next = day(DAY2);
+
+    let (status, body) = repeat(&router, &token, journey, &format!("date={DAY2}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "planned", "{body}");
+    // The first ride's time, not the train's.
+    assert_eq!(body["originalTime"], "07:40", "{body}");
+    assert_eq!(body["time"], "07:40", "{body}");
+    assert_eq!(body["reason"], "usual", "{body}");
+    let choice = &body["choice"];
+    assert_eq!(modes(choice), ["walk", "tram", "walk", "train"], "{body}");
+    assert_eq!(uids(choice), ["TT0001"], "{body}");
+    // The last tram that makes the train, with the walk moved to it.
+    let ride = &choice["legs"][1];
+    assert_eq!(
+        ride["plannedDeparture"],
+        json!(london(next, 7, 50)),
+        "{body}"
+    );
+    assert_eq!(
+        choice["legs"][0]["plannedArrival"],
+        json!(london(next, 7, 45)),
+        "{body}"
+    );
+    assert_eq!(ride["transitNetwork"], NETWORK);
+    assert_eq!(ride["transitLineId"], "blue");
+    assert_eq!(ride["headsign"], "Aaa");
+    assert_eq!(ride["originStopId"], STOP_B);
+    assert_eq!(ride["destinationStopId"], STOP_A);
+    assert!(choice["legs"][2].get("transitNetwork").is_none(), "{body}");
+    assert_eq!(choice["legs"][2]["originName"], "Aaa", "{body}");
+    // One option for each train, not one for each tram.
+    let others: Vec<_> = body["alternatives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(uids)
+        .collect();
+    assert_eq!(others, [["TT0002"]], "{body}");
+
+    // Saved, and repeated again: the same answer.
+    let again = save(&router, &token, request_legs(choice)).await;
+    let (_, second) = repeat(&router, &token, again, &format!("date={DAY2}")).await;
+    assert_eq!(second["reason"], "usual", "{second}");
+    assert_eq!(second["choice"], *choice, "{second}");
+    // No tram became a train.
+    let (trams,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM trains WHERE train_uid LIKE 'test-%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(trams, 0);
+
+    // Half an hour later the same operator's train 50 minutes on is meant.
+    let (_, body) = repeat(&router, &token, journey, &format!("date={DAY2}&time=08:10")).await;
+    assert_eq!(body["reason"], "same_operator", "{body}");
+    assert_eq!(uids(&body["choice"]), ["TT0002"], "{body}");
+}
+
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_tram_journey_repeats_for_those_who_can_read_it() {
+    use crate::routes::delegated_db_tests::{Auth, grant, harness, send, token as bearer_token};
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, false).await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let viewer = seed_user(&pool, VIEWER).await;
+    let other = seed_user(&pool, OTHER).await;
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_tram_first(&router, &token).await;
+    let query = format!("date={DAY2}");
+    let (_, own) = repeat(&router, &token, journey, &query).await;
+    let (status, _) = repeat(&router, &viewer, journey, &query).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    share(&pool, journey).await;
+    let (status, shared) = repeat(&router, &viewer, journey, &query).await;
+    assert_eq!((status, &shared), (StatusCode::OK, &own));
+    let (status, _) = repeat(&router, &other, journey, &query).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let h = harness(pool.clone()).await;
+    grant(&h, &token, &["journeys:read"]).await;
+    let bearer = bearer_token(&h, USER, "journeys:read", 0);
+    let uri = format!("/Journeys/{journey}/repeat?{query}");
+    let reply = send(&h, "GET", &uri, &Auth::Bearer(&bearer), None, &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json(), own);
+
+    let _users = crate::routes::trips::hold_request_slots().await;
+    let (status, _) = repeat(&router, &token, journey, &query).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_tram_journey_without_its_timetable_is_not_planned() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, false).await;
+    let switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_tram_first(&router, &token).await;
+    let only_tram = save(
+        &router,
+        &token,
+        json!([tram(
+            STOP_B,
+            STOP_A,
+            london(day(DAY1), 7, 40),
+            london(day(DAY1), 8, 10)
+        )]),
+    )
+    .await;
+    let rail = save_journey(&router, &token).await;
+    let query = format!("date={DAY2}");
+
+    // Trains are published that day, trams aren't.
+    let (_, body) = repeat(&router, &token, journey, &format!("date={DIRECT_ONLY}")).await;
+    assert_eq!(body["status"], "pending", "{body}");
+    let (_, body) = repeat(&router, &token, only_tram, &query).await;
+    assert_eq!(body["status"], "unsupported", "{body}");
+    assert_eq!(body["unsupported"], "transit", "{body}");
+    let (_, rail_on) = repeat(&router, &token, rail, &query).await;
+    assert_eq!(rail_on["status"], "planned", "{rail_on}");
+
+    drop(switch);
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[]);
+    let (status, body) = repeat(&router, &token, journey, &query).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "unsupported", "{body}");
+    assert_eq!(body["unsupported"], "transit", "{body}");
+    assert_eq!(body["originalTime"], Value::Null, "{body}");
+    // A journey with trains only is the same with the network on or off.
+    let (_, rail_off) = repeat(&router, &token, rail, &query).await;
+    assert_eq!(rail_off, rail_on);
+}
+
+/// TT0003 to ZZT, the 07:00 tram and TB0001 from ZTB: it goes the same way
+/// again, except when that is the long way round; and it moves.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_tram_between_two_trains_repeats_and_moves() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, true).await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_tram_between(&router, &token).await;
+
+    let (_, body) = repeat(
+        &router,
+        &token,
+        journey,
+        &format!("date={DAY2}&basis=current"),
+    )
+    .await;
+    assert_eq!(body["reason"], "usual", "{body}");
+    assert_eq!(body["via"], json!(["ZZT", "ZTB"]), "{body}");
+    assert_eq!(uids(&body["choice"]), ["TT0003", "TB0001"], "{body}");
+    assert_eq!(
+        modes(&body["choice"]),
+        ["train", "walk", "tram", "walk", "train"],
+        "{body}"
+    );
+    let legs = body["choice"]["legs"].as_array().unwrap();
+    for pair in legs.windows(2) {
+        let end = pair[0].get("arrival").unwrap_or(&pair[0]["plannedArrival"]);
+        let start = pair[1]
+            .get("departure")
+            .unwrap_or(&pair[1]["plannedDeparture"]);
+        let at = |value: &Value| value.as_str().unwrap().parse::<DateTime<Utc>>().unwrap();
+        assert!(at(end) <= at(start), "{body}");
+    }
+
+    // From 06:55, TT0004, the 08:00 bus and TB0002 are there at 09:20; the
+    // direct train is there at 08:40.
+    let (_, later) = repeat(&router, &token, journey, &format!("date={DAY2}&time=06:55")).await;
+    assert_eq!(later["reason"], "best", "{later}");
+    assert_eq!(later["via"], json!([]), "{later}");
+    assert_eq!(uids(&later["choice"]), ["TD0001"], "{later}");
+    // The way through the usual changes is still the first one offered.
+    assert_eq!(
+        uids(&later["alternatives"][0]),
+        ["TT0004", "TB0002"],
+        "{later}"
+    );
+
+    let (status, moved) = call(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey}/move"),
+        &token,
+        Some(json!({"legs": request_legs(&body["choice"])})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let saved: Vec<(Option<String>,)> = sqlx::query_as(
+        "SELECT transit_line_id FROM journey_legs WHERE journey_id = $1 ORDER BY leg_order",
+    )
+    .bind(journey)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let lines: Vec<_> = saved.iter().map(|(line,)| line.as_deref()).collect();
+    assert_eq!(lines, [None, None, Some("blue"), None, None]);
+}
+
+/// TT0003 to ZZT, the 07:00 tram and TB0001, saved on `DAY1` (see
+/// `a_tram_between_two_trains_repeats_and_moves`).
+async fn save_tram_between(router: &axum::Router, token: &str) -> i64 {
+    let date = day(DAY1);
+    save(
+        router,
+        token,
+        json!([
+            {"trainUid": "TT0003", "serviceDate": DAY1, "originCrs": "ZTA", "destinationCrs": "ZZT"},
+            tram(STOP_A, STOP_B, london(date, 7, 0), london(date, 7, 30)),
+            {"trainUid": "TB0001", "serviceDate": DAY1, "originCrs": "ZTB", "destinationCrs": "ZTC"},
+        ]),
+    )
+    .await
+}
+
+/// Lifts the planning slot limit when a test ends, or fails.
+struct SlotLimit;
+
+impl Drop for SlotLimit {
+    fn drop(&mut self) {
+        crate::routes::trips::limit_request_slots_for_tests(None);
+    }
+}
+
+/// Every slot busy when the second attempt starts: the first one's answer
+/// stands. While it is still searching, a busy slot is a 503.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_busy_second_attempt_keeps_what_the_first_found() {
+    use crate::routes::trips::limit_request_slots_for_tests as limit;
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, true).await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_tram_between(&router, &token).await;
+    let query = format!("date={DAY2}&time=06:55");
+
+    let _limit = SlotLimit;
+    limit(Some(12));
+    let (status, body) = repeat(&router, &token, journey, &query).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(uids(&body["choice"]), ["TD0001"], "{body}");
+    let searches = 12 - limit(None).unwrap();
+
+    let mut answers = Vec::new();
+    for slots in 0..searches {
+        limit(Some(slots));
+        let (status, body) = repeat(&router, &token, journey, &query).await;
+        if status == StatusCode::OK {
+            answers.push(body);
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(answers.is_empty(), "busy again with {slots} slots");
+        }
+    }
+    let first = answers.first().expect("an answer from the first attempt");
+    assert_eq!(first["status"], "planned", "{first}");
+    assert_eq!(first["reason"], "best", "{first}");
+    assert_eq!(first["via"], json!(["ZZT", "ZTB"]), "{first}");
+    assert_eq!(uids(&first["choice"]), ["TT0004", "TB0002"], "{first}");
+}
+
+/// Four trains go before the usual one, each with a tram of its own: the
+/// first departures don't reach it, the search near its own time does.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn the_usual_train_is_found_behind_frequent_trams() {
+    use crate::routes::trips::limit_request_slots_for_tests as limit;
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, false).await;
+    seed_trains(
+        &pool,
+        DAY2,
+        &[
+            ("TT0011", "ZZTEST", "TRPTSC", "08:20", "08:50", "SW"),
+            ("TT0012", "ZZTEST", "TRPTSC", "08:40", "09:10", "SW"),
+            ("TT0013", "ZZTEST", "TRPTSC", "08:50", "09:20", "SW"),
+        ],
+    )
+    .await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let date = day(DAY1);
+    let journey = save(
+        &router,
+        &token,
+        json!([
+            tram(STOP_B, STOP_A, london(date, 7, 40), london(date, 8, 10)),
+            {"trainUid": "TT0002", "serviceDate": DAY1, "originCrs": "ZZT", "destinationCrs": "ZTC"},
+        ]),
+    )
+    .await;
+
+    let _limit = SlotLimit;
+    limit(Some(12));
+    let (status, body) = repeat(&router, &token, journey, &format!("date={DAY2}")).await;
+    let searches = 12 - limit(None).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reason"], "usual", "{body}");
+    assert_eq!(uids(&body["choice"]), ["TT0002"], "{body}");
+    // One attempt, no more searches than before.
+    assert!(searches <= 6, "{searches} of them");
+    let alternatives = body["alternatives"].as_array().unwrap();
+    assert!(!alternatives.is_empty(), "{body}");
+}
+
+/// The 00:10 tram and a train at 00:55, both last night's: found again in
+/// that service date, and never answered with the morning's.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_tram_after_midnight_repeats_in_the_night_before() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, true).await;
+    seed_trains(
+        &pool,
+        DAY1,
+        &[("TN0001", "TRPTSB", "TRPTSC", "00:55", "01:15", "SN")],
+    )
+    .await;
+    exec(
+        &pool,
+        &format!(
+            "UPDATE schedule_calling_points_full SET day_offset = 1 \
+             WHERE service_date = '{DAY1}' AND uid = 'TN0001'"
+        ),
+    )
+    .await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day("2099-08-03"), 12, 0));
+    let router = router(pool.clone());
+    let night = day(DAY2);
+    let journey = save(
+        &router,
+        &token,
+        json!([
+            tram(STOP_A, STOP_B, london(night, 0, 10), london(night, 0, 40)),
+            {"trainUid": "TN0001", "serviceDate": DAY1, "originCrs": "ZTB", "destinationCrs": "ZTC"},
+        ]),
+    )
+    .await;
+
+    let (status, body) = repeat(&router, &token, journey, &format!("date={DAY2}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["originalTime"], "00:10", "{body}");
+    assert_eq!(body["reason"], "usual", "{body}");
+    let choice = &body["choice"];
+    assert_eq!(uids(choice), ["TN0001"], "{body}");
+    assert_eq!(choice["departure"], json!(london(night, 0, 10)), "{body}");
+    assert_eq!(choice["arrival"], json!(london(night, 1, 15)), "{body}");
+    let train = choice["legs"].as_array().unwrap().last().unwrap();
+    assert_eq!(train["serviceDate"], DAY1, "{body}");
+
+    // The night before DAY1 has no timetable; its first tram is at 06:00.
+    let (_, body) = repeat(&router, &token, journey, &format!("date={DAY1}")).await;
+    assert_eq!(body["status"], "no_service", "{body}");
+    assert_eq!(body["choice"], Value::Null, "{body}");
+    // What was found is still offered: the 07:00 tram, the last that makes
+    // the same train as the 06:00 one.
+    let others = body["alternatives"].as_array().unwrap();
+    let first = others.first().expect("an alternative");
+    assert_eq!(first["departure"], json!(london(day(DAY1), 7, 0)), "{body}");
+    assert_eq!(uids(first), ["TB0001"], "{body}");
+    assert_eq!(first["legs"][0]["transitMode"], "tram", "{body}");
+}
+
+/// Nothing is found on a day the tram between two trains has no timetable
+/// for yet: that is `pending`. With trains only it is `no_service`.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_tram_between_two_trains_with_no_timetable_yet_is_pending() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, true).await;
+    let switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_tram_between(&router, &token).await;
+    let rail = save_journey(&router, &token).await;
+    // After that day's only train.
+    let query = format!("date={DIRECT_ONLY}&time=08:00");
+
+    let (_, body) = repeat(&router, &token, journey, &query).await;
+    assert_eq!(body["status"], "pending", "{body}");
+    let (_, body) = repeat(&router, &token, rail, &query).await;
+    assert_eq!(body["status"], "no_service", "{body}");
+    let (_, body) = repeat(&router, &token, journey, &format!("date={DIRECT_ONLY}")).await;
+    assert_eq!(uids(&body["choice"]), ["TD0001"], "{body}");
+    // Switched off, its timetable isn't coming.
+    drop(switch);
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[]);
+    let (_, body) = repeat(&router, &token, journey, &query).await;
+    assert_eq!(body["status"], "no_service", "{body}");
+}
+
+/// By day, a train over three hours after the time asked for is still the
+/// answer.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_rare_daytime_train_is_still_the_answer() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, true).await;
+    seed_trains(
+        &pool,
+        DAY2,
+        &[
+            ("TD0002", "TRPTSA", "TRPTSC", "12:00", "12:50", "GW"),
+            ("TD0003", "TRPTSA", "TRPTSC", "15:00", "15:50", "GW"),
+        ],
+    )
+    .await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_tram_between(&router, &token).await;
+
+    let (status, body) = repeat(&router, &token, journey, &format!("date={DAY2}&time=08:45")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "planned", "{body}");
+    assert_eq!(body["reason"], "best", "{body}");
+    assert_eq!(uids(&body["choice"]), ["TD0002"], "{body}");
+    assert_eq!(
+        body["choice"]["departure"],
+        json!(london(day(DAY2), 12, 0)),
+        "{body}"
+    );
+    assert_eq!(uids(&body["alternatives"][0]), ["TD0003"], "{body}");
 }

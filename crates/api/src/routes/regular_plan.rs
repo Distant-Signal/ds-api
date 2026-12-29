@@ -29,7 +29,7 @@ use crate::data::journey_alternatives;
 use crate::data::journey_replace::{self, RegularWrite, Replacement};
 use crate::data::journey_revisions::RevisionMeta;
 use crate::data::regular_plan::{self, PlanOption, StoredPlan};
-use crate::data::trip_planning_itinerary::{PlannedItinerary, PlannedLeg};
+use crate::data::trip_planning_itinerary::{PlannedItinerary, PlannedLeg, TimeBound};
 use crate::routes::journey_itinerary::RouteError;
 use crate::routes::journey_ref::JourneyId;
 use crate::routes::journey_replan::{internal, now_utc, render, replaced_response, require_owner};
@@ -209,6 +209,116 @@ pub(crate) async fn departures(
         }
     }
     Ok(Some(found))
+}
+
+/// [`departures`] for a leave-after search that may ride the Tube, the DLR
+/// or a tram. A frequent first ride would make every search find the same
+/// train again, so when a plan starts with one and has a train, a second
+/// search finds the latest departure that arrives as early, and the next
+/// one starts after that. Each set of trains is kept once, leaving as late
+/// as it was found to.
+///
+/// `near` is searched first, when given: the usual train's own time, which
+/// the first few departures from `query`'s may not reach. What it finds
+/// counts only when it leaves no earlier than `query` asks.
+///
+/// Still at most [`SEARCHES`] searches in all, one over two service dates
+/// (`ReplanQuery::across_midnight`) being two.
+pub(crate) async fn transit_departures(
+    app: &App,
+    mut query: ReplanQuery,
+    near: Option<ReplanQuery>,
+    slot: ReplanSlot,
+) -> Result<Option<Vec<PlannedItinerary>>, (StatusCode, String)> {
+    let cost = |query: &ReplanQuery| 1 + usize::from(query.next_date_searched().is_some());
+    let mut found: Vec<PlannedItinerary> = Vec::new();
+    let mut searches = 0;
+    if let Some(near) = near {
+        searches += cost(&near);
+        match crate::routes::trips::plan_for_journey(app, &near, slot).await {
+            Ok(Some(list)) => found.extend(list.into_iter().next().filter(|usual| {
+                matches!(query.searched_time(), TimeBound::DepartAfter(from) if usual.departure_min >= from)
+            })),
+            Ok(None) => return Ok(None),
+            // A station the timetable no longer knows: only this search
+            // needs it.
+            Err((StatusCode::BAD_REQUEST, _)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    while searches + cost(&query) <= SEARCHES {
+        searches += cost(&query);
+        let list = match crate::routes::trips::plan_for_journey(app, &query, slot).await? {
+            Some(list) => list,
+            None if found.is_empty() => return Ok(None),
+            None => break,
+        };
+        let Some(mut latest) = list.into_iter().next() else {
+            break;
+        };
+        keep_latest(&mut found, latest.clone());
+        let from = query.searched_time();
+        if searches + cost(&query) <= SEARCHES
+            && matches!(from, TimeBound::DepartAfter(_))
+            && latest
+                .legs
+                .iter()
+                .find(|leg| leg.is_ride())
+                .is_some_and(PlannedLeg::is_transit)
+            && !trains(&latest).is_empty()
+        {
+            searches += cost(&query);
+            let mut by_arrival = query.clone();
+            by_arrival.time = TimeBound::ArriveBy(latest.arrival_min);
+            by_arrival.day_offset = 0;
+            let later = crate::routes::trips::plan_for_journey(app, &by_arrival, slot)
+                .await?
+                .and_then(|list| list.into_iter().next());
+            if let Some(later) = later
+                && later.departure_min > latest.departure_min
+            {
+                latest = later.clone();
+                keep_latest(&mut found, later);
+            }
+        }
+        query.day_offset = 0;
+        match crate::routes::trips::step_clock(from, &latest) {
+            Some(time) => query.time = time,
+            None => break,
+        }
+    }
+    Ok(Some(found))
+}
+
+/// The trains of `itinerary`, without its Tube, DLR and tram rides.
+fn trains(itinerary: &PlannedItinerary) -> Vec<&str> {
+    itinerary
+        .legs
+        .iter()
+        .filter(|leg| !leg.is_transit())
+        .filter_map(|leg| match leg {
+            PlannedLeg::Train { train_uid, .. } => Some(train_uid.as_str()),
+            PlannedLeg::Transfer { .. } => None,
+        })
+        .collect()
+}
+
+/// Adds `next` to `found`. With the trains of one already there, the one
+/// that leaves later stays.
+fn keep_latest(found: &mut Vec<PlannedItinerary>, next: PlannedItinerary) {
+    let same = found.iter_mut().find(|seen| {
+        let uids = trains(seen);
+        if uids.is_empty() {
+            crate::routes::trips::same_journey(seen, &next)
+        } else {
+            uids == trains(&next)
+        }
+    });
+    match same {
+        Some(seen) if next.departure_min > seen.departure_min => *seen = next,
+        Some(_) => {}
+        None => found.push(next),
+    }
 }
 
 /// `itineraries` (from [`departures`]) as options on `date`, with their

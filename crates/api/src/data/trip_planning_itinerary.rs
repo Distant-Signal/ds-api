@@ -355,6 +355,17 @@ impl PlannedLeg {
     pub fn is_ride(&self) -> bool {
         matches!(self, PlannedLeg::Train { .. })
     }
+
+    /// A ride on a transit network's timetable (served as `transit`).
+    pub fn is_transit(&self) -> bool {
+        matches!(
+            self,
+            PlannedLeg::Train {
+                transit: Some(_),
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
