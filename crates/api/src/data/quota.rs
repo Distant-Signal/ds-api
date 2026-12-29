@@ -14,8 +14,11 @@
 //! **Lock order.** A transaction takes every quota lock it needs in one
 //! call, at its start, before any row lock or any other advisory lock, and
 //! in [`Kind`] order (`lock_user` does that), so two transactions can never
-//! wait on each other. Keep a lock short: take it as the transaction
-//! begins its writes, never across an external call or a pool query.
+//! wait on each other. Only `account::hold_account` comes before them: a
+//! shared lock on the user's own row. What takes that row `FOR UPDATE`
+//! takes it first too, and no quota lock after it. Keep a lock short: take
+//! it as the transaction begins its writes, never across an external call
+//! or a pool query.
 //!
 //! **Waiting.** A request that finds the lock held waits for it on its own
 //! pool connection, bounded by the pool's `statement_timeout` (60s; the

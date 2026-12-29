@@ -3235,6 +3235,19 @@ async fn a_held_journey_does_not_hold_up_its_page_or_the_sweep() {
     );
     let (seen, _) = seen.expect("waited for the break").expect("a break");
     assert_eq!(seen.id, row.id);
+
+    // The journey's owner is waited for no longer than the journey is.
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(USER)
+        .execute(&mut *held)
+        .await
+        .expect("hold the owner");
+    let opening = upsert_open(&pool, journey_id, USER, &detected, true);
+    let busy = tokio::time::timeout(limit, opening).await.expect("no wait");
+    let err = busy.expect_err("the owner is held");
+    assert!(err.is::<crate::unavailable::RowBusy>(), "{err:#}");
+    held.rollback().await.expect("let the owner go");
 }
 
 /// A page read or the sweep opening a break while an Undo opens the last one

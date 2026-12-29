@@ -1054,6 +1054,11 @@ pub async fn rotate_invite_link(
     user_id: &str,
 ) -> Result<InviteLink> {
     let mut tx = pool.begin().await?;
+    // Before anything else of the user's, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Err(NotPermitted.into());
+    }
     // `user_id` must still be an `admin` or the `owner`: checked here, in
     // the transaction that writes, not only by the route. `FOR SHARE` keeps
     // the row from changing role until this commits.
@@ -1404,6 +1409,11 @@ pub async fn add_train_to_group(
     user_id: &str,
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
+    // Before anything else of the user's, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     if !lock_group_and_check_member(&mut tx, group_id, user_id).await? {
         tx.rollback().await?;
         return Ok(false);
@@ -1505,6 +1515,11 @@ pub async fn add_journey_to_group(
     user_id: &str,
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
+    // Before anything else of the user's, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     if !lock_group_and_check_member(&mut tx, group_id, user_id).await? {
         tx.rollback().await?;
         return Ok(false);
@@ -3402,6 +3417,11 @@ pub async fn grant_custom_line(
     user_id: &str,
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
+    // Before anything else of the user's, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let owned: Option<(String,)> =
         // `FOR KEY SHARE`, not `FOR UPDATE`: the minimal lock that still
         // blocks a concurrent DELETE of this row (the only race this guard
@@ -7479,6 +7499,73 @@ mod db_tests {
                 .ok();
         }
         cleanup(pool, user_ids).await;
+    }
+
+    /// Sharing with a group, or making its invite link, while the account is
+    /// being deleted waits for the deletion holding nothing it needs, and is
+    /// then refused (DS-1213).
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn sharing_during_account_deletion_holds_nothing_it_needs() {
+        let user_id = "TEST-GROUPS-DURING-DELETION";
+        let pool = connect().await;
+        for change in [
+            "share a train",
+            "share a journey",
+            "share a line",
+            "new link",
+        ] {
+            cleanup_lines_groups_and_users(&pool, &[], &[user_id]).await;
+            seed_user(&pool, user_id).await;
+            let group_id = create_group(&pool, "Deletion", user_id).await.unwrap();
+            let train = seed_train_subscription(&pool, user_id).await;
+            let journey = seed_journey(&pool, user_id).await;
+            let line = seed_custom_line(&pool, user_id, "Deletion").await;
+            // Whether it was refused.
+            let run = async {
+                anyhow::Ok(match change {
+                    "share a train" => {
+                        !add_train_to_group(&pool, &group_id, train, user_id).await?
+                    }
+                    "share a journey" => {
+                        !add_journey_to_group(&pool, &group_id, journey, user_id).await?
+                    }
+                    "share a line" => !grant_custom_line(&pool, &group_id, &line, user_id).await?,
+                    _ => match rotate_invite_link(&pool, &group_id, user_id).await {
+                        Ok(_) => false,
+                        Err(err) if err.is::<NotPermitted>() => true,
+                        Err(err) => return Err(err),
+                    },
+                })
+            };
+
+            // The locks of `data::account::delete_account`, step by step.
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let (refused, deleted) = tokio::join!(run, async {
+                crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+                sqlx::query("SET LOCAL lock_timeout = '300ms'")
+                    .execute(&mut *tx)
+                    .await?;
+                for (sql, id) in [
+                    ("DELETE FROM groups WHERE id = $1", group_id.as_str()),
+                    ("DELETE FROM custom_lines WHERE user_id = $1", user_id),
+                    ("DELETE FROM users WHERE id = $1", user_id),
+                ] {
+                    sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+                }
+                tx.commit().await
+            });
+            deleted.unwrap_or_else(|err| panic!("{change} holds what the deletion needs: {err}"));
+            assert!(
+                refused.unwrap_or_else(|err| panic!("{change} failed: {err:#}")),
+                "{change}"
+            );
+        }
     }
 
     #[tokio::test]

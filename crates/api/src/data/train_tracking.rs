@@ -1469,6 +1469,11 @@ pub async fn rename_tracked_train(
     custom_name: Option<&str>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    // Before anything else of the user's, as account deletion takes them.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let result = sqlx::query(
         "UPDATE train_subscriptions SET custom_name = $1 WHERE id = $2 AND user_id = $3",
     )

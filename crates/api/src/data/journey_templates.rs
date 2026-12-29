@@ -1058,6 +1058,13 @@ pub async fn materialize_template(
 ) -> anyhow::Result<Option<MaterializedJourney>> {
     let mut tx = pool.begin().await?;
 
+    // Before the template: the journey's insert needs the user's row, and
+    // account deletion holds that row while it deletes the template.
+    if !crate::data::account::hold_account(&mut tx, user_id).await? {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+
     // 2026-09 Signal Box Audit Low finding, closed here for `delete_template`
     // racing a concurrent read: row-lock the template FIRST, before this
     // function ever reads the template's own fields or its legs.
@@ -2050,6 +2057,45 @@ mod db_tests {
 
         cleanup_user(&pool, owner_id).await;
         cleanup_user(&pool, other_id).await;
+    }
+
+    /// "Run now" while the account is being deleted waits for the deletion
+    /// holding nothing it needs, then finds no regular journey.
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn materialize_template_during_account_deletion_holds_nothing_it_needs() {
+        let pool = connect().await;
+        let user_id = "TEST-TEMPLATE-MAT-ACCOUNT";
+        seed_user(&pool, user_id).await;
+        let template_id = create_template(&pool, user_id, None, &[fixture_leg("WAT", "RDG")])
+            .await
+            .expect("create template");
+
+        // As `data::account::delete_account` does, step by step.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (materialized, ()) = tokio::join!(
+            materialize_template(&pool, template_id, user_id, "2026-09-22".parse().unwrap()),
+            async {
+                crate::test_support::wait_for_lock_waiters(&pool, 1).await;
+                sqlx::query("SELECT id FROM journey_templates WHERE id = $1 FOR UPDATE NOWAIT")
+                    .bind(template_id)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("the waiting \"Run now\" doesn't hold the regular journey");
+                sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }
+        );
+        assert!(materialized.expect("not an error").is_none());
     }
 
     #[tokio::test]

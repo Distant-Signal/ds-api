@@ -603,6 +603,13 @@ async fn post_restore(
     if let Err(err) = crate::data::quota::lock_user(&mut tx, &user.id, true, has_new_trains).await {
         return internal("take the quota locks")(err);
     }
+    // Then the user, before the row is taken off their list: account deletion
+    // holds the user while it deletes the list.
+    match crate::data::account::hold_account(&mut tx, &user.id).await {
+        Ok(true) => {}
+        Ok(false) => return not_found(),
+        Err(err) => return internal("lock the account")(err),
+    }
     // Off the list first, so of two concurrent saves only one goes ahead.
     match recently_deleted::take(&mut tx, &user.id, id, retention_days).await {
         Ok(true) => {}

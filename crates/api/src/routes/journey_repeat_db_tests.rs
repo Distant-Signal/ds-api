@@ -954,6 +954,51 @@ async fn a_move_retried_during_the_delete_is_a_404_once_it_is_gone() {
     }
 }
 
+/// A move without a key while the account is being deleted waits for the
+/// deletion holding nothing it needs, and is then a 404. The regular plan
+/// sweep's choice of trains and a replan are the same write.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_move_during_account_deletion_holds_nothing_it_needs() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let router = router(pool.clone());
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let journey = save_journey(&router, &token).await;
+    let uri = format!("/Journeys/{journey}/move");
+    let body = json!({"legs": [{"trainUid": "TA0002", "serviceDate": DAY2,
+                                "originCrs": "ZTA", "destinationCrs": "ZTB"}]});
+
+    // As `data::account::delete_account` does, step by step.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(USER)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (answer, free) = tokio::join!(call(&router, "POST", &uri, &token, Some(body)), async {
+        wait_for_lock_waiters(&pool, 1).await;
+        let free = sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(journey)
+            .execute(&mut *tx)
+            .await;
+        if free.is_err() {
+            // So the cleanup has no lock to wait for.
+            tx.rollback().await.unwrap();
+            return free;
+        }
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(USER)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        free
+    });
+    free.expect("the waiting move doesn't hold the journey");
+    assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.1);
+}
+
 /// Of two different moves at once, the second would replace a plan it never
 /// saw: it is told so, not that the journey is gone.
 #[tokio::test]

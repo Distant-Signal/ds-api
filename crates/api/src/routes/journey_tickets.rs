@@ -199,7 +199,8 @@ async fn put_leg_ticket(
         },
     )
     .await
-    .map_err(internal_error("save ticket details"))?;
+    .map_err(internal_error("save ticket details"))?
+    .ok_or_else(not_found)?;
     Ok(Json(ticket))
 }
 
