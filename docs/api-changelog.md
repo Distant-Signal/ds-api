@@ -3,6 +3,22 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: `GET /Trips/plan` names its stations (DS-1224)
+
+A plan has `stationNames`, from station code to name, so a client needn't look each
+code up: `{"BTN": "Brighton", "SPL": "London St Pancras International"}`. Additive.
+
+- It covers the codes in `segments` (ends, legs and `noResultReason.values`), `via`,
+  an `alternative` label's `viaCrs` and every `matchedCrs`. A choice (`KGX|EUS`) has
+  a name for each station. A station group (`group:LON`) and a TfL or tram stop's id
+  have none: stops are named where they are given. Nor do codes that are only in
+  `avoid`, `avoidStop`, `avoidChange`, `stationGroups` or the candidates in
+  `access`.
+- A platform code has its station's name. `GET /public/stations?q=SPL` answers with
+  the station (`STP`), so a client that looked for `SPL` itself found nothing.
+- A code with no name is left out. The whole field is absent only when the names
+  could not be read in about a second.
+
 ## 2026-12-29: which timetable a pending repeat waits for (DS-1219)
 
 `GET /Journeys/{id}/repeat` has a new field, `missing`: when `status` is `pending`,

@@ -7307,7 +7307,15 @@ searchCutShort?: boolean,
  * `JOURNEY_TIGHT_CONNECTIONS` off, and for a caller who neither asked
  * for any nor has a setting a session may use.
  */
-appliedExtraChangeMinutes?: number, provisional: boolean, provisionalFrom: string, };
+appliedExtraChangeMinutes?: number, 
+/**
+ * Additive (2026-12-29, DS-1224): the name of each station code in the
+ * segments, legs, `via`, labels, `matchedCrs` and `noResultReason`, by
+ * that code. A platform code has its station's (`SPL`, "London St
+ * Pancras International"). A code with no name is left out. Absent only
+ * when the names could not be read.
+ */
+stationNames?: { [key in string]: string }, provisional: boolean, provisionalFrom: string, };
 
 /**
  * `GET /Trips/plan`'s `results`, checked by `plan_trip_request`.

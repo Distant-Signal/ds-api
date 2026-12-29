@@ -10,8 +10,9 @@
 //!
 //! [`fill_missing_names`] resolves each such code, in order:
 //!
-//! 1. the line catalogue's `crs_aliases` target (`PDX` -> `PAD`), by that
-//!    station's `stations.name`;
+//! 1. the line catalogue's `crs_aliases` target (`PDX` -> `PAD`), else the
+//!    station whose platforms it is in `station_crs_groups` (`SDI` -> `SFA`),
+//!    by that station's `stations.name`;
 //! 2. the CORPUS name from `tiploc_crs`, run through
 //!    [`normalise_corpus_name`], then the `stations.name` that spells the
 //!    same place (`READING` -> `Reading`, `LIVERPOOL SOUTH PW HL` ->
@@ -19,12 +20,14 @@
 //! 3. nothing: the code stays unresolved.
 //!
 //! It costs at most two extra queries per call, each over every missing
-//! code at once, and none when every code already has a name.
+//! code at once, and none when every code already has a name. The second
+//! matches `stations` (about 2,600 rows) by name as well, so it scans it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use anyhow::Result;
+use ds_store::station_groups::StationGroups;
 use sqlx::PgPool;
 
 /// Words kept in lower case inside a name.
@@ -42,6 +45,7 @@ const EXPANSIONS: &[(&str, &str)] = &[
     ("JN.", "JUNCTION"),
     ("PW", "PARKWAY"),
     ("INT", "INTERNATIONAL"),
+    ("INTL", "INTERNATIONAL"),
 ];
 
 /// Trailing words that name a platform group or level of a station, not
@@ -211,6 +215,16 @@ pub(crate) async fn fill_missing_names(
     codes: &[String],
     names: &mut HashMap<String, String>,
 ) -> Result<()> {
+    fill_missing_names_in(pool, codes, names, &crate::data::crs_groups::current()).await
+}
+
+/// [`fill_missing_names`] with `groups` as the platform groups.
+async fn fill_missing_names_in(
+    pool: &PgPool,
+    codes: &[String],
+    names: &mut HashMap<String, String>,
+    groups: &StationGroups,
+) -> Result<()> {
     let mut missing: Vec<String> = codes
         .iter()
         .map(|c| crate::data::queries::normalize_code(c))
@@ -223,9 +237,15 @@ pub(crate) async fn fill_missing_names(
     }
 
     let aliases = catalogue_aliases();
-    let alias_target: HashMap<&String, &String> = missing
+    let alias_target: HashMap<&String, &str> = missing
         .iter()
-        .filter_map(|code| aliases.get(code).map(|to| (code, to)))
+        .filter_map(|code| {
+            let station = aliases
+                .get(code)
+                .map(String::as_str)
+                .or_else(|| groups.group_of(code))?;
+            Some((code, station))
+        })
         .collect();
 
     // The CORPUS name of each code with no alias target.
@@ -252,7 +272,7 @@ pub(crate) async fn fill_missing_names(
 
     // One `stations` read: the alias targets by CRS, the derived names by
     // name (the station's own spelling wins over ours).
-    let target_crs: Vec<String> = alias_target.values().map(|t| (*t).clone()).collect();
+    let target_crs: Vec<String> = alias_target.values().map(|t| (*t).to_string()).collect();
     let name_keys: Vec<String> = derived
         .values()
         .flat_map(|name| station_name_keys(name))
@@ -380,8 +400,12 @@ mod tests {
 /// only (`SQLX_TEST_SKIPS` in scripts/db-tests.py).
 #[cfg(test)]
 mod db_tests {
+    use std::collections::HashMap;
+
+    use ds_store::station_groups::StationGroups;
     use sqlx::PgPool;
 
+    use super::fill_missing_names_in;
     use crate::data::queries::station_names_for_crs_batch;
 
     async fn corpus(pool: &PgPool, tiploc: &str, crs: &str, name: &str) {
@@ -459,5 +483,86 @@ mod db_tests {
         .unwrap();
         let plan = plan.join("\n");
         assert!(plan.contains("tiploc_crs_crs_idx"), "{plan}");
+    }
+
+    /// Every platform code of a station that the station search leaves out,
+    /// with the CORPUS name it has where the catalogue has no alias for it
+    /// (DS-1224).
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn every_platform_code_has_its_stations_name(pool: PgPool) {
+        let platforms: &[(&str, &[&str])] = &[
+            ("STP London St Pancras International", &["SPL"]),
+            ("PAD London Paddington", &["PDX"]),
+            ("LST London Liverpool Street", &["LSX"]),
+            ("ABW Abbey Wood", &["ABX"]),
+            ("LPY Liverpool South Parkway", &["ALE"]),
+            ("WOP Worcestershire Parkway", &["WPH"]),
+            ("ZFD Farringdon", &["FDX"]),
+            ("ZLW Whitechapel", &["WHX"]),
+            ("GLC Glasgow Central", &["GCL"]),
+            ("GLQ Glasgow Queen Street", &["GQL"]),
+            ("HHY Highbury & Islington", &["HII", "XHZ"]),
+            ("CNN Canonbury", &["XIC"]),
+            ("WIJ Willesden Junction", &["WJH", "WJL"]),
+            ("RDG Reading", &["RDZ"]),
+            ("TAM Tamworth", &["TAH"]),
+            ("LIV Liverpool Lime Street", &["LVL"]),
+            ("LVC Liverpool Central", &["XLV"]),
+            ("MRF Moorfields", &["XMR"]),
+            ("LTV Lichfield Trent Valley", &["LIF"]),
+            ("RET Retford", &["XRO"]),
+            ("ABA Aberdare", &["XCB"]),
+            ("UPM Upminster", &["XUP"]),
+            ("AFK Ashford International", &["ASI"]),
+            ("BLY Bletchley", &["BLU"]),
+            ("WED Wedgwood", &["WER"]),
+        ];
+        for (tiploc, crs, name) in [
+            ("ASHFKI", "ASI", "ASHFORD INT (PLATS 3-4)"),
+            ("BLTCHHL", "BLU", "BLETCHLEY HIGH LEVEL"),
+            ("WEDGORB", "WER", "WEDGWOOD"),
+        ] {
+            corpus(&pool, tiploc, crs, name).await;
+        }
+        let mut want = HashMap::new();
+        for (listed, codes) in platforms {
+            let (crs, name) = listed.split_once(' ').unwrap();
+            station(&pool, crs, name).await;
+            want.extend(
+                codes
+                    .iter()
+                    .map(|code| (code.to_string(), name.to_string())),
+            );
+        }
+        let codes: Vec<String> = want.keys().cloned().collect();
+        assert_eq!(
+            station_names_for_crs_batch(&pool, &codes).await.unwrap(),
+            want
+        );
+    }
+
+    /// The international platforms are in `station_crs_groups` alone: with
+    /// no groups loaded they still have a readable name.
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_platform_group_member_has_its_stations_name(pool: PgPool) {
+        station(&pool, "SFA", "Stratford International").await;
+        station(&pool, "EBD", "Ebbsfleet International").await;
+        corpus(&pool, "STFORDI", "SDI", "STRATFORD INTL").await;
+        corpus(&pool, "EBSFLTI", "EBF", "EBBSFLEET").await;
+        let codes = ["SDI", "EBF"].map(String::from);
+        let loaded = StationGroups::load(&pool).await.unwrap();
+        for (groups, ebbsfleet) in [
+            (loaded, "Ebbsfleet International"),
+            (StationGroups::default(), "Ebbsfleet"),
+        ] {
+            let mut names = HashMap::new();
+            fill_missing_names_in(&pool, &codes, &mut names, &groups)
+                .await
+                .unwrap();
+            assert_eq!(names["SDI"], "Stratford International");
+            assert_eq!(names["EBF"], ebbsfleet);
+        }
     }
 }
