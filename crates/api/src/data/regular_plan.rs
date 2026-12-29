@@ -508,7 +508,7 @@ pub(crate) fn owner_picked_sql(journey_id: &str) -> String {
 }
 
 /// Writes an occurrence's plan, status, marker (`None` keeps it) and
-/// `regular_planned_at = now`.
+/// `regular_planned_at = now`, and that the journey was updated.
 pub async fn write(
     conn: &mut sqlx::PgConnection,
     journey_id: i64,
@@ -520,7 +520,8 @@ pub async fn write(
     debug_assert!(STATUSES.contains(&status));
     sqlx::query(
         "UPDATE journeys SET regular_plan = $2, regular_plan_status = $3, \
-                regular_plan_marker = COALESCE($4, regular_plan_marker), regular_planned_at = $5 \
+                regular_plan_marker = COALESCE($4, regular_plan_marker), regular_planned_at = $5, \
+                updated_at = now() \
          WHERE id = $1",
     )
     .bind(journey_id)

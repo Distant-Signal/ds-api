@@ -3,6 +3,11 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: a journey changed during a pause (DS-1233)
+
+Accepting a suggestion on a regular journey's day, or moving the day, while the
+regular journey was being paused could be a `500` for either. Both now go through.
+
 ## 2026-12-29: a break read during a replan or an Undo (DS-1229)
 
 `GET /Journeys/{id}` overlapping a replan no longer answers without `openBreak` and

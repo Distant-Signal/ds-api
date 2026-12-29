@@ -837,6 +837,70 @@ async fn a_move_under_way_is_kept_by_a_pause_and_by_a_pending_day() {
     assert_eq!(legs_of(&pool, journey).await.len(), 1);
 }
 
+/// The sweep's commit, an accepted suggestion and a move don't wait for the
+/// regular journey, which a pause holds while it waits for the day: Postgres
+/// checks the day's reference to it on a second update in one transaction
+/// (DS-1233).
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_days_new_legs_do_not_wait_for_the_regular_journey() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, DATE).await;
+    let token = seed_user(&pool).await;
+    let date = day(DATE);
+    let evening = evening_before(date);
+    let _now = crate::routes::pin_london_now_for_tests(evening);
+    let app = app(&pool);
+    for how in ["sweep", "accept", "move"] {
+        let mode = if how == "sweep" { "auto" } else { "manual" };
+        let usual = ("RG0002", "08:12", "SW");
+        let journey = occurrence(&pool, mode, "depart_after", "07:45", usual, date).await;
+        if how != "sweep" {
+            run_sweep(&app, &config(), evening).await.expect("sweep");
+        }
+        let mut pause = pool.begin().await.expect("begin");
+        sqlx::query("SELECT id FROM journey_templates WHERE user_id = $1 FOR UPDATE")
+            .bind(USER)
+            .execute(&mut *pause)
+            .await
+            .expect("hold the regular journey");
+        let change = async {
+            match how {
+                "sweep" => {
+                    let swept = run_sweep(&app, &config(), evening).await.expect("sweep");
+                    assert_eq!(swept.committed, 1, "{swept:?}");
+                }
+                "accept" => {
+                    let router = router(pool.clone());
+                    let uri = format!("/Journeys/{journey}");
+                    let (_, detail) = call(&router, "GET", &uri, &token, None).await;
+                    let (status, body) = call(
+                        &router,
+                        "POST",
+                        &format!("{uri}/regular-plan/accept"),
+                        &token,
+                        Some(serde_json::json!({
+                            "index": 0,
+                            "plannedAt": detail["regularPlan"]["plannedAt"]
+                        })),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                }
+                _ => move_to_a_tram(&pool, &token, journey, date).await,
+            }
+        };
+        assert!(
+            tokio::time::timeout(StdDuration::from_secs(10), change)
+                .await
+                .is_ok(),
+            "the {how} waited for the regular journey"
+        );
+        pause.rollback().await.expect("rollback");
+    }
+}
+
 /// Takes a journey's revisions away, as for one an older release made.
 async fn delete_revisions(pool: &PgPool, journey: i64) {
     sqlx::query("DELETE FROM journey_revisions WHERE journey_id = $1")
