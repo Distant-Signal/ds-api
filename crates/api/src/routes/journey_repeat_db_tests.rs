@@ -1868,6 +1868,114 @@ async fn a_tram_between_two_trains_with_no_timetable_yet_is_pending() {
     assert_eq!(body["status"], "no_service", "{body}");
 }
 
+/// What is missing only explains `pending`, so failing to read it is no
+/// reason to fail the answer.
+#[tokio::test]
+async fn a_missing_timetable_that_cannot_be_read_is_not_listed() {
+    let pool = PgPool::connect_lazy("postgres://localhost/unused").expect("lazy pool");
+    pool.close().await;
+    let app = crate::test_support::inert_app(pool);
+    let date = day(DAY1);
+    assert_eq!(super::missing_timetables(&app, date, date, &[]).await, []);
+}
+
+/// `pending` says which timetables are missing, and why (DS-1219). The
+/// trams' runs to `DAY2`.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_pending_answer_says_which_timetable_is_missing() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, true).await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let morning = london(day(DAY1), 6, 0);
+    let now = crate::routes::pin_london_now_for_tests(morning);
+    let router = router(pool.clone());
+    let first = save_tram_first(&router, &token).await;
+    let between = save_tram_between(&router, &token).await;
+    let rail = save_journey(&router, &token).await;
+    let missing = async |journey: i64, query: &str, status: &str| {
+        let (_, body) = repeat(&router, &token, journey, query).await;
+        assert_eq!(body["status"], status, "{body}");
+        body["missing"].clone()
+    };
+    let trains = json!({"network": null, "reason": "not_out_yet"});
+    let trams = |reason: &str| json!({"network": NETWORK, "reason": reason});
+
+    let unpublished = format!("date={UNPUBLISHED}");
+    let no_trams = format!("date={DIRECT_ONLY}");
+    // After that day's only train.
+    let no_way = format!("date={DIRECT_ONLY}&time=08:00");
+    assert_eq!(
+        missing(rail, &unpublished, "pending").await,
+        json!([trains])
+    );
+    assert_eq!(
+        missing(first, &unpublished, "pending").await,
+        json!([trains, trams("not_out_yet")])
+    );
+    assert_eq!(
+        missing(first, &no_trams, "pending").await,
+        json!([trams("not_out_yet")])
+    );
+    assert_eq!(
+        missing(between, &no_way, "pending").await,
+        json!([trams("not_out_yet")])
+    );
+    // Nothing is missing from any other answer.
+    let planned = format!("date={DAY2}");
+    assert_eq!(missing(first, &planned, "planned").await, json!([]));
+    assert_eq!(missing(rail, &no_way, "no_service").await, json!([]));
+
+    // The trams' last day has gone: no other day will do either.
+    drop(now);
+    let now = crate::routes::pin_london_now_for_tests(london(day(DIRECT_ONLY), 6, 0));
+    assert_eq!(
+        missing(first, &no_trams, "pending").await,
+        json!([trams("ended")])
+    );
+
+    // A day in the middle that has none, and no timetable at all.
+    drop(now);
+    let _now = crate::routes::pin_london_now_for_tests(morning);
+    let owner = ds_store::test_support::schedule_fixture_pool(&pool).await;
+    exec(
+        &owner,
+        &format!(
+            "UPDATE transit_service_days SET service_date = '{RENAMED}' \
+             WHERE network = '{NETWORK}' AND service_date = '{DAY2}'"
+        ),
+    )
+    .await;
+    exec(
+        &owner,
+        &format!(
+            "UPDATE transit_feed_versions SET horizon_to = '{RENAMED}' WHERE network = '{NETWORK}'"
+        ),
+    )
+    .await;
+    exec(
+        &owner,
+        &format!("UPDATE transit_networks SET activated_at = now() WHERE network = '{NETWORK}'"),
+    )
+    .await;
+    assert_eq!(
+        missing(first, &no_trams, "pending").await,
+        json!([trams("absent")])
+    );
+    exec(
+        &owner,
+        &format!(
+            "UPDATE transit_networks SET active_feed_version = NULL WHERE network = '{NETWORK}'"
+        ),
+    )
+    .await;
+    assert_eq!(
+        missing(between, &no_way, "pending").await,
+        json!([trams("absent")])
+    );
+}
+
 /// By day, a train over three hours after the time asked for is still the
 /// answer.
 #[tokio::test]
