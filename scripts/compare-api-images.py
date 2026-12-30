@@ -79,7 +79,7 @@ POSTGRES = "docker.io/library/postgres:18@sha256:edb0c08dc33befd0262ab3b5cf1c4f3
 VALKEY = "docker.io/valkey/valkey:8.1.10-trixie@sha256:640c5e62cea04b6d6f2084232651d0cc70362d31f4f805e7be94dbed6855e8f2"  # noqa: E501  # one reference
 # At least as new as the ds-core release of both images, or the run is refused.
 # The pull request that bumps ds-core moves it (a unit test compares them).
-MIGRATE = "ghcr.io/distant-signal/images/ds-migrate:v0.24.0@sha256:0e1074476f833d3734f8d70b4d1ab6bb8df81220cb3768a51fef29273342d6b7"  # noqa: E501  # one reference
+MIGRATE = "ghcr.io/distant-signal/images/ds-migrate:v0.26.0@sha256:d79137600c63ccfbc427626aa09beba946047b5eeccac7e557511b8e4a457cc1"  # noqa: E501  # one reference
 API = re.compile(
     r"ghcr\.io/distant-signal/images/api(:\w[\w.-]{0,127})?@sha256:[0-9a-f]{64}",
     re.ASCII,
