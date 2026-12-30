@@ -4190,9 +4190,9 @@ pub(crate) struct ReplanQuery {
     /// Take delays and cancellations into account. Off, it is the timetable's
     /// answer.
     pub live: bool,
-    /// The most changes a way there may have, for
-    /// `regular_plan::departures`: `max_changes` is no limit to a `fastest`
-    /// search. Only the plan sweep asks.
+    /// The most changes a way there may have, for the searches in
+    /// `regular_plan`: `max_changes` is no limit to a `fastest` one. Only the
+    /// plan sweep and "Track this journey again" ask.
     pub change_limit: Option<u32>,
 }
 

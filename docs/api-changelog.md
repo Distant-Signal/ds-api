@@ -3,6 +3,26 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: "Track this journey again" keeps to the limit on changes (DS-1315)
+
+`GET /Journeys/{id}/repeat` on a regular journey's day keeps to `maxChanges` in that
+regular journey's `planOptions`: neither `choice` nor `alternatives` has more changes. It
+had no effect. A journey, or a usual itinerary, with more changes raises the limit to its
+own; so does a usual itinerary for the weekday of the date asked for.
+
+It has a new field, `changeLimit`. Additive. It is the limit when a faster way than
+`choice` (or than the first of the `alternatives`, without a `choice`) was left out for
+it, else `null`, so with it `reason: "best"` means the quickest way with at most that many
+changes. With `no_service` and no `alternatives`, every way that can still be caught has
+more changes: say that, not that there is no way there or that the original trains don't
+run. Those a journey is shared with get it too, as they do `via`.
+
+It also has `search`, additive too: the `origin` and `destination` it planned between, as
+`GET /Trips/plan` takes them, and the regular journey's `planOptions` without `maxChanges`
+and `transit`. With them a client can plan the same route without the limit. Only the
+journey's owner in the web app gets `planOptions`: it is `null` for those the journey is
+shared with and for connected apps. `search` is `null` when `unsupported`.
+
 ## 2026-12-30: a regular journey's limit on changes (DS-1306)
 
 `maxChanges` in a regular journey's `planOptions` is now a limit on the plan of each

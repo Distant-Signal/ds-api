@@ -25,8 +25,12 @@ const DAY2: &str = "2099-08-05";
 const DIRECT_ONLY: &str = "2099-08-06";
 /// TA0001 renamed TA9001 and three minutes later.
 const RENAMED: &str = "2099-08-07";
+/// [`RENAMED`]'s trains and a slow direct one.
+const SLOW_DIRECT: &str = "2099-08-08";
+/// Two changes by way of ZTB, and the direct train a little before them.
+const LONG_WAY: &str = "2099-08-09";
 /// No timetable.
-const UNPUBLISHED: &str = "2099-08-08";
+const UNPUBLISHED: &str = "2099-08-10";
 
 type Train = (
     &'static str,
@@ -65,6 +69,7 @@ async fn cleanup(pool: &PgPool) -> FixtureCleanup {
     let mut statements = vec![format!("DELETE FROM groups WHERE id = '{GROUP}'")];
     for user in [USER, VIEWER, OTHER] {
         statements.extend([
+            format!("DELETE FROM unlisted_links WHERE created_by = '{user}'"),
             format!("DELETE FROM journeys WHERE user_id = '{user}'"),
             format!("DELETE FROM journey_templates WHERE user_id = '{user}'"),
             format!("DELETE FROM train_subscriptions WHERE user_id = '{user}'"),
@@ -83,7 +88,15 @@ async fn cleanup(pool: &PgPool) -> FixtureCleanup {
         format!("DELETE FROM transit_rail_links WHERE network = '{NETWORK}'"),
         format!("DELETE FROM ingest_freshness WHERE source = 'transit-{NETWORK}-timetable'"),
     ]);
-    for date in [DAY1, DAY2, DIRECT_ONLY, RENAMED, UNPUBLISHED] {
+    for date in [
+        DAY1,
+        DAY2,
+        DIRECT_ONLY,
+        RENAMED,
+        SLOW_DIRECT,
+        LONG_WAY,
+        UNPUBLISHED,
+    ] {
         statements.extend([
             format!("DELETE FROM trains WHERE service_date = '{date}'"),
             format!("DELETE FROM schedule_calling_points_full WHERE service_date = '{date}'"),
@@ -158,6 +171,16 @@ async fn seed_timetables(pool: &PgPool) {
         .chain(USUAL[1..].iter().copied())
         .collect();
     seed_trains(pool, RENAMED, &renamed).await;
+    seed_trains(pool, SLOW_DIRECT, &renamed).await;
+    let slow = ("TD0002", "TRPTSA", "TRPTSC", "07:55", "09:10", "SE");
+    seed_trains(pool, SLOW_DIRECT, &[slow]).await;
+    let long_way = [
+        DIRECT,
+        ("TV0001", "TRPTSA", "ZZTEST", "07:56", "08:05", "SW"),
+        ("TV0002", "ZZTEST", "TRPTSB", "08:20", "08:30", "SW"),
+        ("TV0003", "TRPTSB", "TRPTSC", "08:45", "09:05", "SN"),
+    ];
+    seed_trains(pool, LONG_WAY, &long_way).await;
 }
 
 async fn seed_user(pool: &PgPool, user: &str) -> String {
@@ -2009,4 +2032,281 @@ async fn a_rare_daytime_train_is_still_the_answer() {
         "{body}"
     );
     assert_eq!(uids(&body["alternatives"][0]), ["TD0003"], "{body}");
+}
+
+/// Makes `journey` a day of a regular journey with `options` and `usual`.
+async fn regular_day(pool: &PgPool, journey: i64, options: &Value, usual: Option<&Value>) {
+    sqlx::query(
+        "WITH template AS (INSERT INTO journey_templates \
+                               (user_id, origin_crs, destination_crs, target_kind, target_time, \
+                                plan_options, usual_itinerary) \
+                           VALUES ($1, 'ZTA', 'ZTC', 'depart_after', '07:50', $2, $3) \
+                           RETURNING id) \
+         UPDATE journeys SET source_template_id = (SELECT id FROM template) WHERE id = $4",
+    )
+    .bind(USER)
+    .bind(options)
+    .bind(usual)
+    .bind(journey)
+    .execute(pool)
+    .await
+    .expect("a regular journey's day");
+}
+
+/// A direct journey repeats within its regular journey's limit on changes, on
+/// a day with a faster way that has one, and says when the limit left ways
+/// out. A usual itinerary with more changes raises it.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_regular_journeys_limit_on_changes_is_kept() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let one = json!({"legs": [
+        {"kind": "train", "trainUid": "TD0001", "atocCode": "GW", "originCrs": "ZTA",
+         "destinationCrs": "ZTC", "departs": "07:52"}
+    ]});
+    let two = json!({"legs": [
+        {"kind": "train", "trainUid": "TA0001", "atocCode": "SW", "originCrs": "ZTA",
+         "destinationCrs": "ZTB", "departs": "07:50"},
+        {"kind": "train", "trainUid": "TB0001", "atocCode": "SN", "originCrs": "ZTB",
+         "destinationCrs": "ZTC", "departs": "08:30"}
+    ]});
+    let faster = ["TA9001", "TB0001"].as_slice();
+    // The limit, the day, its choice and the limit it names.
+    for (limit, usual, date, chosen, named) in [
+        (Value::Null, &one, SLOW_DIRECT, faster, Value::Null),
+        (json!(1), &one, SLOW_DIRECT, faster, Value::Null),
+        (json!(0), &one, SLOW_DIRECT, ["TD0002"].as_slice(), json!(0)),
+        (json!(0), &one, RENAMED, [].as_slice(), json!(0)),
+        (json!(0), &two, RENAMED, faster, Value::Null),
+        // A later train has a change; the one shown is the fastest.
+        (json!(0), &one, DAY2, ["TD0001"].as_slice(), Value::Null),
+    ] {
+        for transit in ["false", "true"] {
+            let case = format!(
+                "{limit}, {}, {date}, {transit}",
+                usual["legs"][0]["trainUid"]
+            );
+            let journey = save(
+                &router,
+                &token,
+                json!([{"trainUid": "TD0001", "serviceDate": DAY1, "originCrs": "ZTA",
+                        "destinationCrs": "ZTC"}]),
+            )
+            .await;
+            let options = json!({"maxChanges": limit, "transit": transit});
+            regular_day(&pool, journey, &options, Some(usual)).await;
+
+            for basis in ["booked", "current"] {
+                let query = format!("date={date}&basis={basis}");
+                let (status, body) = repeat(&router, &token, journey, &query).await;
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                let alternatives = body["alternatives"].as_array().unwrap();
+                if chosen.is_empty() {
+                    assert_eq!(body["status"], "no_service", "{case}: {body}");
+                    assert!(alternatives.is_empty(), "{case}: {body}");
+                    assert_eq!(body["changeLimit"], named, "{case}: {body}");
+                    continue;
+                }
+                assert_eq!(body["status"], "planned", "{case}: {body}");
+                assert_eq!(uids(&body["choice"]), chosen, "{case}: {body}");
+                assert_eq!(body["changeLimit"], named, "{case}: {body}");
+                if named == 0 {
+                    assert!(
+                        alternatives.iter().all(|option| option["changeCount"] == 0),
+                        "{case}: {body}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A journey with more changes than the limit repeats as it was, a tram among
+/// its rides or not.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_journeys_own_changes_are_within_its_limit() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    seed_trams(&pool, false).await;
+    let _switch = crate::data::transit_planning::set_switch_for_tests(&[NETWORK]);
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    for (journey, chosen) in [
+        (
+            save_journey(&router, &token).await,
+            ["TA0001", "TB0001"].as_slice(),
+        ),
+        (
+            save_tram_first(&router, &token).await,
+            ["TT0001"].as_slice(),
+        ),
+    ] {
+        regular_day(&pool, journey, &json!({"maxChanges": 0}), None).await;
+        let (_, body) = repeat(&router, &token, journey, &format!("date={DAY2}")).await;
+        assert_eq!(body["reason"], "usual", "{body}");
+        assert_eq!(uids(&body["choice"]), chosen, "{body}");
+        assert_eq!(body["changeLimit"], Value::Null, "{body}");
+    }
+}
+
+/// Nothing by way of the usual change is within the limit, but the direct train
+/// is, and is the fastest: the limit isn't named. From after it, no way there
+/// is within the limit.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_limit_that_left_out_nothing_faster_is_not_named() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_journey(&router, &token).await;
+    regular_day(&pool, journey, &json!({"maxChanges": 1}), None).await;
+
+    let (_, body) = repeat(&router, &token, journey, &format!("date={LONG_WAY}")).await;
+    assert_eq!(body["status"], "planned", "{body}");
+    assert_eq!(body["via"], json!([]), "{body}");
+    assert_eq!(uids(&body["choice"]), ["TD0001"], "{body}");
+    assert_eq!(body["changeLimit"], Value::Null, "{body}");
+
+    let later = format!("date={LONG_WAY}&time=07:58");
+    let (_, body) = repeat(&router, &token, journey, &later).await;
+    assert_eq!(body["status"], "no_service", "{body}");
+    assert_eq!(body["alternatives"], json!([]), "{body}");
+    assert_eq!(body["changeLimit"], 1, "{body}");
+}
+
+/// A weekday's own usual itinerary raises the limit on that weekday, as it does
+/// for the plan sweep, and on no other.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_weekdays_own_usual_itinerary_raises_the_limit() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save(
+        &router,
+        &token,
+        json!([{"trainUid": "TD0001", "serviceDate": DAY1, "originCrs": "ZTA",
+                "destinationCrs": "ZTC"}]),
+    )
+    .await;
+    regular_day(&pool, journey, &json!({"maxChanges": 0}), None).await;
+    let two = json!({"legs": [
+        {"kind": "train", "trainUid": "TA0001", "atocCode": "SW", "originCrs": "ZTA",
+         "destinationCrs": "ZTB", "departs": "07:50"},
+        {"kind": "train", "trainUid": "TB0001", "atocCode": "SN", "originCrs": "ZTB",
+         "destinationCrs": "ZTC", "departs": "08:30"}
+    ]});
+    sqlx::query(
+        "INSERT INTO journey_template_day_overrides \
+             (template_id, weekday, target_kind, target_time, target_day_offset, usual_itinerary) \
+         SELECT source_template_id, EXTRACT(ISODOW FROM $2::date)::smallint, 'depart_after', \
+                '07:50', 0, $3 \
+         FROM journeys WHERE id = $1",
+    )
+    .bind(journey)
+    .bind(day(RENAMED))
+    .bind(&two)
+    .execute(&pool)
+    .await
+    .expect("a weekday's own");
+
+    let (_, body) = repeat(&router, &token, journey, &format!("date={RENAMED}")).await;
+    assert_eq!(uids(&body["choice"]), ["TA9001", "TB0001"], "{body}");
+    assert_eq!(body["changeLimit"], Value::Null, "{body}");
+
+    let (_, body) = repeat(&router, &token, journey, &format!("date={SLOW_DIRECT}")).await;
+    assert_eq!(uids(&body["choice"]), ["TD0002"], "{body}");
+    assert_eq!(body["changeLimit"], 0, "{body}");
+}
+
+/// Late in the day the direct train has left: the limit is why there is nothing
+/// to show, as a later way has a change.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_train_that_has_left_does_not_hide_the_limit() {
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let router = router(pool.clone());
+    let direct = json!([{"trainUid": "TD0001", "serviceDate": DAY1, "originCrs": "ZTA",
+                         "destinationCrs": "ZTC"}]);
+    let journey = {
+        let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+        save(&router, &token, direct).await
+    };
+    regular_day(&pool, journey, &json!({"maxChanges": 0}), None).await;
+
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY2), 7, 55));
+    let (_, body) = repeat(&router, &token, journey, &format!("date={DAY2}&time=07:50")).await;
+    assert_eq!(body["status"], "no_service", "{body}");
+    assert_eq!(body["alternatives"], json!([]), "{body}");
+    assert_eq!(body["changeLimit"], 0, "{body}");
+}
+
+/// What was searched: the booked ends, and the regular journey's options for
+/// its owner's own session only, not for a group member, a follower of a share
+/// link or the owner's connected app.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn the_answer_says_what_was_searched() {
+    use crate::data::journey_follows::{FollowThrough, follow_journey};
+    use crate::routes::delegated_db_tests::{Auth, grant, harness, send, token as bearer_token};
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    let viewer = seed_user(&pool, VIEWER).await;
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let journey = save_journey(&router, &token).await;
+    let query = format!("date={DAY2}");
+
+    let (_, body) = repeat(&router, &token, journey, &query).await;
+    assert_eq!(
+        body["search"],
+        json!({"origin": "ZTA", "destination": "ZTC", "planOptions": null}),
+        "{body}"
+    );
+
+    let options = json!({"maxChanges": 1, "transit": "false", "avoidOperator": "GW"});
+    regular_day(&pool, journey, &options, None).await;
+    share(&pool, journey).await;
+    // The last train is gone from the journey as it is now.
+    exec(
+        &pool,
+        &format!(
+            "DELETE FROM journey_legs WHERE journey_id = {journey} AND destination_crs = 'ZTC'"
+        ),
+    )
+    .await;
+    let (_, body) = repeat(&router, &token, journey, &query).await;
+    assert_eq!(
+        body["search"],
+        json!({"origin": "ZTA", "destination": "ZTC", "planOptions": {"avoidOperator": "GW"}}),
+        "{body}"
+    );
+
+    let ends = json!({"origin": "ZTA", "destination": "ZTC", "planOptions": null});
+    let follower = seed_user(&pool, OTHER).await;
+    let id = journey.to_string();
+    let link = crate::data::unlisted_links::rotate_link(&pool, "journey", &id, USER, None)
+        .await
+        .expect("a share link");
+    follow_journey(&pool, OTHER, journey, FollowThrough::Link(&link.token))
+        .await
+        .expect("followed");
+    for other in [viewer, follower] {
+        let (status, body) = repeat(&router, &other, journey, &query).await;
+        assert_eq!((status, &body["search"]), (StatusCode::OK, &ends), "{body}");
+    }
+    let h = harness(pool.clone()).await;
+    grant(&h, &token, &["journeys:read"]).await;
+    let bearer = bearer_token(&h, USER, "journeys:read", 0);
+    let uri = format!("/Journeys/{journey}/repeat?{query}");
+    let reply = send(&h, "GET", &uri, &Auth::Bearer(&bearer), None, &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json()["search"], ends, "{}", reply.text);
 }

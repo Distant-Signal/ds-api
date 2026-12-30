@@ -155,7 +155,8 @@ async fn a_journey_starting_with_a_transfer_leaves_in_time_for_its_train() {
     )
     .await
     .expect("planned")
-    .expect("a timetable");
+    .expect("a timetable")
+    .itineraries;
     let left: Vec<u32> = found.iter().map(|i| i.departure_min).collect();
     assert_eq!(left, [7 * 60 + 45, 8 * 60 + 45], "{found:?}");
 
@@ -263,7 +264,8 @@ async fn a_series_steps_past_a_walk_to_the_train_that_beats_it() {
     )
     .await
     .expect("planned")
-    .expect("a timetable");
+    .expect("a timetable")
+    .itineraries;
     let left: Vec<u32> = found.iter().map(|i| i.departure_min).collect();
     assert_eq!(left, [7 * 60, 7 * 60 + 20], "{found:?}");
 

@@ -174,6 +174,15 @@ async fn post_accept(
 /// (arrive by) the one it found.
 pub const SEARCHES: usize = 6;
 
+/// What [`best_ways`], [`departures`] or [`transit_departures`] found.
+#[derive(Default)]
+pub(crate) struct Ways {
+    pub itineraries: Vec<PlannedItinerary>,
+    /// The fastest ways there with more changes than the `change_limit`. Once
+    /// there is one, the later searches have the limit and add no more.
+    pub left_out: Vec<PlannedItinerary>,
+}
+
 /// The ways there `query` finds, best first, none with more changes than its
 /// `change_limit`. When the fastest has, `query` becomes an `options` search,
 /// which has that limit, and stays one. `None` when no timetable is published
@@ -182,14 +191,19 @@ pub(crate) async fn best_ways(
     app: &App,
     query: &mut ReplanQuery,
     slot: ReplanSlot,
-) -> Result<Option<Vec<PlannedItinerary>>, (StatusCode, String)> {
-    let Some(mut found) = crate::routes::trips::plan_for_journey(app, query, slot).await? else {
+) -> Result<Option<Ways>, (StatusCode, String)> {
+    let Some(found) = crate::routes::trips::plan_for_journey(app, query, slot).await? else {
         return Ok(None);
     };
     let Some(limit) = query.change_limit else {
-        return Ok(Some(found));
+        return Ok(Some(Ways {
+            itineraries: found,
+            left_out: Vec::new(),
+        }));
     };
-    if query.results == "fastest" && found.iter().any(|way| way.change_count > limit) {
+    let (mut found, left_out): (Vec<_>, Vec<_>) =
+        found.into_iter().partition(|way| way.change_count <= limit);
+    if query.results == "fastest" && !left_out.is_empty() {
         query.results = "options";
         query.max_changes = limit;
         match crate::routes::trips::plan_for_journey(app, query, slot).await? {
@@ -207,7 +221,10 @@ pub(crate) async fn best_ways(
             (leaves_late, way.arrival_min)
         }
     });
-    Ok(Some(found))
+    Ok(Some(Ways {
+        itineraries: found,
+        left_out,
+    }))
 }
 
 /// The next [`SEARCHES`] ways there from `query`'s target, each a
@@ -220,15 +237,17 @@ pub(crate) async fn departures(
     app: &App,
     mut query: ReplanQuery,
     slot: ReplanSlot,
-) -> Result<Option<Vec<PlannedItinerary>>, (StatusCode, String)> {
+) -> Result<Option<Ways>, (StatusCode, String)> {
     let mut found: Vec<PlannedItinerary> = Vec::new();
+    let mut left_out = Vec::new();
     for _ in 0..SEARCHES {
-        let list = match best_ways(app, &mut query, slot).await? {
-            Some(list) => list,
+        let ways = match best_ways(app, &mut query, slot).await? {
+            Some(ways) => ways,
             None if found.is_empty() => return Ok(None),
             None => break,
         };
-        let Some(first) = list.into_iter().next() else {
+        left_out.extend(ways.left_out);
+        let Some(first) = ways.itineraries.into_iter().next() else {
             break;
         };
         // The minutes found already include the day offset. A minute
@@ -247,7 +266,29 @@ pub(crate) async fn departures(
             None => break,
         }
     }
-    Ok(Some(found))
+    Ok(Some(Ways {
+        itineraries: found,
+        left_out,
+    }))
+}
+
+/// What one search of `query` counts for in [`transit_departures`].
+fn cost(query: &ReplanQuery) -> usize {
+    1 + usize::from(query.next_date_searched().is_some())
+}
+
+/// [`best_ways`], adding the searches it made to `searches`.
+async fn counted_ways(
+    app: &App,
+    query: &mut ReplanQuery,
+    slot: ReplanSlot,
+    searches: &mut usize,
+) -> Result<Option<Ways>, (StatusCode, String)> {
+    let asked = query.results;
+    let found = best_ways(app, query, slot).await;
+    let times = 1 + usize::from(query.results != asked);
+    *searches += times * cost(query);
+    found
 }
 
 /// [`departures`] for a leave-after search that may ride the Tube, the DLR
@@ -262,22 +303,27 @@ pub(crate) async fn departures(
 /// counts only when it leaves no earlier than `query` asks.
 ///
 /// Still at most [`SEARCHES`] searches in all, one over two service dates
-/// (`ReplanQuery::across_midnight`) being two.
+/// (`ReplanQuery::across_midnight`) being two, except that the last may have to
+/// be made again within the limit on changes.
 pub(crate) async fn transit_departures(
     app: &App,
     mut query: ReplanQuery,
     near: Option<ReplanQuery>,
     slot: ReplanSlot,
-) -> Result<Option<Vec<PlannedItinerary>>, (StatusCode, String)> {
-    let cost = |query: &ReplanQuery| 1 + usize::from(query.next_date_searched().is_some());
+) -> Result<Option<Ways>, (StatusCode, String)> {
     let mut found: Vec<PlannedItinerary> = Vec::new();
+    let mut left_out = Vec::new();
     let mut searches = 0;
-    if let Some(near) = near {
-        searches += cost(&near);
-        match crate::routes::trips::plan_for_journey(app, &near, slot).await {
-            Ok(Some(list)) => found.extend(list.into_iter().next().filter(|usual| {
-                matches!(query.searched_time(), TimeBound::DepartAfter(from) if usual.departure_min >= from)
-            })),
+    if let Some(mut near) = near {
+        match counted_ways(app, &mut near, slot, &mut searches).await {
+            Ok(Some(ways)) => {
+                let in_time = |way: &PlannedItinerary| match query.searched_time() {
+                    TimeBound::DepartAfter(from) => way.departure_min >= from,
+                    TimeBound::ArriveBy(_) => false,
+                };
+                found.extend(ways.itineraries.into_iter().next().filter(in_time));
+                left_out.extend(ways.left_out.into_iter().filter(in_time));
+            }
             Ok(None) => return Ok(None),
             // A station the timetable no longer knows: only this search
             // needs it.
@@ -286,13 +332,13 @@ pub(crate) async fn transit_departures(
         }
     }
     while searches + cost(&query) <= SEARCHES {
-        searches += cost(&query);
-        let list = match crate::routes::trips::plan_for_journey(app, &query, slot).await? {
-            Some(list) => list,
+        let ways = match counted_ways(app, &mut query, slot, &mut searches).await? {
+            Some(ways) => ways,
             None if found.is_empty() => return Ok(None),
             None => break,
         };
-        let Some(mut latest) = list.into_iter().next() else {
+        left_out.extend(ways.left_out);
+        let Some(mut latest) = ways.itineraries.into_iter().next() else {
             break;
         };
         keep_latest(&mut found, latest.clone());
@@ -306,14 +352,14 @@ pub(crate) async fn transit_departures(
                 .is_some_and(PlannedLeg::is_transit)
             && !trains(&latest).is_empty()
         {
-            searches += cost(&query);
             let mut by_arrival = query.clone();
             by_arrival.time = TimeBound::ArriveBy(latest.arrival_min);
             by_arrival.day_offset = 0;
-            let later = crate::routes::trips::plan_for_journey(app, &by_arrival, slot)
+            let later = counted_ways(app, &mut by_arrival, slot, &mut searches)
                 .await?
-                .and_then(|list| list.into_iter().next());
-            if let Some(later) = later
+                .unwrap_or_default();
+            left_out.extend(later.left_out);
+            if let Some(later) = later.itineraries.into_iter().next()
                 && later.departure_min > latest.departure_min
             {
                 latest = later.clone();
@@ -326,7 +372,10 @@ pub(crate) async fn transit_departures(
             None => break,
         }
     }
-    Ok(Some(found))
+    Ok(Some(Ways {
+        itineraries: found,
+        left_out,
+    }))
 }
 
 /// The trains of `itinerary`, without its Tube, DLR and tram rides.

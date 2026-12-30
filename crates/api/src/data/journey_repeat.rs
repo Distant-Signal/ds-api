@@ -179,6 +179,9 @@ pub struct Shape {
     /// arrival (a train's booked times).
     pub first_departure: DateTime<Utc>,
     pub last_arrival: Option<DateTime<Utc>>,
+    /// Its changes between trains and timetabled rides, as the trip planner
+    /// counts them.
+    pub change_count: u32,
     /// Whether to plan with the Tube, DLR and tram timetables.
     pub transit: bool,
     /// How long after the first ride the first train left: 0 when that is
@@ -411,6 +414,7 @@ pub fn shape(legs: &[SourceLeg]) -> Result<Shape, Unsupported> {
         trailing,
         first_departure: first.departure,
         last_arrival: last.arrival,
+        change_count: u32::try_from(rides.len()).map_or(u32::MAX, |rides| rides - 1),
         transit,
         first_train_after: first_train - first.departure,
         usual: usual_itinerary(&trains, &ends, base_date),
@@ -605,6 +609,25 @@ impl Attempt {
             kept.alternatives.truncate(regular_plan::MAX_ALTERNATIVES);
         }
         kept
+    }
+}
+
+/// Whether a limit on changes is worth naming beside the answer: it left out
+/// (`left_out`) a way that arrives before `shown`, or as early and leaves later.
+/// With nothing shown, that it left out every way there: none is within it.
+///
+/// A way left out may leave a few minutes before the time asked for, as the
+/// search does. The searches after it have the limit, so it is the only sign
+/// of what they left out.
+pub fn limit_matters(
+    left_out: &[PlanOption],
+    shown: Option<&PlanOption>,
+    any_within: bool,
+) -> bool {
+    let rank = |way: &PlanOption| (way.arrival, std::cmp::Reverse(way.departure));
+    match shown {
+        Some(shown) => left_out.iter().any(|way| rank(way) < rank(shown)),
+        None => !any_within && !left_out.is_empty(),
     }
 }
 
@@ -1125,6 +1148,25 @@ mod tests {
             [] as [usize; 0]
         );
         assert!(pick(&usual(), date(), late, false, &options[..1]).is_some());
+    }
+
+    #[test]
+    fn the_limit_matters_for_a_faster_way_than_the_one_shown() {
+        let shown = one("W00001", "SW", (7, 50), (8, 30));
+        let faster = one("W00002", "SW", (7, 45), (8, 29));
+        let leaves_later = one("W00003", "SW", (7, 51), (8, 30));
+        let later = one("W00004", "SW", (8, 0), (8, 31));
+        let matters =
+            |way: &PlanOption| limit_matters(std::slice::from_ref(way), Some(&shown), true);
+        assert!(matters(&faster));
+        assert!(matters(&leaves_later));
+        assert!(!matters(&shown));
+        assert!(!matters(&later));
+        assert!(!limit_matters(&[], Some(&shown), true));
+        // With nothing to show, only when there is nothing within it either.
+        assert!(limit_matters(std::slice::from_ref(&faster), None, false));
+        assert!(!limit_matters(&[faster], None, true));
+        assert!(!limit_matters(&[], None, false));
     }
 
     #[test]
