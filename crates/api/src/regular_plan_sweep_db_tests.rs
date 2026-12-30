@@ -829,6 +829,7 @@ async fn a_move_under_way_is_kept_by_a_pause_and_by_a_pending_day() {
         target_day_offset: 0,
         plan_options: None,
         usual_itinerary: None,
+        template_itinerary: None,
         regular_plan_status: None,
         regular_planned_at: None,
         only_withdrawn: false,
@@ -1864,6 +1865,74 @@ async fn a_train_withdrawn_after_the_target_time_comes_off() {
     assert_eq!(plan["looseTickets"], serde_json::json!([]), "{plan}");
 }
 
+/// A plan keeps to the regular journey's limit on changes, also when a way with
+/// more is faster; with none that does, the day says that nothing was found. A
+/// usual itinerary with more changes is still planned.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_plan_keeps_to_the_limit_on_changes() {
+    let pool = connect().await;
+    let date = day(STP_DATE);
+    let one = serde_json::json!([
+        {"kind": "train", "trainUid": "RG9999", "atocCode": "GW", "originCrs": "ZPA",
+         "destinationCrs": "ZPB", "departs": "06:00"}
+    ]);
+    let two = serde_json::json!([
+        {"kind": "train", "trainUid": "RG9998", "atocCode": "GW", "originCrs": "ZPA",
+         "destinationCrs": "ZPX", "departs": "06:00"},
+        {"kind": "train", "trainUid": "RG9999", "atocCode": "GW", "originCrs": "ZPX",
+         "destinationCrs": "ZPB", "departs": "06:30"}
+    ]);
+    // Whether direct trains run, and the first train of the plan. RG7001 is the
+    // first of two.
+    for (kind, time, usual, limit, direct, chosen) in [
+        ("depart_after", "07:55", &one, 1, true, Some("RG7001")),
+        ("depart_after", "07:55", &one, 0, true, Some("RG0003")),
+        ("arrive_by", "08:36", &one, 1, true, Some("RG7001")),
+        ("arrive_by", "08:36", &one, 0, true, Some("RG0001")),
+        ("depart_after", "07:55", &one, 0, false, None),
+        ("depart_after", "07:55", &two, 0, false, Some("RG7001")),
+    ] {
+        let case = format!("{kind}, {limit}, {direct}, {}", usual[0]["trainUid"]);
+        let _cleanup = cleanup(&pool).await;
+        seed_timetable(&pool, STP_DATE).await;
+        seed_timetable(&pool, EVE_OF_STP).await;
+        seed_change(&pool, STP_DATE).await;
+        seed_user(&pool).await;
+        let (owner, _publishes) = publisher(&pool).await;
+        if !direct {
+            withdraw_every_direct_train(&owner).await;
+        }
+        let journey = occurrence_of(&pool, "manual", kind, time, usual.clone(), date).await;
+        exec(
+            &pool,
+            &format!(
+                "UPDATE journey_templates SET plan_options = '{{\"maxChanges\": {limit}}}' \
+                 WHERE user_id = '{USER}'"
+            ),
+        )
+        .await;
+        let swept = run_sweep(&app(&pool), &config(), evening_before(date))
+            .await
+            .expect("sweep");
+        let (_, plan) = plan_of(&pool, journey).await;
+        let Some(chosen) = chosen else {
+            assert_eq!(swept.no_service, 1, "{case}: {swept:?} {plan}");
+            assert_eq!(plan["noTrains"]["limited"], true, "{case}: {plan}");
+            continue;
+        };
+        assert_eq!(swept.suggested, 1, "{case}: {swept:?}");
+        assert_eq!(chosen_uid(&plan), chosen, "{case}: {plan}");
+        if limit == 0 && direct && kind == "depart_after" {
+            let alternatives = plan["alternatives"].as_array().expect("alternatives");
+            assert!(!alternatives.is_empty(), "{case}: {plan}");
+            for option in alternatives {
+                assert_eq!(option["changeCount"], 0, "{case}: {plan}");
+            }
+        }
+    }
+}
+
 /// Every train of [`TRAINS`] goes; one the other way still runs, so the day has
 /// a timetable.
 async fn withdraw_every_direct_train(owner: &PgPool) {
@@ -2005,6 +2074,70 @@ async fn seed_sleeper(pool: &PgPool, arrives: &str) {
         ),
     ] {
         exec(pool, &statement).await;
+    }
+}
+
+/// A sleeper with more changes than the regular journey's limit is no way
+/// there: the day says that there is no train, and that the search was limited.
+/// One within the limit is.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_sleeper_over_the_limit_on_changes_does_not_count() {
+    let pool = connect().await;
+    let date = day(STP_DATE);
+    for (limit, said) in [(0, true), (1, false)] {
+        let _cleanup = cleanup(&pool).await;
+        seed_timetable(&pool, STP_DATE).await;
+        seed_timetable(&pool, EVE_OF_STP).await;
+        seed_user(&pool).await;
+        let (owner, _publishes) = publisher(&pool).await;
+        seed_sleeper(&pool, "08:45").await;
+        // It ends at RGTSTX, for another train from there.
+        for statement in [
+            format!(
+                "UPDATE schedule_calling_points_full SET tiploc = 'RGTSTX', \
+                     booked_arrival = '08:05', public_arrival = '08:05' \
+                 WHERE service_date = '{EVE_OF_STP}' AND uid = 'RG8001' AND seq = 3"
+            ),
+            format!(
+                "UPDATE schedule_calling_points_full SET tiploc = 'RGTSTB' \
+                 WHERE service_date = '{EVE_OF_STP}' AND uid = 'RG8001' AND seq = 1"
+            ),
+            format!(
+                "INSERT INTO schedule_calling_points_full \
+                     (service_date, uid, seq, tiploc, kind, booked_departure, public_departure, \
+                      booked_arrival, public_arrival, day_offset, can_board, can_alight) VALUES \
+                 ('{EVE_OF_STP}', 'RG8002', 1, 'RGTSTX', 'origin', '08:20', '08:20', NULL, NULL, \
+                  1, TRUE, TRUE), \
+                 ('{EVE_OF_STP}', 'RG8002', 2, 'RGTSTB', 'terminate', NULL, NULL, '08:45', \
+                  '08:45', 1, TRUE, TRUE)"
+            ),
+            format!(
+                "INSERT INTO schedule_services (service_date, uid, mode, stp, operator_atoc) \
+                 VALUES ('{EVE_OF_STP}', 'RG8002', 'train', 'P', 'CS')"
+            ),
+        ] {
+            exec(&pool, &statement).await;
+        }
+        withdraw_every_direct_train(&owner).await;
+        let journey = occurrence(&pool, "auto", "arrive_by", "09:00", USUAL, date).await;
+        exec(
+            &pool,
+            &format!(
+                "UPDATE journey_templates SET plan_options = '{{\"maxChanges\": {limit}}}' \
+                 WHERE user_id = '{USER}'"
+            ),
+        )
+        .await;
+        let swept = run_sweep(&app(&pool), &config(), evening_before(date))
+            .await
+            .expect("sweep");
+        assert_eq!(swept.no_service, 1, "{limit}: {swept:?}");
+        let (_, plan) = plan_of(&pool, journey).await;
+        assert_eq!(plan["noTrains"].is_object(), said, "{limit}: {plan}");
+        if said {
+            assert_eq!(plan["noTrains"]["limited"], true, "{limit}: {plan}");
+        }
     }
 }
 

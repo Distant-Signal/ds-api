@@ -174,8 +174,44 @@ async fn post_accept(
 /// (arrive by) the one it found.
 pub const SEARCHES: usize = 6;
 
+/// The ways there `query` finds, best first, none with more changes than its
+/// `change_limit`. When the fastest has, `query` becomes an `options` search,
+/// which has that limit, and stays one. `None` when no timetable is published
+/// for the date.
+pub(crate) async fn best_ways(
+    app: &App,
+    query: &mut ReplanQuery,
+    slot: ReplanSlot,
+) -> Result<Option<Vec<PlannedItinerary>>, (StatusCode, String)> {
+    let Some(mut found) = crate::routes::trips::plan_for_journey(app, query, slot).await? else {
+        return Ok(None);
+    };
+    let Some(limit) = query.change_limit else {
+        return Ok(Some(found));
+    };
+    if query.results == "fastest" && found.iter().any(|way| way.change_count > limit) {
+        query.results = "options";
+        query.max_changes = limit;
+        match crate::routes::trips::plan_for_journey(app, query, slot).await? {
+            Some(list) => found = list,
+            None => return Ok(None),
+        }
+    }
+    found.retain(|way| way.change_count <= limit);
+    let by_arrival = matches!(query.time, TimeBound::DepartAfter(_));
+    found.sort_by_key(|way| {
+        let leaves_late = u32::MAX - way.departure_min;
+        if by_arrival {
+            (way.arrival_min, leaves_late)
+        } else {
+            (leaves_late, way.arrival_min)
+        }
+    });
+    Ok(Some(found))
+}
+
 /// The next [`SEARCHES`] ways there from `query`'s target, each a
-/// `fastest` search holding `slot` (the plan sweep's own, or a user's for
+/// `fastest` search ([`best_ways`]) holding `slot` (the plan sweep's own, or a user's for
 /// "Track this journey again"), in the order found (later departures for
 /// a leave-after target, earlier arrivals for an arrive-by one). `None`
 /// when no timetable is published for the date. A user's slot that is
@@ -187,7 +223,7 @@ pub(crate) async fn departures(
 ) -> Result<Option<Vec<PlannedItinerary>>, (StatusCode, String)> {
     let mut found: Vec<PlannedItinerary> = Vec::new();
     for _ in 0..SEARCHES {
-        let list = match crate::routes::trips::plan_for_journey(app, &query, slot).await? {
+        let list = match best_ways(app, &mut query, slot).await? {
             Some(list) => list,
             None if found.is_empty() => return Ok(None),
             None => break,

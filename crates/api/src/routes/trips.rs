@@ -4190,6 +4190,10 @@ pub(crate) struct ReplanQuery {
     /// Take delays and cancellations into account. Off, it is the timetable's
     /// answer.
     pub live: bool,
+    /// The most changes a way there may have, for
+    /// `regular_plan::departures`: `max_changes` is no limit to a `fastest`
+    /// search. Only the plan sweep asks.
+    pub change_limit: Option<u32>,
 }
 
 /// The minute on a service date's London clock (20:00) from which a
@@ -4232,10 +4236,12 @@ pub fn register_replan_metrics() {
 }
 
 impl ReplanQuery {
-    /// Whether it leaves out ways there by station or operator. A `fastest`
-    /// search has no limit on changes.
+    /// Whether it leaves out ways there by station, operator or changes.
     pub(crate) fn limited(&self) -> bool {
-        self.operator_rule.is_some() || !self.vias.is_empty() || !self.avoid.is_empty()
+        self.operator_rule.is_some()
+            || !self.vias.is_empty()
+            || !self.avoid.is_empty()
+            || self.change_limit.is_some()
     }
 
     /// This search, also over the next service date when its time is past
@@ -4347,6 +4353,7 @@ impl ReplanQuery {
             across_midnight: false,
             next_morning: false,
             live: true,
+            change_limit: None,
         }
     }
 
@@ -4475,6 +4482,7 @@ pub(crate) async fn regular_plan_query(
         across_midnight: false,
         next_morning: false,
         live: true,
+        change_limit: None,
     })
 }
 
