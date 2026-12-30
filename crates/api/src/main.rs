@@ -290,6 +290,8 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
         .env(data::trip_plan_shadow::SAMPLE_ENV, Some("0"))
         .env(data::trip_plan_shadow::CONCURRENCY_ENV, Some("1"))
         .env(data::trip_plan_shadow::TIMEOUT_MS_ENV, Some("3000"))
+        .env(data::trip_plan_trim::ENABLED_ENV, Some("false"))
+        .env(data::trip_plan_trim::CHECK_SAMPLE_ENV, Some("0"))
         .env(
             data::station_board::NO_BOOKED_PLATFORM_CRS_ENV,
             Some(&data::station_board::DEFAULT_NO_BOOKED_PLATFORM_CRS.join(",")),
@@ -661,6 +663,7 @@ async fn server_main() -> anyhow::Result<()> {
     data::trip_plan_slots::start();
     data::trip_plan_departures::start();
     data::trip_plan_compare::start();
+    data::trip_plan_trim::start();
 
     // L4 (2026-09-26 review): api-layer Origin check on every
     // session-cookie-bearing mutation, so the no-body routes described in
@@ -1624,6 +1627,29 @@ mod run_startup_tests {
             json["env"][super::data::trip_plan_shadow::TIMEOUT_MS_ENV]["default"],
             defaults.timeout.as_millis().to_string()
         );
+    }
+
+    /// Trimmed searches are listed, neither used nor checked (DS-1238).
+    #[test]
+    fn the_trimmed_search_settings_are_listed_off() {
+        let json = super::config_defaults().to_json();
+        for (env, name, default) in [
+            (
+                super::data::trip_plan_trim::ENABLED_ENV,
+                "TRIP_PLAN_TRIM_ENABLED",
+                "false",
+            ),
+            (
+                super::data::trip_plan_trim::CHECK_SAMPLE_ENV,
+                "TRIP_PLAN_TRIM_CHECK_SAMPLE",
+                "0",
+            ),
+        ] {
+            assert_eq!(env, name);
+            assert_eq!(json["env"][env]["default"], default);
+        }
+        assert!(!super::data::trip_plan_trim::enabled());
+        assert!(super::data::trip_plan_trim::check_sample() <= 0.0);
     }
 
     /// The Darwin turnaround switch is listed, off (DS-914).

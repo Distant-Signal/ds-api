@@ -23,8 +23,8 @@ use crate::data::station_groups::{self, StationChoice};
 use crate::data::trip_planning_itinerary::LEGACY_DEFAULT_MAX_CHANGES;
 use crate::data::{
     operator_groups, planner_operators, planner_snapshot, tfl_access, transit_planning,
-    trip_plan_compare, trip_plan_departures, trip_plan_live, trip_plan_slots, trip_planning,
-    trip_planning_itinerary, tube_link_walks,
+    trip_plan_compare, trip_plan_departures, trip_plan_live, trip_plan_slots, trip_plan_trim,
+    trip_planning, trip_planning_itinerary, tube_link_walks,
 };
 
 /// Hard cap on `?waypoints=`, enforced before any database read (2026-09-25
@@ -1361,6 +1361,7 @@ async fn plan_trip_request(
     let (first, second) = tokio::try_join!(first_plan, second_plan)?;
     drop(permit);
     let request = first.request.clone();
+    let first_overlay = first.overlay.clone();
     let mut resume_from = first.resume_from;
     let transit_skipped: Vec<(String, transit_planning::SkipReason)> = first
         .transit_skipped
@@ -1564,6 +1565,7 @@ async fn plan_trip_request(
         &request,
         inputs.shadow_comparable() && count.is_none() && !across_midnight,
     );
+    check_trimmed(&graph, &request, first_overlay);
     Ok(Json(body))
 }
 
@@ -2248,7 +2250,7 @@ async fn plan_on_date(
         (None, Some(transit_graph)) if inputs.transit => Some(transit_graph.interchange.clone()),
         (None, _) => None,
     };
-    let request = Arc::new(PlanRequest {
+    let mut request = PlanRequest {
         interchange,
         date,
         origin: inputs.origin.clone(),
@@ -2266,7 +2268,12 @@ async fn plan_on_date(
         max_changes: inputs.max_changes,
         prefer: inputs.prefer.clone(),
         departures: inputs.departures.clone(),
-    });
+        trimmed: false,
+    };
+    // Its re-plans too: the budget takes one to be as long as the first pass
+    // (`trip_plan_departures::Page::time_for_another`).
+    request.trimmed = trip_plan_trim::answers(trip_plan_trim::enabled(), request.trimmed_kind());
+    let request = Arc::new(request);
     // The live overlay: requested, switched on, and a service date with
     // trains running now. `Ok(now)` when it applies.
     let config = live_config();
@@ -3397,6 +3404,7 @@ fn combine_live(
     }
 }
 
+#[derive(Clone)]
 struct PlanRequest {
     /// The interchange data with a `TfL` stop end's access links
     /// (DS-135); `None` to plan on the graph's own.
@@ -3426,6 +3434,8 @@ struct PlanRequest {
     prefer: Option<Arc<trip_planning_itinerary::Prefer>>,
     /// `results=departures` ([`trip_plan_departures`]).
     departures: Option<Arc<trip_plan_departures::Page>>,
+    /// Whether its searches are trimmed ([`trip_plan_trim::answers`]).
+    trimmed: bool,
 }
 
 impl PlanRequest {
@@ -3447,31 +3457,58 @@ impl PlanRequest {
 }
 
 impl PlanRequest {
+    /// Which of the kinds with trimmed searches it is, if any.
+    fn trimmed_kind(&self) -> Option<trip_plan_trim::Kind> {
+        if self.departures.is_some() {
+            Some(trip_plan_trim::Kind::Departures)
+        } else if self.compare.is_some() {
+            Some(trip_plan_trim::Kind::Compare)
+        } else {
+            (self.results == "options").then_some(trip_plan_trim::Kind::Options)
+        }
+    }
+
+    /// What the check's log may say of it. `live`: whether it was planned with
+    /// live trains.
+    fn shape(&self, kind: trip_plan_trim::Kind, live: bool) -> trip_plan_trim::Shape {
+        trip_plan_trim::Shape {
+            kind,
+            arrive_by: matches!(self.time, trip_planning_itinerary::TimeBound::ArriveBy(_)),
+            live,
+            waypoints: !self.waypoints.is_empty(),
+            vias: !self.vias.is_empty(),
+            rules: self.restrictions.is_some(),
+        }
+    }
+
+    /// This request asked again once it is answered, in full: its own page and
+    /// options are cancelled by then.
+    fn for_check(&self) -> Self {
+        let (page, compare) = (self.departures.as_ref(), self.compare.as_ref());
+        Self {
+            departures: page.map(|page| Arc::new(page.for_check())),
+            compare: compare.map(|compare| Arc::new(compare.for_check())),
+            trimmed: false,
+            ..self.clone()
+        }
+    }
+
     /// This request planned on `interchange` instead.
     fn with_interchange(&self, interchange: Arc<schedule_query::InterchangeData>) -> PlanRequest {
         PlanRequest {
             interchange: Some(interchange),
-            date: self.date,
-            origin: self.origin.clone(),
-            destination: self.destination.clone(),
-            waypoints: self.waypoints.clone(),
-            waypoint_codes: self.waypoint_codes.clone(),
-            time: self.time,
-            avoid: self.avoid.clone(),
-            restrictions: self.restrictions.clone(),
-            vias: self.vias.clone(),
-            via_search: self.via_search.clone(),
-            results: self.results.clone(),
-            alternatives: self.alternatives,
-            compare: self.compare.clone(),
-            max_changes: self.max_changes,
-            prefer: self.prefer.clone(),
-            departures: self.departures.clone(),
+            ..self.clone()
         }
     }
 }
 
 type PlanPermit = Arc<trip_plan_slots::PlanSlot>;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether each planning pass asked for on this thread was trimmed.
+    static PASSES_TRIMMED: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 #[cfg(test)]
 thread_local! {
@@ -3528,6 +3565,8 @@ async fn run_plan(
     overlay: Option<Arc<trip_planner::ConnectionOverlay>>,
     permit: PlanPermit,
 ) -> Result<Result<Vec<trip_planning_itinerary::SegmentResult>, String>, (StatusCode, String)> {
+    #[cfg(test)]
+    PASSES_TRIMMED.with(|passes| passes.borrow_mut().push(request.trimmed));
     tokio::task::spawn_blocking(move || {
         // Held until the search itself finishes, not until this handler's
         // future does -- see bound 3 in `get_trip_plan`'s doc comment.
@@ -3556,9 +3595,14 @@ async fn run_plan(
             via_search: request.via_search.as_deref(),
             time: request.time,
         };
-        match &request.departures {
+        let plan = || match &request.departures {
             Some(page) => trip_plan_departures::plan_departures(&input, page),
             None => trip_planning_itinerary::plan_trip(&input),
+        };
+        if request.trimmed {
+            trip_planner::trim::trimmed(input.search.interchange, plan)
+        } else {
+            plan()
         }
     })
     .await
@@ -3572,6 +3616,110 @@ fn plan_task_failed(join_err: &tokio::task::JoinError) -> (StatusCode, String) {
         StatusCode::INTERNAL_SERVER_ERROR,
         "failed to plan trip".to_string(),
     )
+}
+
+/// For a sampled fraction of the requests trimmed searches change
+/// ([`trip_plan_trim`]), plans `request` in full and trimmed in the background
+/// and counts whether the two are the same. Called after the response body is
+/// built, and returns at once. With the sample at its default of 0 it does
+/// nothing.
+fn check_trimmed(
+    graph: &Arc<trip_planning::PlanningGraph>,
+    request: &PlanRequest,
+    overlay: Option<Arc<trip_planner::ConnectionOverlay>>,
+) {
+    use rand::Rng as _;
+
+    let mut rng = rand::thread_rng();
+    let sample = trip_plan_trim::check_sample();
+    if !crate::data::trip_plan_shadow::sampled(sample, rng.gen_range(0.0..1.0)) {
+        return;
+    }
+    let Some(kind) = request.trimmed_kind() else {
+        return;
+    };
+    let started = start_trimmed_check(
+        graph,
+        request,
+        overlay,
+        kind,
+        rng.gen_bool(0.5),
+        trip_plan_trim::gate(),
+        (trip_plan_slots::pool(), trip_plan_slots::total()),
+    );
+    match started {
+        // It runs on its own, and reports only through the metrics.
+        Ok(handle) => drop(handle),
+        Err(reason) => trip_plan_trim::record_skip(reason),
+    }
+}
+
+/// The check itself: starts it, or says why not. Nothing heavy runs here.
+///
+/// `gate`'s permit goes to every search's blocking closure, so it comes back
+/// when the last of them returns, even after the check timed out. Of `slots`,
+/// the planner's and how many there are, only the free count is read, as
+/// [`start_station_groups_shadow`] does. The task's result, recorded by then, is
+/// for the tests.
+fn start_trimmed_check(
+    graph: &Arc<trip_planning::PlanningGraph>,
+    request: &PlanRequest,
+    overlay: Option<Arc<trip_planner::ConnectionOverlay>>,
+    kind: trip_plan_trim::Kind,
+    trimmed_first: bool,
+    gate: &'static tokio::sync::Semaphore,
+    (slots, total): (&tokio::sync::Semaphore, usize),
+) -> Result<tokio::task::JoinHandle<trip_plan_trim::Outcome>, trip_plan_trim::SkipReason> {
+    if slots.available_permits() < crate::data::trip_plan_shadow::min_free_slots(total) {
+        return Err(trip_plan_trim::SkipReason::Load);
+    }
+    let gate = gate
+        .try_acquire()
+        .map_err(|_| trip_plan_trim::SkipReason::Busy)?;
+    let permit: PlanPermit = Arc::new(gate.into());
+    let shape = request.shape(kind, overlay.is_some());
+    let asked = request.for_check();
+    // At the time limit, no search but the one running is to go on.
+    let cancel = (
+        asked
+            .departures
+            .clone()
+            .map(trip_plan_departures::CancelOnDrop),
+        asked.compare.clone().map(trip_plan_compare::CancelOnDrop),
+    );
+    let trimmed = Arc::new(PlanRequest {
+        trimmed: true,
+        ..asked.clone()
+    });
+    let full = Arc::new(asked);
+    let graph = graph.clone();
+    Ok(tokio::spawn(async move {
+        let _cancel = cancel;
+        let plan = |request: Arc<PlanRequest>| {
+            let (graph, overlay, permit) = (graph.clone(), overlay.clone(), permit.clone());
+            async move {
+                let started = std::time::Instant::now();
+                let planned = run_plan(graph, request, overlay, permit).await;
+                let planned = planned.unwrap_or_else(|(_, message)| Err(message));
+                (planned, started.elapsed())
+            }
+        };
+        let both = async {
+            if trimmed_first {
+                let trimmed = plan(trimmed).await;
+                (plan(full).await, trimmed)
+            } else {
+                let full = plan(full).await;
+                (full, plan(trimmed).await)
+            }
+        };
+        let outcome = match tokio::time::timeout(trip_plan_trim::TIMEOUT, both).await {
+            Ok((full, trimmed)) => trip_plan_trim::compare(kind, full, trimmed),
+            Err(_) => trip_plan_trim::Outcome::Timeout,
+        };
+        trip_plan_trim::record(shape, outcome);
+        outcome
+    }))
 }
 
 /// `TRIP_PLAN_STATION_GROUPS=shadow` (DS-937, [`trip_plan_shadow`]): for a
@@ -10072,6 +10220,194 @@ mod db_tests {
     }
 }
 
+/// The background check of trimmed searches (DS-1238), on the same network.
+#[cfg(test)]
+mod trimmed_check_tests {
+    use super::*;
+    use crate::data::trip_plan_shadow::tests::{base, date, network};
+    use crate::data::trip_plan_trim::{Kind, Outcome, SkipReason};
+    use trip_planning_itinerary::TimeBound;
+
+    const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// EM1 is a minute too soon after the walk from EU0, so EM3 is later.
+    fn graph() -> Arc<trip_planning::PlanningGraph> {
+        let mut connections = network();
+        let mut later = connections.iter().find(|c| c.uid == "EM1").unwrap().clone();
+        later.uid = "EM3".into();
+        later.departure_min += 5;
+        later.arrival_min += 5;
+        connections.push(later);
+        connections.sort_by_key(|c| c.departure_min);
+        Arc::new(trip_planning::PlanningGraph {
+            connections,
+            interchange: base(),
+            passes: schedule_query::PassIndex::default(),
+            transit: None,
+            operators: planner_operators::OperatorTable::default(),
+            running: schedule_query::OperatorMask::default(),
+        })
+    }
+
+    /// Paris to Leicester, a change and a walk at St Pancras, as answered: its
+    /// page and options are cancelled.
+    fn request(kind: Option<Kind>, time: TimeBound) -> PlanRequest {
+        let page = trip_plan_departures::Page::new(
+            5,
+            SECOND,
+            trip_plan_departures::Asked {
+                date: date(),
+                time,
+                minutes: 240,
+                waits_hold: None,
+                two_dates: false,
+            },
+        );
+        let page = Arc::new(page);
+        let compare = Arc::new(trip_plan_compare::Compare::new(5, SECOND, None));
+        drop(trip_plan_departures::CancelOnDrop(page.clone()));
+        drop(trip_plan_compare::CancelOnDrop(compare.clone()));
+        PlanRequest {
+            interchange: None,
+            date: date(),
+            origin: "PAR".to_string(),
+            destination: "LEI".to_string(),
+            waypoints: Vec::new(),
+            waypoint_codes: None,
+            time,
+            avoid: trip_planning_itinerary::AvoidLists::default(),
+            restrictions: None,
+            vias: Vec::new(),
+            via_search: None,
+            results: match kind {
+                None => "fastest",
+                Some(Kind::Departures) => "departures",
+                Some(_) => "options",
+            }
+            .to_string(),
+            alternatives: true,
+            compare: (kind == Some(Kind::Compare)).then_some(compare),
+            max_changes: 4,
+            prefer: None,
+            departures: (kind == Some(Kind::Departures)).then_some(page),
+            trimmed: false,
+        }
+    }
+
+    fn semaphore(permits: usize) -> &'static tokio::sync::Semaphore {
+        Box::leak(Box::new(tokio::sync::Semaphore::new(permits)))
+    }
+
+    fn start(
+        request: &PlanRequest,
+        gate: &'static tokio::sync::Semaphore,
+        free_slots: usize,
+    ) -> Result<tokio::task::JoinHandle<Outcome>, SkipReason> {
+        let kind = request.trimmed_kind().unwrap();
+        let slots = (semaphore(free_slots), 4);
+        start_trimmed_check(&graph(), request, None, kind, true, gate, slots)
+    }
+
+    async fn planned(request: PlanRequest) -> Vec<trip_planning_itinerary::SegmentResult> {
+        let permit: PlanPermit = Arc::new(semaphore(1).try_acquire().unwrap().into());
+        let request = Arc::new(request);
+        let planned = run_plan(graph(), request, None, permit).await;
+        planned.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_request_is_planned_the_same_trimmed() {
+        for time in [TimeBound::DepartAfter(470), TimeBound::ArriveBy(700)] {
+            for kind in Kind::ALL {
+                let request = request(Some(kind), time);
+                assert_eq!(request.trimmed_kind(), Some(kind));
+                let checked = start(&request, semaphore(1), 4).unwrap();
+                assert_eq!(checked.await.unwrap(), Outcome::Same, "{kind:?} {time:?}");
+
+                // What it checked is a real plan, found trimmed too.
+                let asked = PlanRequest {
+                    trimmed: true,
+                    ..request.for_check()
+                };
+                let planned = planned(asked).await;
+                assert_eq!(
+                    planned[0].itineraries[0].arrival_min, 625,
+                    "{kind:?} {time:?}"
+                );
+            }
+        }
+        let fastest = request(None, TimeBound::DepartAfter(470));
+        assert_eq!(fastest.trimmed_kind(), None);
+    }
+
+    #[tokio::test]
+    async fn a_plan_that_differs_or_fails_is_seen() {
+        let options = |from| request(Some(Kind::Options), TimeBound::DepartAfter(from));
+        let (one, none) = (planned(options(470)).await, planned(options(900)).await);
+        let compare = |full, trimmed| {
+            trip_plan_trim::compare(Kind::Options, (full, SECOND), (trimmed, SECOND))
+        };
+        assert_eq!(compare(Ok(one.clone()), Ok(one.clone())), Outcome::Same);
+        assert_eq!(compare(Ok(one), Ok(none)), Outcome::Different);
+
+        let unknown = PlanRequest {
+            origin: "ZZZ".to_string(),
+            ..options(470)
+        };
+        let checked = start(&unknown, semaphore(1), 4).unwrap();
+        assert_eq!(checked.await.unwrap(), Outcome::Error);
+    }
+
+    /// Only its shape is ever logged.
+    #[test]
+    fn a_request_s_shape_says_what_rules_it_has() {
+        let plain = request(Some(Kind::Departures), TimeBound::DepartAfter(470));
+        let shape = trip_plan_trim::Shape {
+            kind: Kind::Departures,
+            arrive_by: false,
+            live: false,
+            waypoints: false,
+            vias: false,
+            rules: false,
+        };
+        assert_eq!(plain.shape(Kind::Departures, false), shape);
+        let ruled = PlanRequest {
+            time: TimeBound::ArriveBy(700),
+            waypoints: vec!["STP".to_string()],
+            vias: vec!["BDM".to_string()],
+            restrictions: Some(Arc::default()),
+            ..plain
+        };
+        let all = trip_plan_trim::Shape {
+            arrive_by: true,
+            live: true,
+            waypoints: true,
+            vias: true,
+            rules: true,
+            ..shape
+        };
+        assert_eq!(ruled.shape(Kind::Departures, true), all);
+    }
+
+    /// It starts with nothing done, one at a time, and only while the planner
+    /// has its slots to itself.
+    #[tokio::test]
+    async fn a_check_waits_its_turn() {
+        let request = request(Some(Kind::Departures), TimeBound::DepartAfter(470));
+        let gate = semaphore(1);
+        assert_eq!(start(&request, gate, 2).err(), Some(SkipReason::Load));
+        let running = start(&request, gate, 3).unwrap();
+        assert!(!running.is_finished());
+        assert_eq!(start(&request, gate, 4).err(), Some(SkipReason::Busy));
+        assert_eq!(running.await.unwrap(), Outcome::Same);
+        // Back once the last search has returned.
+        drop(gate.acquire().await.unwrap());
+        // Off by default: with no sample, none starts.
+        check_trimmed(&graph(), &request, None);
+        assert_eq!(trip_plan_trim::gate().available_permits(), 1);
+    }
+}
+
 /// `TRIP_PLAN_STATION_GROUPS=shadow` (DS-937): the background comparison on
 /// the St Pancras, Paddington and Reading network of
 /// `data::trip_plan_shadow`'s tests.
@@ -10111,6 +10447,7 @@ mod station_groups_shadow_tests {
             max_changes: 4,
             prefer: None,
             departures: None,
+            trimmed: false,
         })
     }
 

@@ -223,6 +223,53 @@ impl Limit {
     }
 }
 
+/// How far one search of [`departures`] has to look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Within {
+    /// It may leave out journeys with a train that leaves at or after this
+    /// (arrive-by: before it).
+    pub limit: Option<u32>,
+    /// None that arrives after this (arrive-by: leaves before it) is wanted: a
+    /// journey known already, or sure to be found, is as good with no more
+    /// changes. For [`crate::trim::worst`].
+    pub worst: Option<u32>,
+}
+
+impl Within {
+    /// For the search at `at`. `fewest` is the fewest changes any journey from
+    /// there on has, if known, and `direct` when each direct train leaves and
+    /// arrives.
+    fn new(
+        direction: Direction,
+        at: u32,
+        limit: Option<Limit>,
+        fewest: Option<u32>,
+        direct: &[(u32, u32)],
+    ) -> Self {
+        let edge = limit.map(|limit| limit.at);
+        // The search finds one with that few changes by the limit, or is run
+        // again without it.
+        let sure = limit
+            .filter(|limit| fewest == Some(limit.changes))
+            .map(|limit| limit.at);
+        let worst = sure.or_else(|| match direction {
+            Direction::DepartAfter => direct
+                .iter()
+                .filter(|(leaves, _)| *leaves >= at && edge.is_none_or(|edge| *leaves < edge))
+                .map(|(_, arrives)| *arrives)
+                .min(),
+            Direction::ArriveBy => direct
+                .iter()
+                .filter(|(leaves, arrives)| {
+                    *arrives <= at && edge.is_none_or(|edge| *leaves >= edge)
+                })
+                .map(|(leaves, _)| *leaves)
+                .max(),
+        });
+        Self { limit: edge, worst }
+    }
+}
+
 /// [`departures`]' answer.
 #[derive(Debug, Clone)]
 pub struct Departures<J> {
@@ -244,10 +291,9 @@ pub struct Departures<J> {
 }
 
 /// See the module doc. `direct` is every direct train from the bound on
-/// (arrive-by: up to it). `search(t, limit)` is the Pareto search at `t`; an
-/// empty answer means nothing leaves (arrives) from there on. With a `limit`
-/// it may leave out journeys with a train that leaves at or after it
-/// (arrive-by: before it). `beats_walk(t, slack)` is where to search next past
+/// (arrive-by: up to it). `search(t, within)` is the Pareto search at `t`; an
+/// empty answer means nothing leaves (arrives) from there on. It may leave out
+/// what `within` says. `beats_walk(t, slack)` is where to search next past
 /// a walk found at `t`, `None` when no train can beat it from there on, were
 /// it `slack` minutes longer ([`crate::BeatsWalk::next`], or [`walk_step`] when
 /// that isn't known).
@@ -258,10 +304,17 @@ pub struct Departures<J> {
 pub fn departures<J: Clone, E>(
     options: &DeparturesOptions,
     direct: Vec<Candidate<J>>,
-    mut search: impl FnMut(u32, Option<u32>) -> Result<Vec<Candidate<J>>, E>,
+    mut search: impl FnMut(u32, Within) -> Result<Vec<Candidate<J>>, E>,
     mut beats_walk: impl FnMut(u32, u32) -> Option<u32>,
 ) -> Result<Departures<J>, E> {
     let direction = options.direction;
+    let straight: Vec<(u32, u32)> = direct
+        .iter()
+        .filter_map(|c| Some((c.start?, c.arrival)))
+        .collect();
+    // Of any journey from the last search without a limit on: none later has
+    // fewer, as that search would have found it.
+    let mut fewest: Option<u32> = None;
     let mut pool = direct;
     let mut bound = options.bound;
     let mut limit: Option<Limit> = None;
@@ -271,11 +324,16 @@ pub fn departures<J: Clone, E>(
     let mut at_limit = false;
     // The first minute not passed yet, `None` past the last journey.
     let (journeys, next, cut_short) = loop {
-        let mut found = search(bound, limit.map(|limit| limit.at))?;
+        let within = |limit| Within::new(direction, bound, limit, fewest, &straight);
+        let mut found = search(bound, within(limit))?;
         searches += 1;
-        if limit.is_some_and(|limit| !limit.holds(direction, &found)) {
-            found = search(bound, None)?;
+        let again = limit.is_some_and(|limit| !limit.holds(direction, &found));
+        if again {
+            found = search(bound, within(None))?;
             searches += 1;
+        }
+        if again || limit.is_none() {
+            fewest = found.iter().map(|c| c.changes).min();
         }
         let mut next = step(direction, bound, &found, |at| beats_walk(at, 0));
         let walked = found.iter().any(|c| c.start.is_none());
@@ -925,9 +983,9 @@ mod tests {
     fn over(
         day: &[Candidate<String>],
         direction: Direction,
-    ) -> impl FnMut(u32, Option<u32>) -> Result<Vec<Candidate<String>>, String> {
+    ) -> impl FnMut(u32, Within) -> Result<Vec<Candidate<String>>, String> {
         let day = day.to_vec();
-        move |t, limit| {
+        move |t, Within { limit, .. }| {
             let mut out: Vec<Candidate<String>> = Vec::new();
             for changes in 0..6 {
                 let runs = day.iter().filter(|c| {
@@ -962,7 +1020,7 @@ mod tests {
     fn departures(
         options: &DeparturesOptions,
         direct: Vec<Candidate<String>>,
-        search: impl FnMut(u32, Option<u32>) -> Result<Vec<Candidate<String>>, String>,
+        search: impl FnMut(u32, Within) -> Result<Vec<Candidate<String>>, String>,
     ) -> Result<Departures<String>, String> {
         let direction = options.direction;
         super::departures(options, direct, search, |at, _| walk_step(direction, at))
@@ -1096,10 +1154,10 @@ mod tests {
         direction: Direction,
         takes: u32,
         runs: impl Fn(u32) -> bool,
-    ) -> impl FnMut(u32, Option<u32>) -> Result<Vec<Candidate<String>>, String> {
+    ) -> impl FnMut(u32, Within) -> Result<Vec<Candidate<String>>, String> {
         let mut trains = over(day, direction);
-        move |t, limit| {
-            let mut found = trains(t, limit)?;
+        move |t, within| {
+            let mut found = trains(t, within)?;
             let from = match direction {
                 Direction::DepartAfter => Some(t),
                 Direction::ArriveBy => t.checked_sub(takes),

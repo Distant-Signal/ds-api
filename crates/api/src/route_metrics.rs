@@ -124,7 +124,10 @@ fn recorder_builder() -> anyhow::Result<PrometheusBuilder> {
     for (name, buckets) in ds_runtime::metrics::SHARED_BUCKETS {
         builder = builder.set_buckets_for_metric(Matcher::Full((*name).to_owned()), buckets)?;
     }
-    for (name, buckets) in crate::data::trip_plan_departures::HISTOGRAMS {
+    for (name, buckets) in crate::data::trip_plan_departures::HISTOGRAMS
+        .into_iter()
+        .chain(crate::data::trip_plan_trim::HISTOGRAMS)
+    {
         let name = ds_runtime::metrics::metric_name(name);
         builder = builder.set_buckets_for_metric(Matcher::Full(name.clone()), buckets)?;
     }

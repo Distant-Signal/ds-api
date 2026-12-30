@@ -1074,6 +1074,7 @@ fn pareto(
 ) -> Vec<StagedJourney> {
     let mut rounds: Vec<(Labels, Vec<Boarding>)> =
         vec![(forward.initial_labels(options.from_tiplocs), Vec::new())];
+    let mut trim = crate::trim::LeaveAfter::new(options.interchange, forward.restrictions, true);
     for round in 1..=max_rounds as usize {
         let previous = &rounds[round - 1].0;
         let mut current = previous.clone();
@@ -1082,15 +1083,30 @@ fn pareto(
         // Target pruning, as `raptor::raptor_search_restricted` does: only
         // an arrival strictly before the best so far adds to the set.
         let cutoff = previous.best.as_ref().map_or(u32::MAX, |(time, _)| *time);
-        forward.sweep(
-            crate::overlay::connections_from(options.connections, overlay, forward.departure_min)
-                .take_while(|connection| connection.departure_min < cutoff),
-            round,
-            Some(previous),
-            &mut current,
-            &mut arena,
-            false,
-        );
+        let start = forward.departure_min;
+        let base = (options.connections, overlay);
+        if let Some(trim) = &mut trim {
+            let ends = (options.from_tiplocs, options.to_tiplocs);
+            let needed = trim.round(base, ends, start, cutoff).iter().copied();
+            forward.sweep(
+                needed,
+                round,
+                Some(previous),
+                &mut current,
+                &mut arena,
+                false,
+            );
+        } else {
+            forward.sweep(
+                crate::overlay::connections_from(base.0, base.1, start)
+                    .take_while(|connection| connection.departure_min < cutoff),
+                round,
+                Some(previous),
+                &mut current,
+                &mut arena,
+                false,
+            );
+        }
         let touched = current.touched;
         rounds.push((current, arena));
         if !touched {

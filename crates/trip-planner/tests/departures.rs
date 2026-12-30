@@ -19,8 +19,8 @@ use trip_planner::departures::{WALK_STEP_MINUTES, merge};
 use trip_planner::options::Direction;
 use trip_planner::{
     ArriveByOptions, Candidate, Departures, DeparturesOptions, RaptorJourney, RaptorOptions,
-    StagedOptions, WalkHolds, latest_departures_by_trips_from, raptor_search_restricted,
-    raptor_staged, raptor_staged_waiting, staged_raptor_arrive_by_waiting,
+    StagedOptions, WalkHolds, Within, latest_departures_by_trips_from, raptor_search_restricted,
+    raptor_staged, raptor_staged_waiting, staged_raptor_arrive_by_waiting, trim,
 };
 
 const STOPS: [&str; 7] = ["A", "B", "C", "D", "E", "F", "G"];
@@ -177,7 +177,7 @@ fn hardly_beats_the_walk(
         ..*plan
     };
     on_foot
-        .search(direction, at, None)
+        .search(direction, at, Within::default())
         .first()
         .is_some_and(|walk| match direction {
             Direction::DepartAfter => walk.arrival < c.arrival + WALK_STEP_MINUTES,
@@ -185,12 +185,21 @@ fn hardly_beats_the_walk(
         })
 }
 
+/// `plan`'s departures, which trimmed searches (`trip_planner::trim`) find just
+/// the same.
+fn departures_of(plan: &Plan<'_>, options: &DeparturesOptions) -> Departures<RaptorJourney> {
+    let page = plan.departures(options);
+    let trimmed = trim::trimmed(plan.interchange, || plan.departures(options));
+    assert_eq!(format!("{trimmed:#?}"), format!("{page:#?}"), "trimmed");
+    page
+}
+
 /// `plans`' departures as one page: of one timetable, or two dates'.
 fn page_of(plans: &[Plan<'_>], options: &DeparturesOptions) -> Departures<RaptorJourney> {
     let one_more = options.walk_holds.is_none();
     plans
         .iter()
-        .map(|plan| plan.departures(options))
+        .map(|plan| departures_of(plan, options))
         .reduce(|one, other| {
             merge(
                 options.direction,
@@ -274,7 +283,7 @@ fn nothing_is_missed(plans: &[Plan<'_>], network: usize) -> usize {
         assert_eq!(day.next, None);
         let searched = |at| {
             plans.iter().flat_map(move |plan| {
-                let found = plan.search(direction, at, None);
+                let found = plan.search(direction, at, Within::default());
                 found.into_iter().map(move |found| (plan, found))
             })
         };
@@ -607,15 +616,18 @@ fn a_page_ends_where_what_it_knows_of_the_walk_does() {
                 overlay: None,
                 max_changes: 5,
             };
-            let page = plan.departures(&DeparturesOptions {
-                direction,
-                bound,
-                count: 5,
-                max_searches: 20,
-                deadline: None,
-                until,
-                walk_holds: until.map(|until| WalkHolds { until, slack: 15 }),
-            });
+            let page = departures_of(
+                &plan,
+                &DeparturesOptions {
+                    direction,
+                    bound,
+                    count: 5,
+                    max_searches: 20,
+                    deadline: None,
+                    until,
+                    walk_holds: until.map(|until| WalkHolds { until, slack: 15 }),
+                },
+            );
             // Not for the time or the searches.
             assert!(!page.at_limit);
             let rides: Vec<String> = page.journeys.iter().flat_map(|c| c.rides.clone()).collect();
@@ -715,15 +727,18 @@ fn a_ride_alone_is_the_last_page_unless_a_slower_one_could_be_beaten() {
             overlay: None,
             max_changes: 5,
         };
-        let page = plan.departures(&DeparturesOptions {
-            direction,
-            bound,
-            count: 5,
-            max_searches: 20,
-            deadline: None,
-            until: Some(until),
-            walk_holds: Some(WalkHolds { until, slack: 15 }),
-        });
+        let page = departures_of(
+            &plan,
+            &DeparturesOptions {
+                direction,
+                bound,
+                count: 5,
+                max_searches: 20,
+                deadline: None,
+                until: Some(until),
+                walk_holds: Some(WalkHolds { until, slack: 15 }),
+            },
+        );
         assert_eq!(page.journeys.len(), 1, "{direction:?} {far:?}");
         assert_eq!(page.journeys[0].start, None);
         assert!(!page.at_limit);

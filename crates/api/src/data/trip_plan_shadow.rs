@@ -108,6 +108,16 @@ fn value<T: std::str::FromStr>(name: &str, raw: Option<&str>, fallback: T) -> T 
     })
 }
 
+/// The fraction `raw` says, 0 to 1; 0 for a missing or bad one (warned).
+pub(super) fn parse_sample(name: &str, raw: Option<&str>) -> f64 {
+    let sample = value(name, raw, 0.0_f64);
+    if sample.is_finite() {
+        sample.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 impl Settings {
     /// From the environment; a missing or bad value is the default (0 for
     /// the sample), with a warning for a bad one.
@@ -123,14 +133,8 @@ impl Settings {
 
     fn parse(sample: Option<&str>, concurrency: Option<&str>, timeout_ms: Option<&str>) -> Self {
         let defaults = Self::default();
-        let sample = value(SAMPLE_ENV, sample, defaults.sample);
-        let sample = if sample.is_finite() {
-            sample.clamp(0.0, 1.0)
-        } else {
-            defaults.sample
-        };
         Self {
-            sample,
+            sample: parse_sample(SAMPLE_ENV, sample),
             concurrency: value(CONCURRENCY_ENV, concurrency, defaults.concurrency)
                 .clamp(1, MAX_CONCURRENCY),
             timeout: Duration::from_millis(

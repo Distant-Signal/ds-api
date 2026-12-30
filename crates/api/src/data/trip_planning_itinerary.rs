@@ -872,13 +872,12 @@ pub struct SegmentSearch<'a> {
 }
 
 /// What a search of a series (`trip_planner::departures`) does differently:
-/// `options` stops looking at `limit` and waits for a link that isn't running
+/// `options` looks no further than `within` says and waits for a link that isn't running
 /// (`trip_planner::raptor_search_waiting`); `direct` has no
 /// [`DIRECT_TRAINS_LIMIT`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SeriesSearch {
-    /// Trains that leave from then on (arrive by: before then) are of no use.
-    pub limit: Option<u32>,
+    pub within: trip_planner::Within,
 }
 
 /// The latest departures with at most 1, 2, ... `rounds` trains, as
@@ -889,16 +888,16 @@ fn latest_departures(
 ) -> Vec<Option<u32>> {
     let rounds = max_rounds(search.max_changes);
     let (overlay, restrictions) = (search.overlay, search.restrictions);
-    match search.series {
+    search.pareto(|| match search.series {
         None => trip_planner::latest_departures_by_trips(options, overlay, restrictions, rounds),
         Some(series) => trip_planner::latest_departures_by_trips_from(
             options,
-            series.limit.unwrap_or(0),
+            series.within.limit.unwrap_or(0),
             overlay,
             restrictions,
             rounds,
         ),
-    }
+    })
 }
 
 /// A request's "prefer these operators" (planner operator filtering spec
@@ -1067,19 +1066,17 @@ impl SegmentSearch<'_> {
                 } else {
                     trip_planner::raptor_search_restricted
                 };
-                let all: Vec<RaptorJourney> = raptor(
-                    trip_planner::RaptorOptions {
-                        connections: self.connections_to_search(),
-                        interchange: self.interchange,
-                        from_tiplocs,
-                        to_tiplocs,
-                        departure_min,
-                        date: self.date,
-                        max_rounds: max_rounds(self.max_changes),
-                    },
-                    self.overlay,
-                    self.restrictions,
-                );
+                let options = trip_planner::RaptorOptions {
+                    connections: self.connections_to_search(),
+                    interchange: self.interchange,
+                    from_tiplocs,
+                    to_tiplocs,
+                    departure_min,
+                    date: self.date,
+                    max_rounds: max_rounds(self.max_changes),
+                };
+                let all: Vec<RaptorJourney> =
+                    self.pareto(|| raptor(options, self.overlay, self.restrictions));
                 let within_cap: Vec<RaptorJourney> = all
                     .iter()
                     .filter(|j| j.changes <= self.max_changes)
@@ -1165,10 +1162,16 @@ impl SegmentSearch<'_> {
         }
     }
 
+    /// Runs the Pareto search itself, which need find nothing worse than a
+    /// series says. What is looked for beside its answer may be.
+    fn pareto<T>(&self, run: impl FnOnce() -> T) -> T {
+        trip_planner::trim::worst(self.series.and_then(|series| series.within.worst), run)
+    }
+
     /// The day's trains, up to a leave-after series' limit
-    /// ([`SeriesSearch::limit`]).
+    /// ([`SeriesSearch::within`]).
     fn connections_to_search(&self) -> &[schedule_query::Connection] {
-        match self.series.and_then(|series| series.limit) {
+        match self.series.and_then(|series| series.within.limit) {
             None => self.connections,
             Some(limit) => {
                 let end = self
@@ -2352,7 +2355,7 @@ fn plan_trip_joint(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, Stri
                 } else {
                     trip_planner::raptor_staged
                 };
-                let all = raptor(&searched, start, rounds, overlay, restrictions);
+                let all = search.pareto(|| raptor(&searched, start, rounds, overlay, restrictions));
                 let best_within_cap = all
                     .iter()
                     .filter(|j| j.changes <= search.max_changes)
