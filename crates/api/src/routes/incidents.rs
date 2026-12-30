@@ -15,19 +15,21 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::app::{App, Router};
-use crate::auth::OptionalAuthenticatedUser;
+use crate::auth::{OptionalAuthenticatedUser, optional_session_user};
 use crate::data::config::LineCatalogue;
 use crate::data::custom_lines;
 use crate::data::incident_cause;
 use crate::data::queries;
 use crate::data::recently_cleared::{self, ExpectedEnd, Placement};
+use crate::data::saved_line_incidents;
 use crate::render::ValidityPeriodJson;
 
 pub fn router() -> Router {
@@ -75,12 +77,14 @@ struct IncidentSearchParams {
     /// Matches if the incident's `operators` array overlaps this set at
     /// all (an "any of" filter).
     operator: Option<String>,
-    /// Optional. A single catalogue line id (`app.config.lines`, never a
-    /// custom line), matched against `incidents.affected_lines` -- the
-    /// stored output of `common::matcher`, the same function that decides
-    /// which lines report an incident on the live status pages. An id that
-    /// doesn't resolve in `app.config.lines` is a `400` ("unknown line"),
-    /// not a 404 or a silently-empty result.
+    /// Optional. A single line id: a catalogue line (`app.config.lines`),
+    /// matched against `incidents.affected_lines` -- the stored output of
+    /// `common::matcher`, the same function that decides which lines report
+    /// an incident on the live status pages -- or a line the caller saved,
+    /// or that is shared with a group of theirs, matched by that function
+    /// as the line is now (`data::saved_line_incidents`). Any other id is a
+    /// `400` ("unknown line"), not a 404 or a silently-empty result, and
+    /// somebody else's saved line is answered like one that doesn't exist.
     line: Option<String>,
     /// Optional, RFC3339. Inclusive lower bound on `first_seen_at`.
     from: Option<String>,
@@ -294,6 +298,11 @@ pub(crate) struct IncidentSummaryJson {
     first_seen_at: String,
     fetched_at: String,
     source_removed_at: Option<String>,
+    /// Why it is on the saved line searched for: `places` when it names
+    /// places on the line, `operator` when it is about the operator as a
+    /// whole or doesn't say where it is. `null` in any other search.
+    #[ts(as = "Option<crate::ts_values::SavedLineMatch>")]
+    saved_line_match: Option<&'static str>,
     #[serde(flatten)]
     timing: IncidentTimingJson,
 }
@@ -321,6 +330,7 @@ fn incident_summary_json(
         first_seen_at: row.first_seen_at.to_rfc3339(),
         fetched_at: row.fetched_at.to_rfc3339(),
         source_removed_at: row.source_removed_at.map(|t| t.to_rfc3339()),
+        saved_line_match: None,
         timing: timing_json(&timing),
     }
 }
@@ -330,19 +340,114 @@ fn incident_summary_json(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IncidentSearchResponse {
     results: Vec<IncidentSummaryJson>,
-    /// Pass back as `after` for the next page; `null` on the last.
+    /// Pass back as `after` for the next page; `null` on the last. A search
+    /// by a saved line can have one with a short or empty page.
     next_cursor: Option<String>,
     /// Every match across all pages; first page only, `null` with `after`.
     total: Option<i64>,
     /// With `cause`: how many incidents match the other filters but have no
     /// known cause, so aren't in the results. First page only; `null` with
-    /// `after`, without `cause`, or when `cause` includes `none`.
+    /// `after`, without `cause`, when `cause` includes `none`, or beside
+    /// `totalAtLeast`, when they are not all counted.
     without_cause: Option<i64>,
+    /// In place of `total`, when a search by a saved line stopped before the
+    /// end of the archive: there are this many matches or more.
+    total_at_least: Option<i64>,
 }
 
+/// A saved line to search by, and the id of the person searching.
+struct RequestedSavedLine {
+    line: common::CustomLine,
+    user_id: String,
+}
+
+/// The saved line `id` names, if the caller may read it. Everyone else gets
+/// the answer an unknown id gets, after the same query, so nothing tells
+/// somebody that a line exists.
+async fn readable_saved_line(
+    app: &App,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<RequestedSavedLine, (StatusCode, String)> {
+    let user = optional_session_user(headers, app).await?;
+    let may_read = custom_lines::caller_may_read_line_id(
+        &app.database,
+        id,
+        user.as_ref().map(|user| user.id.as_str()),
+    )
+    .await
+    .map_err(internal_error)?;
+    let line = if may_read {
+        custom_lines::get_custom_line(&app.database, id)
+            .await
+            .map_err(internal_error)?
+    } else {
+        None
+    };
+    match (line, user) {
+        (Some((line, _)), Some(user)) => Ok(RequestedSavedLine {
+            line,
+            user_id: user.id,
+        }),
+        _ => Err(unknown_line()),
+    }
+}
+
+fn unknown_line() -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, "unknown line".to_string())
+}
+
+/// What a search by a saved line answers, errors included, is for one person:
+/// no cache may keep it, as for `get_incident`.
 async fn search_incidents(
     State(app): State<App>,
+    headers: HeaderMap,
     Query(params): Query<IncidentSearchParams>,
+) -> Response {
+    let private = params
+        .line
+        .as_deref()
+        .is_some_and(|id| id.trim().starts_with(custom_lines::CUSTOM_LINE_ID_PREFIX));
+    let mut response = incident_page(&app, &headers, params).await.into_response();
+    if private {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        headers.insert(header::VARY, HeaderValue::from_static("Cookie"));
+    }
+    response
+}
+
+/// The `line` a search asks for: a catalogue line's id, or a saved line.
+///
+/// Validated here rather than simply passed through: a line id that does not
+/// exist must be a 400, not a silently empty result set. An empty page reads
+/// as "nothing archived for this line", which is exactly the wrong
+/// conclusion.
+async fn requested_line(
+    app: &App,
+    headers: &HeaderMap,
+    raw: Option<&str>,
+) -> Result<(Option<String>, Option<RequestedSavedLine>), (StatusCode, String)> {
+    let Some(line_id) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, None));
+    };
+    if line_id.starts_with(custom_lines::CUSTOM_LINE_ID_PREFIX) {
+        let line = readable_saved_line(app, headers, line_id).await?;
+        return Ok((None, Some(line)));
+    }
+    if !app.line_matcher.knows_line(line_id) {
+        return Err(unknown_line());
+    }
+    Ok((Some(line_id.to_string()), None))
+}
+
+async fn incident_page(
+    app: &App,
+    headers: &HeaderMap,
+    params: IncidentSearchParams,
 ) -> Result<Json<IncidentSearchResponse>, (StatusCode, String)> {
     let operators: Option<Vec<String>> = params.operator.as_deref().and_then(|raw| {
         let list: Vec<String> = raw
@@ -354,25 +459,7 @@ async fn search_incidents(
         if list.is_empty() { None } else { Some(list) }
     });
 
-    // Validated against the catalogue here rather than simply passed
-    // through: a line id that does not exist must be a 400, not a silently
-    // empty result set. That distinction is the whole reason this defect
-    // was hard to notice -- an empty page reads as "nothing archived for
-    // this line", which is exactly the wrong conclusion.
-    let line: Option<String> = match params
-        .line
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(line_id) => {
-            if !app.line_matcher.knows_line(line_id) {
-                return Err((StatusCode::BAD_REQUEST, "unknown line".to_string()));
-            }
-            Some(line_id.to_string())
-        }
-        None => None,
-    };
+    let (line, saved_line) = requested_line(app, headers, params.line.as_deref()).await?;
 
     let from = params
         .from
@@ -421,6 +508,21 @@ async fn search_incidents(
 
     // One instant for the `state` filter and every row's `state`.
     let now = chrono::Utc::now();
+    if let Some(saved_line) = saved_line {
+        let filters = saved_line_incidents::OtherFilters {
+            operators,
+            is_planned: params.planned,
+            state,
+            priority_min: params.priority_min,
+            priority_max: params.priority_max,
+            first_seen_from: from,
+            first_seen_to: to,
+            text,
+            causes,
+            now,
+        };
+        return saved_line_page(app, saved_line, &filters, after, limit).await;
+    }
     let page = queries::search_incidents_at(
         &app.database,
         operators,
@@ -449,6 +551,57 @@ async fn search_incidents(
         next_cursor: page.next_cursor.as_ref().map(encode_cursor),
         total: page.total,
         without_cause: page.without_cause,
+        total_at_least: None,
+    }))
+}
+
+/// The 503 of a search by a saved line that got no slot in time, as
+/// `/Trips/plan`'s.
+fn searches_busy() -> (StatusCode, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "too many searches by a saved line are running right now; please retry in a moment"
+            .to_string(),
+    )
+}
+
+async fn saved_line_page(
+    app: &App,
+    RequestedSavedLine { line, user_id }: RequestedSavedLine,
+    filters: &saved_line_incidents::OtherFilters,
+    after: Option<queries::IncidentSearchCursor>,
+    limit: i64,
+) -> Result<Json<IncidentSearchResponse>, (StatusCode, String)> {
+    let slot = saved_line_incidents::SLOTS
+        .take(&user_id, saved_line_incidents::SLOT_WAIT)
+        .await
+        .ok_or_else(searches_busy)?;
+    let saved_line = saved_line_incidents::SavedLineSearch::new(app, line, slot)
+        .await
+        .map_err(internal_error)?;
+    let page = saved_line_incidents::search(
+        &app.database,
+        &saved_line,
+        filters,
+        after,
+        usize::try_from(limit).unwrap_or_default(),
+        saved_line_incidents::Limits::default(),
+    )
+    .await
+    .map_err(internal_error)?;
+    Ok(Json(IncidentSearchResponse {
+        results: page
+            .results
+            .iter()
+            .map(|(row, why)| IncidentSummaryJson {
+                saved_line_match: Some(why.as_str()),
+                ..incident_summary_json(row, filters.now)
+            })
+            .collect(),
+        next_cursor: page.next_cursor.as_ref().map(encode_cursor),
+        total: page.total,
+        without_cause: page.without_cause,
+        total_at_least: page.total_at_least,
     }))
 }
 
@@ -1097,10 +1250,11 @@ mod tests {
             validity_periods: serde_json::json!([]),
             extracted_category: Some("signal_failure".to_string()),
         };
-        assert_eq!(
-            v(incident_summary_json(&summary, now)),
-            legacy::incident_summary_json(&summary, now),
-        );
+        // `savedLineMatch` came later (2026-12-29), `null` outside a search by
+        // a saved line.
+        let mut expected = legacy::incident_summary_json(&summary, now);
+        expected["savedLineMatch"] = Value::Null;
+        assert_eq!(v(incident_summary_json(&summary, now)), expected);
 
         let catalogue = catalogue();
         for row in [
@@ -1703,7 +1857,7 @@ mod db_tests {
         pool: &PgPool,
         incident_id: &str,
         raw_token: Option<&str>,
-    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+    ) -> (StatusCode, HeaderMap, Value) {
         let router: axum::Router = Router::new()
             .merge(router())
             .with_state(test_app(pool.clone(), vec![]));
@@ -2236,7 +2390,10 @@ mod db_tests {
             (&1.into(), &1.into())
         );
 
-        // A person hit by a train is never named apart, whatever is stored.
+        // A person hit by a train is never named apart, whatever is stored:
+        // it is found and counted with the rest.
+        seed_incident(&pool, "route-test-c3", &["ZX"], &[], 1, false, false).await;
+        store_cause(&pool, "route-test-c3", "emergency_services_incident").await;
         sqlx::query(
             "UPDATE incidents SET extracted_category = 'person_hit_by_train' \
              WHERE incident_id = 'route-test-c1'",
@@ -2251,12 +2408,16 @@ mod db_tests {
         )
         .await;
         assert!(!body.contains("person_hit_by_train"), "{body}");
+        let mut found = ids(&body);
+        found.sort();
+        assert_eq!(found, ["route-test-c1", "route-test-c3"]);
         let body: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(body["results"][0]["incidentId"], "route-test-c1");
-        assert_eq!(body["results"][0]["cause"], "emergency_services_incident");
+        for row in body["results"].as_array().unwrap() {
+            assert_eq!(row["cause"], "emergency_services_incident");
+        }
         assert_eq!(
             (&body["total"], &body["withoutCause"]),
-            (&1.into(), &1.into())
+            (&2.into(), &1.into())
         );
         let (status, _) = get(&pool, vec![], "/incidents?cause=person_hit_by_train").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2647,5 +2808,441 @@ mod db_tests {
             cleanup_user(&pool, id).await;
         }
         delete_fixtures(&pool).await;
+    }
+
+    /// `GET /incidents?line=...` as a caller, with the answer's headers.
+    async fn search_as(
+        pool: &PgPool,
+        query: &str,
+        raw_token: Option<&str>,
+    ) -> (StatusCode, HeaderMap, String) {
+        let router: axum::Router = Router::new()
+            .merge(router())
+            .with_state(test_app(pool.clone(), vec![made_up_line()]));
+        let mut builder = Request::builder().uri(format!("/incidents?{query}"));
+        if let Some(token) = raw_token {
+            builder = builder.header(header::COOKIE, format!("distant_signal_session={token}"));
+        }
+        let response = router
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn ids(body: &str) -> Vec<String> {
+        results(body)
+            .iter()
+            .map(|row| row["incidentId"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Seeds an incident first seen `days_ago`, with a summary the matcher
+    /// can read.
+    async fn seed_worded(pool: &PgPool, id: &str, summary: &str, operator: &str, days_ago: i32) {
+        sqlx::query(
+            "INSERT INTO incidents \
+                (incident_id, summary, description, operators, affected_stations, priority, \
+                 is_planned, is_cleared, first_seen_at) \
+             VALUES ($1, $2, '', ARRAY[$3], '{}', 1, false, false, \
+                     NOW() - make_interval(days => $4))",
+        )
+        .bind(id)
+        .bind(summary)
+        .bind(operator)
+        .bind(days_ago)
+        .execute(pool)
+        .await
+        .expect("seed fixture incident");
+    }
+
+    /// A catalogue of made-up stations, which no other test names or needs.
+    fn made_up_line() -> common::LineDefinition {
+        common::LineDefinition {
+            id: "route-test-line".to_string(),
+            category: "main".to_string(),
+            ..custom_line(&["QXA", "QXB", "QXC", "QXD"]).into()
+        }
+    }
+
+    fn custom_line(stations: &[&str]) -> common::CustomLine {
+        common::CustomLine {
+            id: "custom-route-test".to_string(),
+            name: "Route Test".to_string(),
+            operators: vec!["SW".to_string()],
+            stations: stations.iter().map(ToString::to_string).collect(),
+            headcode_prefixes: vec![],
+            destination_crs_filter: vec![],
+        }
+    }
+
+    async fn delete_station_names(pool: &PgPool) {
+        sqlx::query("DELETE FROM stations WHERE crs IN ('QXA', 'QXB', 'QXC', 'QXD')")
+            .execute(pool)
+            .await
+            .expect("cleanup fixture stations");
+    }
+
+    /// Five incidents, newest first: on QXA to QXB, on QXC to QXD, on no
+    /// place, at QXA, and another operator's.
+    async fn seed_placed_incidents(pool: &PgPool) {
+        delete_fixtures(pool).await;
+        delete_station_names(pool).await;
+        sqlx::query(
+            "INSERT INTO stations (crs, name) VALUES ('QXA', 'Quillbeck'), \
+                ('QXB', 'Quarrendale'), ('QXC', 'Mockham Bridge'), ('QXD', 'Stubleigh')",
+        )
+        .execute(pool)
+        .await
+        .expect("seed fixture stations");
+        for (id, summary, operator, days) in [
+            (
+                "route-test-s1",
+                "Disruption between Quillbeck and Quarrendale",
+                "SW",
+                1,
+            ),
+            (
+                "route-test-s2",
+                "Disruption between Mockham Bridge and Stubleigh",
+                "SW",
+                2,
+            ),
+            ("route-test-s3", "Disruption to some services", "SW", 3),
+            ("route-test-s4", "Delays at Quillbeck", "SW", 4),
+            ("route-test-s5", "Disruption to some services", "GR", 5),
+        ] {
+            seed_worded(pool, id, summary, operator, days).await;
+        }
+    }
+
+    async fn save_line(pool: &PgPool, owner: &str, stations: &[&str]) -> String {
+        custom_lines::insert_custom_line(
+            pool,
+            NewCustomLine {
+                name: "Route Test Secret Commute".to_string(),
+                operators: vec!["SW".to_string()],
+                stations: stations.iter().map(ToString::to_string).collect(),
+                headcode_prefixes: vec![],
+                destination_crs_filter: vec![],
+            },
+            owner,
+        )
+        .await
+        .expect("insert fixture custom line")
+        .id
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real Postgres; run with `DATABASE_URL=... cargo test -p api \
+                incident_search_by_a_saved_line -- --ignored --test-threads=1`"]
+    async fn incident_search_by_a_saved_line_places_pages_and_counts() {
+        const OWNER: &str = "TEST-SAVED-LINE-SEARCH-OWNER";
+        let pool = connect().await;
+        cleanup_user(&pool, OWNER).await;
+        let token = seed_session(&pool, OWNER).await;
+        // The incidents are there before the line is saved.
+        seed_placed_incidents(&pool).await;
+        let line = save_line(&pool, OWNER, &["QXA", "QXB"]).await;
+
+        let (status, headers, body) = search_as(&pool, &format!("line={line}"), Some(&token)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(headers[header::VARY], "Cookie");
+        assert_eq!(
+            ids(&body),
+            ["route-test-s1", "route-test-s3", "route-test-s4"]
+        );
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["total"], 3);
+        assert_eq!(json["totalAtLeast"], Value::Null);
+        assert_eq!(json["results"][0]["savedLineMatch"], "places");
+        assert_eq!(json["results"][1]["savedLineMatch"], "operator");
+
+        // The pages join up, and only the first has the total.
+        let query = format!("line={line}&limit=2");
+        let (_, _, first) = search_as(&pool, &query, Some(&token)).await;
+        assert_eq!(ids(&first), ["route-test-s1", "route-test-s3"]);
+        let cursor = next_cursor(&first).expect("a second page");
+        let (_, _, second) =
+            search_as(&pool, &format!("{query}&after={cursor}"), Some(&token)).await;
+        assert_eq!(ids(&second), ["route-test-s4"]);
+        assert_eq!(next_cursor(&second), None);
+        let second: Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(second["total"], Value::Null);
+
+        // With the other filters, and with nothing found.
+        let (_, _, body) = search_as(&pool, &format!("line={line}&q=delays"), Some(&token)).await;
+        assert_eq!(ids(&body), ["route-test-s4"]);
+        let (status, _, body) =
+            search_as(&pool, &format!("line={line}&planned=true"), Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["total"], 0);
+        assert_eq!(json["nextCursor"], Value::Null);
+
+        // An edited line is matched as it is now.
+        custom_lines::update_custom_line(
+            &pool,
+            &line,
+            NewCustomLine {
+                name: "Route Test Secret Commute".to_string(),
+                operators: vec!["SW".to_string()],
+                stations: vec!["QXC".to_string(), "QXD".to_string()],
+                headcode_prefixes: vec![],
+                destination_crs_filter: vec![],
+            },
+            OWNER,
+        )
+        .await
+        .expect("edit fixture custom line");
+        let (_, _, body) = search_as(&pool, &format!("line={line}"), Some(&token)).await;
+        assert_eq!(ids(&body), ["route-test-s2", "route-test-s3"]);
+
+        cleanup_user(&pool, OWNER).await;
+        delete_station_names(&pool).await;
+        delete_fixtures(&pool).await;
+    }
+
+    async fn store_cause(pool: &PgPool, id: &str, cause: &str) {
+        sqlx::query("UPDATE incidents SET extracted_category = $2 WHERE incident_id = $1")
+            .bind(id)
+            .bind(cause)
+            .execute(pool)
+            .await
+            .expect("store the cause");
+    }
+
+    /// The cause filter with a saved line: `withoutCause` counts only
+    /// incidents on the line, and adds none to the results.
+    #[tokio::test]
+    #[ignore = "needs a real Postgres; run with `DATABASE_URL=... cargo test -p api \
+                incident_search_by_a_saved_line -- --ignored --test-threads=1`"]
+    async fn incident_search_by_a_saved_line_and_a_cause() {
+        const OWNER: &str = "TEST-SAVED-LINE-CAUSE-OWNER";
+        let pool = connect().await;
+        cleanup_user(&pool, OWNER).await;
+        let token = seed_session(&pool, OWNER).await;
+        seed_placed_incidents(&pool).await;
+        // On the line: s1, s3 (no known cause) and s4. Off it, s2 has no
+        // known cause either.
+        store_cause(&pool, "route-test-s1", "person_hit_by_train").await;
+        store_cause(&pool, "route-test-s3", "other").await;
+        store_cause(&pool, "route-test-s4", "flooding").await;
+        store_cause(&pool, "route-test-s5", "flooding").await;
+        let line = save_line(&pool, OWNER, &["QXA", "QXB"]).await;
+
+        for (cause, expected, without) in [
+            ("flooding", vec!["route-test-s4"], Some(1)),
+            // Served, found and counted as what it is folded into.
+            (
+                "emergency_services_incident",
+                vec!["route-test-s1"],
+                Some(1),
+            ),
+            (
+                "flooding,emergency_services_incident",
+                vec!["route-test-s1", "route-test-s4"],
+                Some(1),
+            ),
+            ("landslip", vec![], Some(1)),
+            ("none", vec!["route-test-s3"], None),
+            (
+                "flooding,none",
+                vec!["route-test-s3", "route-test-s4"],
+                None,
+            ),
+            (
+                "",
+                vec!["route-test-s1", "route-test-s3", "route-test-s4"],
+                None,
+            ),
+        ] {
+            let query = format!("line={line}&cause={cause}");
+            let (status, _, body) = search_as(&pool, &query, Some(&token)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(ids(&body), expected, "{cause}");
+            assert!(!body.contains("person_hit_by_train"), "{body}");
+            let json: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["total"], expected.len(), "{cause}");
+            assert_eq!(json["withoutCause"], serde_json::json!(without), "{cause}");
+        }
+
+        // The one counted between the pages is on neither.
+        let query = format!("line={line}&cause=emergency_services_incident,flooding&limit=1");
+        let (_, _, first) = search_as(&pool, &query, Some(&token)).await;
+        assert_eq!(ids(&first), ["route-test-s1"]);
+        let cursor = next_cursor(&first).expect("a second page");
+        let first: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first["results"][0]["cause"], "emergency_services_incident");
+        assert_eq!(
+            (&first["total"], &first["withoutCause"]),
+            (&2.into(), &1.into())
+        );
+        let (_, _, second) =
+            search_as(&pool, &format!("{query}&after={cursor}"), Some(&token)).await;
+        assert_eq!(ids(&second), ["route-test-s4"]);
+        assert_eq!(next_cursor(&second), None);
+        let second: Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(
+            (&second["total"], &second["withoutCause"]),
+            (&Value::Null, &Value::Null)
+        );
+
+        cleanup_user(&pool, OWNER).await;
+        delete_station_names(&pool).await;
+        delete_fixtures(&pool).await;
+    }
+
+    /// A request that reaches a limit has a count to say "or more" and a
+    /// cursor to go on from, and going on finds the rest, once each.
+    #[tokio::test]
+    #[ignore = "needs a real Postgres; run with `DATABASE_URL=... cargo test -p api \
+                incident_search_that_stops_early -- --ignored --test-threads=1`"]
+    async fn incident_search_that_stops_early_carries_on_from_its_cursor() {
+        let pool = connect().await;
+        seed_placed_incidents(&pool).await;
+        let app = test_app(pool.clone(), vec![made_up_line()]);
+        let slot = saved_line_incidents::SLOTS
+            .take("TEST-SAVED-LINE-EARLY", saved_line_incidents::SLOT_WAIT)
+            .await
+            .expect("a free slot");
+        let saved_line =
+            saved_line_incidents::SavedLineSearch::new(&app, custom_line(&["QXC", "QXD"]), slot)
+                .await
+                .expect("a matcher");
+        store_cause(&pool, "route-test-s3", "fire").await;
+        let mut filters = saved_line_incidents::OtherFilters {
+            operators: None,
+            is_planned: None,
+            state: None,
+            priority_min: None,
+            priority_max: None,
+            first_seen_from: None,
+            first_seen_to: None,
+            text: None,
+            causes: None,
+            now: chrono::Utc::now(),
+        };
+        let both = [
+            saved_line_incidents::Limits {
+                batch: 2,
+                rows: 100,
+                passes: 1,
+            },
+            saved_line_incidents::Limits {
+                batch: 1,
+                rows: 1,
+                passes: 100,
+            },
+        ];
+        for (limits, (causes, expected)) in both.into_iter().flat_map(|limits| {
+            [
+                (limits, (None, vec!["route-test-s2", "route-test-s3"])),
+                (limits, (Some(vec!["fire"]), vec!["route-test-s3"])),
+                (limits, (Some(vec!["none"]), vec!["route-test-s2"])),
+            ]
+        }) {
+            filters.causes = causes;
+            let mut after = None;
+            let mut seen = Vec::new();
+            for page_number in 0.. {
+                assert!(page_number < 1_000, "the pages must end");
+                let page =
+                    saved_line_incidents::search(&pool, &saved_line, &filters, after, 10, limits)
+                        .await
+                        .expect("a bounded page");
+                if page_number == 0 {
+                    assert_eq!(page.total, None);
+                    assert!(page.total_at_least.is_some());
+                    // Not all counted, so not said.
+                    assert_eq!(page.without_cause, None);
+                }
+                seen.extend(page.results.into_iter().map(|(row, _)| row.incident_id));
+                after = page.next_cursor;
+                if after.is_none() {
+                    break;
+                }
+            }
+            seen.retain(|id| id.starts_with("route-test-"));
+            assert_eq!(seen, expected, "{limits:?} {:?}", filters.causes);
+        }
+
+        delete_station_names(&pool).await;
+        delete_fixtures(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real Postgres; run with `DATABASE_URL=... cargo test -p api \
+                incident_search_answers_for_a_private_line -- --ignored --test-threads=1`"]
+    async fn incident_search_answers_for_a_private_line_as_for_none() {
+        const OWNER: &str = "TEST-SAVED-LINE-PRIVATE-OWNER";
+        const MEMBER: &str = "TEST-SAVED-LINE-PRIVATE-MEMBER";
+        const STRANGER: &str = "TEST-SAVED-LINE-PRIVATE-STRANGER";
+        let pool = connect().await;
+        for user in [OWNER, MEMBER, STRANGER] {
+            cleanup_user(&pool, user).await;
+        }
+        seed_session(&pool, OWNER).await;
+        let member = seed_session(&pool, MEMBER).await;
+        let stranger = seed_session(&pool, STRANGER).await;
+        let line = save_line(&pool, OWNER, &["QXA", "QXB"]).await;
+        let group = crate::data::groups::create_group(&pool, "Saved Line Search Group", OWNER)
+            .await
+            .expect("create fixture group");
+        sqlx::query(
+            "INSERT INTO group_members (group_id, user_id, role) VALUES ($1, $2, 'member')",
+        )
+        .bind(&group)
+        .bind(MEMBER)
+        .execute(&pool)
+        .await
+        .expect("seed fixture membership");
+
+        // Status, headers and body: nothing sets the two apart.
+        let ask = async |id: &str, token: Option<&str>| {
+            search_as(&pool, &format!("line={id}"), token).await
+        };
+        for token in [None, Some(stranger.as_str()), Some(member.as_str())] {
+            let private = ask(&line, token).await;
+            assert_eq!(private.0, StatusCode::BAD_REQUEST);
+            assert_eq!(private.2, "unknown line");
+            assert_eq!(private, ask("custom-no-such-line-00000000", token).await);
+        }
+
+        crate::data::groups::grant_custom_line(&pool, &group, &line, OWNER)
+            .await
+            .expect("seed fixture grant");
+        assert_eq!(ask(&line, Some(&member)).await.0, StatusCode::OK);
+        assert_eq!(ask(&line, Some(&stranger)).await.0, StatusCode::BAD_REQUEST);
+
+        // While the member has a search running, another of theirs is told to
+        // try again. That says nothing to a stranger, who waits for nothing.
+        let running = saved_line_incidents::SLOTS
+            .take(MEMBER, saved_line_incidents::SLOT_WAIT)
+            .await
+            .expect("a free slot");
+        let (status, headers, body) = ask(&line, Some(&member)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("please retry"), "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(ask(&line, Some(&stranger)).await.2, "unknown line");
+        drop(running);
+        assert_eq!(ask(&line, Some(&member)).await.0, StatusCode::OK);
+        assert_eq!(ask(&line, None).await.0, StatusCode::BAD_REQUEST);
+
+        sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(&group)
+            .execute(&pool)
+            .await
+            .ok();
+        for user in [OWNER, MEMBER, STRANGER] {
+            cleanup_user(&pool, user).await;
+        }
     }
 }

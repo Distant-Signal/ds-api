@@ -356,6 +356,15 @@ pub enum IncidentCause {
     OperationalIncident,
 }
 
+/// Why an incident is on the saved line searched for:
+/// `data::saved_line_incidents::SavedLineMatch::as_str`.
+#[derive(TS)]
+#[ts(rename_all = "snake_case")]
+pub enum SavedLineMatch {
+    Places,
+    Operator,
+}
+
 /// A line train's `scope`: `schedule_line_population`'s membership
 /// (`data::queries` population entries; line membership design).
 #[derive(TS)]

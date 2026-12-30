@@ -74,6 +74,7 @@ pub mod regular_journeys;
 pub mod regular_plan;
 pub mod reliability;
 pub mod retention;
+pub mod saved_line_incidents;
 pub mod schedule_matching;
 pub mod schedule_services;
 pub mod secret_box_backfill;
