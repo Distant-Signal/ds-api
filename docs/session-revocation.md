@@ -160,12 +160,17 @@ session check. Sessions already ended stay ended.
 
 ## Recent login for account deletion
 
-`DELETE /api/account` answers `403 recent_login_required` unless the
-session's login is at most `SESSION_RECENT_LOGIN_MINUTES` old (default 15;
-2 to 1440; the api refuses to start outside that). The login time is
-`sessions.created_at`: a login sets it, "log out other sessions" carries it
-over to the session it reissues, and nothing else moves it, so a stolen
-cookie cannot freshen itself. The site satisfies it by sending the user to
+`DELETE /api/account` answers `403 recent_login_required` unless the user
+last logged in at the identity provider at most `SESSION_RECENT_LOGIN_MINUTES`
+ago (default 15; 2 to 1440; the api refuses to start outside that). That time
+is `sessions.authenticated_at`: a login fills it from the ID token's
+`auth_time`, "log out other sessions" carries it over to the session it
+reissues, and nothing else moves it, so a stolen cookie cannot freshen itself.
+It is not `sessions.created_at`, when the session began. A session without it,
+such as one from before the column, does not count as recent, so its user logs
+in once more.
+
+The site satisfies the check by sending the user to
 `/api/auth/login?reauth=1&return_to=...`, which asks the identity provider
 for `prompt=login` and `max_age=60`.
 

@@ -81,7 +81,7 @@ async fn delete_account(
         return (StatusCode::FORBIDDEN, "cross-site request rejected").into_response();
     }
     if !users::login_is_recent(
-        user.login_at,
+        user.authenticated_at,
         chrono::Utc::now(),
         app.config.session_recent_login_minutes,
     ) {
@@ -342,6 +342,11 @@ mod db_tests {
         insert_session(pool, &hash_session_token(&raw_token), user_id, 14)
             .await
             .expect("seed session");
+        sqlx::query("UPDATE sessions SET authenticated_at = NOW() WHERE user_id = $1")
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("authenticated just now");
         raw_token
     }
 
@@ -457,10 +462,9 @@ mod db_tests {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// A session whose login is older than the window cannot delete the
-    /// account (`403 recent_login_required`, nothing deleted), however
-    /// correct the rest of the request; a fresh login (here, the same
-    /// session moved back inside the window) can.
+    /// The user has to have authenticated inside the window, however new the
+    /// session is and however correct the rest of the request: otherwise it is
+    /// `403 recent_login_required`, and nothing is deleted.
     #[tokio::test]
     #[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
     async fn delete_account_route_requires_a_recent_login() {
@@ -472,39 +476,37 @@ mod db_tests {
             .await
             .unwrap();
         let token = seed_session(&pool, user).await;
-        sqlx::query(
-            "UPDATE sessions SET created_at = NOW() - INTERVAL '1 hour' WHERE user_id = $1",
-        )
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
         let router = test_router(test_app(pool.clone()));
         let good = r#"{"confirm": "delete my account"}"#;
-
-        let res = router
-            .clone()
-            .oneshot(delete_request(Some(&token), Some(ORIGIN), good))
+        let authenticated = async |minutes_ago: Option<i32>| {
+            sqlx::query(
+                "UPDATE sessions SET authenticated_at = NOW() - make_interval(mins => $2) \
+                 WHERE user_id = $1",
+            )
+            .bind(user)
+            .bind(minutes_ago)
+            .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
-        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"], super::RECENT_LOGIN_REQUIRED);
-        assert!(
-            user_exists(&pool, user).await,
-            "a stale login deletes nothing"
-        );
+        };
 
-        sqlx::query(
-            "UPDATE sessions SET created_at = NOW() - INTERVAL '1 minute' WHERE user_id = $1",
-        )
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
+        for minutes_ago in [Some(60), None] {
+            authenticated(minutes_ago).await;
+            let res = router
+                .clone()
+                .oneshot(delete_request(Some(&token), Some(ORIGIN), good))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{minutes_ago:?}");
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"], super::RECENT_LOGIN_REQUIRED);
+            assert!(user_exists(&pool, user).await, "{minutes_ago:?}");
+        }
+
+        authenticated(Some(1)).await;
         let res = router
             .oneshot(delete_request(Some(&token), Some(ORIGIN), good))
             .await

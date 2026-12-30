@@ -3,6 +3,16 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: how recent a log-in is (DS-1385)
+
+`DELETE /public/account` measures the recent log-in from when the login service says
+that the person last logged in there. The request and the answers are unchanged: on
+`403 recent_login_required`, send the browser to
+`GET /public/auth/login?reauth=1&return_to=<path>` and try again.
+
+- Sessions from before this release need that once.
+- `sessions` in the account export has `authenticated_at`, null when it isn't known.
+
 ## 2026-12-30: 16 more lines, and 79 stations that were on none (DS-1305)
 
 Data only; no field changes. The catalogue has 271 lines (was 255), so a client that
