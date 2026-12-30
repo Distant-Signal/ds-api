@@ -637,8 +637,29 @@ fn apply_board_platform(stop: &mut JourneyStop, row: &common::StationDeparture) 
     stop.platform_status = Some(status);
 }
 
+const UNREADABLE_BOARD_METRIC: &str = "api_tracked_board_unreadable_total";
+
+/// Registers `api_tracked_board_unreadable_total{kind}` at 0: the reads that left
+/// out a tracked stop's stored board (`departure` or `arrival`) because it does
+/// not decode. A change of format would otherwise hide every board without a
+/// sign. Call once the recorder is installed.
+pub fn register_metrics() {
+    for kind in ["departure", "arrival"] {
+        count_unreadable(kind, 0);
+    }
+}
+
+fn count_unreadable(kind: &'static str, boards: u64) {
+    metrics::counter!(
+        ds_runtime::metrics::metric_name(UNREADABLE_BOARD_METRIC),
+        "kind" => kind
+    )
+    .increment(boards);
+}
+
 /// The tracked-stop boards (`tracked_stop_boards`, DS-127) of every
-/// `(train_uid, service_date)` in `trains`. One query, on the table's key.
+/// `(train_uid, service_date)` in `trains`. One query, on the table's key. A
+/// row whose departures do not decode is left out (logged and counted).
 pub async fn tracked_boards_for_trains(
     pool: &PgPool,
     trains: &[(String, NaiveDate)],
@@ -658,28 +679,37 @@ pub async fn tracked_boards_for_trains(
     .bind(&dates)
     .fetch_all(pool)
     .await?;
-    rows.into_iter()
-        .map(|(train_uid, service_date, crs, polled_at, departures)| {
-            Ok(TrackedBoardRow {
-                train_uid,
-                service_date,
-                board: BoardSampleRow {
-                    sample: common::StationSample {
-                        truncated_to: None,
-                        crs,
-                        polled_at,
-                        departures: serde_json::from_value(departures)?,
+    Ok(rows
+        .into_iter()
+        .filter_map(|(train_uid, service_date, crs, polled_at, departures)| {
+            match serde_json::from_value(departures) {
+                Ok(departures) => Some(TrackedBoardRow {
+                    train_uid,
+                    service_date,
+                    board: BoardSampleRow {
+                        sample: common::StationSample {
+                            truncated_to: None,
+                            crs,
+                            polled_at,
+                            departures,
+                        },
+                        tiplocs: Vec::new(),
                     },
-                    tiplocs: Vec::new(),
-                },
-            })
+                }),
+                Err(err) => {
+                    tracing::warn!(%train_uid, %service_date, %crs, error = %err, "skipping a departure board that does not decode");
+                    count_unreadable("departure", 1);
+                    None
+                }
+            }
         })
-        .collect()
+        .collect())
 }
 
 /// The tracked-stop arrival boards (`tracked_stop_arrival_boards`, DS-152)
 /// of every `(train_uid, service_date)` in `trains`. One query, on the
-/// table's key. A row whose arrivals do not decode is left out (logged).
+/// table's key. A row whose arrivals do not decode is left out (logged and
+/// counted).
 pub async fn tracked_arrivals_for_trains(
     pool: &PgPool,
     trains: &[(String, NaiveDate)],
@@ -712,6 +742,7 @@ pub async fn tracked_arrivals_for_trains(
                 }),
                 Err(err) => {
                     tracing::warn!(%train_uid, %service_date, %crs, error = %err, "skipping an arrival board that does not decode");
+                    count_unreadable("arrival", 1);
                     None
                 }
             }
@@ -1880,5 +1911,73 @@ mod tests {
         apply(&mut stops, &rows, &keys(Some("SW123400")));
         assert_eq!(stops[0].board.as_ref().unwrap().estimated, "17:06");
         assert_eq!(stops[0].platform.as_deref(), Some("4"));
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+
+    /// One stored board that can't be read costs only itself, on either table,
+    /// and is counted.
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn a_board_that_does_not_decode_is_left_out() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        register_metrics();
+        let counted = |kind: &str, count: u32| {
+            let line = format!(
+                "distant_signal_api_tracked_board_unreadable_total{{kind=\"{kind}\"}} {count}"
+            );
+            assert!(handle.render().contains(&line), "{line}");
+        };
+        counted("departure", 0);
+        counted("arrival", 0);
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
+        let pool = PgPool::connect(&database_url)
+            .await
+            .expect("connect to postgres");
+        let owner = ds_store::test_support::schedule_fixture_pool(&pool).await;
+        let date: NaiveDate = "2099-05-19".parse().expect("date");
+        let tables = [
+            ("tracked_stop_boards", "departures"),
+            ("tracked_stop_arrival_boards", "arrivals"),
+        ];
+        let _cleanup = crate::test_support::FixtureCleanup::new(
+            &owner,
+            tables.map(|(table, _)| format!("DELETE FROM {table} WHERE train_uid = 'SB1381'")),
+        )
+        .await;
+        for (table, column) in tables {
+            sqlx::query(&format!(
+                "INSERT INTO {table} (train_uid, service_date, crs, polled_at, {column}) \
+                 VALUES ('SB1381', $1, 'ZRA', now(), '[]'), \
+                        ('SB1381', $1, 'ZRB', now(), '[{{\"other\": 1}}]')"
+            ))
+            .bind(date)
+            .execute(&owner)
+            .await
+            .expect("boards");
+        }
+        let trains = [("SB1381".to_string(), date)];
+        let departures = tracked_boards_for_trains(&pool, &trains)
+            .await
+            .expect("departure boards");
+        counted("departure", 1);
+        counted("arrival", 0);
+        let arrivals = tracked_arrivals_for_trains(&pool, &trains)
+            .await
+            .expect("arrival boards");
+        counted("arrival", 1);
+        let read: Vec<&str> = departures
+            .iter()
+            .map(|row| row.board.sample.crs.as_str())
+            .collect();
+        assert_eq!(read, ["ZRA"]);
+        let read: Vec<&str> = arrivals.iter().map(|row| row.crs.as_str()).collect();
+        assert_eq!(read, ["ZRA"]);
     }
 }

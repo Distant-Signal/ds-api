@@ -652,6 +652,8 @@ async fn server_main() -> anyhow::Result<()> {
         routes::trips::register_replan_metrics();
         // Plans whose live times Darwin filled in where TRUST had none (DS-591).
         data::trip_plan_darwin::register_metrics();
+        // Stored boards of tracked stops that don't decode (DS-1381).
+        data::stop_board::register_metrics();
         // The planner station groups shadow's series at 0 (DS-937).
         data::trip_plan_shadow::register_metrics();
         // "I missed this train" confirmations, by what the train had done.
