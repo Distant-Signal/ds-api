@@ -3,6 +3,21 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: which journeys "stop tracking" means (DS-1323)
+
+Additive. `DELETE /Train/{trackingId}` takes `journeys`, a comma-separated list of up
+to 20 journey ids: only those of the train's own one-leg journeys are deleted. Without
+it, all of them are, as before.
+
+A train that a journey with several legs also uses keeps its id when tracking stops,
+and tracking it again makes a new journey for the same id. So send the ids the person
+was shown (`singleLegJourneyPublicIds`) if the request may be sent twice: the second
+one then can't stop the new tracking.
+
+- An empty list deletes no journey. The train itself still goes if no journey uses it.
+- An id that names none of the train's own journeys is ignored. One that isn't a
+  journey id at all, or more than 20, is a `400`.
+
 ## 2026-12-30: a line with no trains today (DS-1299)
 
 A line's status has `noTrains` when the published timetable has no trains for it

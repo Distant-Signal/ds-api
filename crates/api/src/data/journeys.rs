@@ -1201,6 +1201,20 @@ pub async fn stop_tracking_train(
     tracking_id: i64,
     user_id: &str,
 ) -> anyhow::Result<bool> {
+    stop_tracking_train_in(pool, tracking_id, user_id, None).await
+}
+
+/// [`stop_tracking_train`], deleting only those of the train's own journeys
+/// that are in `named` when it is given. Tracking a train again makes a new
+/// journey, but the train keeps its id if a multi-leg journey uses it, so the
+/// journeys tell a request that is sent again from one about the new
+/// tracking (DS-1323).
+pub async fn stop_tracking_train_in(
+    pool: &PgPool,
+    tracking_id: i64,
+    user_id: &str,
+    named: Option<&[i64]>,
+) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     if !crate::data::account::hold_account(&mut tx, user_id).await? {
         tx.rollback().await?;
@@ -1232,6 +1246,9 @@ pub async fn stop_tracking_train(
     let mut locked =
         lock_journeys_on_train(&mut tx, tracking_id, user_id, JourneyLock::Update).await?;
     locked.retain(|journey_id| used_by.contains(journey_id));
+    if let Some(named) = named {
+        locked.retain(|journey_id| named.contains(journey_id));
+    }
     let own_journeys: Vec<i64> = sqlx::query_scalar(concat!(
         "SELECT jl.journey_id FROM journey_legs jl \
          JOIN journeys j ON j.id = jl.journey_id AND j.user_id = $2 \
@@ -6873,6 +6890,71 @@ mod db_tests {
             .expect("leg is the caller's");
         assert!(!subscription_exists(&pool, tracking_id).await);
         assert_eq!(pushed_subscription(&pool, trains_id, user_id).await, None);
+
+        cleanup_user(&pool, user_id).await;
+    }
+
+    /// DS-1323: a stop that names the train's own journeys, sent again after
+    /// the train was tracked anew, leaves the new journey alone, although the
+    /// train kept its id for a multi-leg journey.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p api \
+                stop_tracking_ -- --ignored --test-threads=1`"]
+    async fn stop_tracking_named_journeys_spares_a_newer_one() {
+        let pool = connect().await;
+        let _trains = crate::test_support::fixture_trains_cleanup(&pool).await;
+        let user_id = "TEST-DS1323-STOP-NAMED";
+        cleanup_user(&pool, user_id).await;
+        seed_user(&pool, user_id).await;
+
+        let (kept_by, _, tracking_id) =
+            bound_leg(&pool, user_id, "TEST-TRAIN-DS1323-STOP-NAMED").await;
+        add_window_leg(&pool, kept_by, user_id).await;
+        let trains_id: i64 =
+            sqlx::query_scalar("SELECT trains_id FROM train_subscriptions WHERE id = $1")
+                .bind(tracking_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read trains_id");
+        let (first, _) = track_on_its_own(&pool, trains_id, user_id).await;
+
+        // The multi-leg journey is never the train's own, named or not.
+        for _ in 0..2 {
+            assert!(
+                stop_tracking_train_in(&pool, tracking_id, user_id, Some(&[first, kept_by]))
+                    .await
+                    .expect("stop tracking it")
+            );
+            assert_eq!(
+                own_journeys_listed(&pool, user_id, tracking_id).await,
+                Some(vec![])
+            );
+        }
+
+        let (second, same_id) = track_on_its_own(&pool, trains_id, user_id).await;
+        assert_eq!(same_id, tracking_id, "the train kept its id");
+        for named in [&[first][..], &[]] {
+            assert!(
+                stop_tracking_train_in(&pool, tracking_id, user_id, Some(named))
+                    .await
+                    .expect("the same request again")
+            );
+            assert_eq!(
+                own_journeys_listed(&pool, user_id, tracking_id).await,
+                Some(vec![second]),
+                "named {named:?}"
+            );
+        }
+
+        assert!(
+            stop_tracking_train(&pool, tracking_id, user_id)
+                .await
+                .expect("stop without naming any")
+        );
+        assert_eq!(
+            own_journeys_listed(&pool, user_id, tracking_id).await,
+            Some(vec![])
+        );
 
         cleanup_user(&pool, user_id).await;
     }
