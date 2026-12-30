@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use sqlx::types::Json;
@@ -328,6 +328,25 @@ pub struct StoredPlan {
     /// as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loose_tickets: Option<Vec<LooseTickets>>,
+    /// `no_service` because no train runs, for the notifier to say so. Stored
+    /// as `null` without one, which takes an older one out.
+    #[serde(default)]
+    pub no_trains: Option<NoTrains>,
+}
+
+/// The search that found no train in the day's whole timetable, cancelled and
+/// left ones included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoTrains {
+    /// The regular journey's stations, which can be changed without a new plan.
+    pub origin_crs: String,
+    pub destination_crs: String,
+    /// `depart_after` or `arrive_by`, on the day itself.
+    pub target_kind: String,
+    pub target_time: NaiveTime,
+    /// It kept to the regular journey's vias, avoided stations or operators.
+    pub limited: bool,
 }
 
 impl StoredPlan {
@@ -367,6 +386,7 @@ impl StoredPlan {
                 sweep_leg_ids: self.sweep_leg_ids.clone(),
                 accepted_index,
                 loose_tickets: self.loose_tickets.clone(),
+                no_trains: None,
             },
             _ => Self {
                 sweep_leg_ids: self.sweep_leg_ids.clone(),
@@ -1185,6 +1205,8 @@ async fn note(
     let stored: StoredPlan =
         crate::data::regular_journeys::decode_stored(stored).unwrap_or_default();
     let mut plan = stored.after_edit(gone, day, &edits.added);
+    // Found for the day as it was.
+    plan.no_trains = None;
     if plan.choice.is_none() && status.as_deref() == Some("suggested") {
         status = Some("pending".to_string());
     }
@@ -1372,7 +1394,6 @@ pub async fn committed_trains(
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveTime;
 
     use super::*;
     use crate::data::regular_journeys::UsualItineraryLeg;
@@ -1513,6 +1534,7 @@ mod tests {
             sweep_leg_ids: vec![7],
             accepted_index: None,
             loose_tickets: None,
+            no_trains: None,
         };
         let value = serde_json::to_value(&plan).unwrap();
         assert_eq!(value["reason"], "same_operator");
@@ -1671,6 +1693,7 @@ mod tests {
             sweep_leg_ids: vec![7],
             accepted_index: None,
             loose_tickets: None,
+            no_trains: None,
         };
         let gone = [removed("train", "WOK", "WAT")];
         let day = [day_leg(2, Some("LBG"), (8, 40), (8, 45))];

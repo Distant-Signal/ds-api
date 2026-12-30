@@ -21,6 +21,8 @@ const USER: &str = "TEST-REGULAR-PLAN-USER";
 const DATE: &str = "2099-07-07";
 /// The STP cancellation test's own day (it changes the timetable).
 const STP_DATE: &str = "2099-07-14";
+/// The day before it.
+const EVE_OF_STP: &str = "2099-07-13";
 /// A day with no timetable.
 const UNPUBLISHED_DATE: &str = "2099-07-08";
 
@@ -53,7 +55,7 @@ async fn cleanup(pool: &PgPool) -> FixtureCleanup {
         format!("DELETE FROM users WHERE id = '{USER}'"),
         "DELETE FROM tiploc_crs WHERE tiploc IN ('RGTSTA', 'RGTSTB', 'RGTSTX')".to_string(),
     ];
-    for date in [DATE, STP_DATE, UNPUBLISHED_DATE] {
+    for date in [DATE, EVE_OF_STP, STP_DATE, UNPUBLISHED_DATE] {
         statements.extend([
             format!("DELETE FROM trains WHERE service_date = '{date}'"),
             format!("DELETE FROM schedule_calling_points_full WHERE service_date = '{date}'"),
@@ -1027,7 +1029,7 @@ async fn the_sweeps_slot_is_not_the_break_sweeps_or_a_users() {
     seed_timetable(&pool, DATE).await;
     let _break_slot = crate::routes::trips::hold_break_sweep_slot().await;
     let _user_slots = crate::routes::trips::hold_request_slots().await;
-    let query = crate::routes::trips::ReplanQuery::depart_after(
+    let query = ReplanQuery::depart_after(
         "ZPA".to_string(),
         "ZPB".to_string(),
         day(DATE),
@@ -1880,6 +1882,202 @@ async fn withdraw_every_direct_train(owner: &PgPool) {
     }
     for uid in ["RG0001", "RG0002", "RG0003"] {
         withdraw(owner, uid).await;
+    }
+}
+
+/// A day nobody edited, planned at 05:10, whose timetable has no train there
+/// says so, with the target and whether the search was limited. One whose
+/// trains are cancelled or have left doesn't, nor one its owner edits.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_day_says_when_the_timetable_has_no_train() {
+    let pool = connect().await;
+    let date = day(STP_DATE);
+    let none = |limited: bool| {
+        serde_json::json!({"originCrs": "ZPA", "destinationCrs": "ZPB",
+                           "targetKind": "arrive_by", "targetTime": "09:00:00",
+                           "limited": limited})
+    };
+    for (case, reason) in [
+        ("withdrawn", none(false)),
+        ("operators avoided", none(true)),
+        ("a sleeper", Value::Null),
+        ("a sleeper there too late", none(false)),
+        ("no timetable the day before", Value::Null),
+        ("cancelled", Value::Null),
+        ("left", Value::Null),
+    ] {
+        let _cleanup = cleanup(&pool).await;
+        seed_timetable(&pool, STP_DATE).await;
+        if case != "no timetable the day before" {
+            seed_timetable(&pool, EVE_OF_STP).await;
+        }
+        seed_user(&pool).await;
+        let (owner, _publishes) = publisher(&pool).await;
+        let journey = occurrence(&pool, "auto", "arrive_by", "09:00", USUAL, date).await;
+        let sweep =
+            async |now: DateTime<Utc>| run_sweep(&app(&pool), &config(), now).await.expect("sweep");
+        let mut at = london(date, 5, 10);
+        match case {
+            "withdrawn" | "no timetable the day before" => {
+                withdraw_every_direct_train(&owner).await;
+            }
+            "a sleeper" => {
+                seed_sleeper(&pool, "08:45").await;
+                withdraw_every_direct_train(&owner).await;
+            }
+            "a sleeper there too late" => {
+                seed_sleeper(&pool, "09:05").await;
+                withdraw_every_direct_train(&owner).await;
+            }
+            "operators avoided" => {
+                exec(
+                    &pool,
+                    &format!(
+                        "UPDATE journey_templates \
+                         SET plan_options = '{{\"avoidOperator\": \"SW,GW\"}}' \
+                         WHERE user_id = '{USER}'"
+                    ),
+                )
+                .await;
+            }
+            "cancelled" => {
+                for (uid, ..) in TRAINS {
+                    let train = crate::data::trains::find_or_create_train(&pool, uid, date)
+                        .await
+                        .expect("train");
+                    sqlx::query(
+                        "INSERT INTO train_current_state (trains_id, status, updated_at) \
+                         VALUES ($1, 'cancelled', $2)",
+                    )
+                    .bind(train)
+                    .bind(at)
+                    .execute(&pool)
+                    .await
+                    .expect("cancel");
+                }
+                publish(&owner, "cancelled").await;
+            }
+            _ => {
+                let swept = sweep(evening_before(date)).await;
+                assert_eq!(swept.committed, 1, "{case}: {swept:?}");
+                assert_eq!(legs_of(&pool, journey).await, [auto("RG0002")]);
+                cancel_the_usual_train(&owner).await;
+                at = london(date, 8, 11);
+            }
+        }
+        let _now = crate::routes::pin_london_now_for_tests(at);
+        let swept = sweep(at).await;
+        assert_eq!(swept.no_service, 1, "{case}: {swept:?}");
+        let (status, plan) = plan_of(&pool, journey).await;
+        assert_eq!(status.as_deref(), Some("no_service"), "{case}");
+        assert_eq!(plan["noTrains"], reason, "{case}: {plan}");
+
+        let first = leg_ids(&pool, journey).await[0];
+        let ride = bus("Home", "Regular A", london(date, 8, 20));
+        add_leg(&pool, journey, &ride, Some(first)).await;
+        let (_, plan) = plan_of(&pool, journey).await;
+        assert_eq!(plan["noTrains"], Value::Null, "{case}, edited: {plan}");
+    }
+}
+
+/// A train of [`EVE_OF_STP`] from RGTSTX at 21:00, at ZPA from 07:39 to 07:43 on
+/// [`STP_DATE`] and at ZPB at `arrives`.
+async fn seed_sleeper(pool: &PgPool, arrives: &str) {
+    for statement in [
+        "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+         VALUES ('RGTSTX', 'ZPX', 'Regular X', 'RGX', 1) ON CONFLICT DO NOTHING"
+            .to_string(),
+        format!(
+            "INSERT INTO schedule_calling_points_full \
+                 (service_date, uid, seq, tiploc, kind, booked_departure, public_departure, \
+                  booked_arrival, public_arrival, day_offset, can_board, can_alight) VALUES \
+             ('{EVE_OF_STP}', 'RG8001', 1, 'RGTSTX', 'origin', '21:00', '21:00', NULL, NULL, \
+              0, TRUE, TRUE), \
+             ('{EVE_OF_STP}', 'RG8001', 2, 'RGTSTA', 'intermediate', '07:43', '07:43', '07:39', \
+              '07:39', 1, TRUE, TRUE), \
+             ('{EVE_OF_STP}', 'RG8001', 3, 'RGTSTB', 'terminate', NULL, NULL, '{arrives}', \
+              '{arrives}', 1, TRUE, TRUE)"
+        ),
+        format!(
+            "INSERT INTO schedule_services (service_date, uid, mode, stp, operator_atoc) \
+             VALUES ('{EVE_OF_STP}', 'RG8001', 'train', 'P', 'CS')"
+        ),
+    ] {
+        exec(pool, &statement).await;
+    }
+}
+
+/// A day said to have no train no longer says so once a publish brings back
+/// trains that have already left.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn trains_that_come_back_take_the_reason_out() {
+    let pool = connect().await;
+    let date = day(STP_DATE);
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, STP_DATE).await;
+    seed_timetable(&pool, EVE_OF_STP).await;
+    seed_user(&pool).await;
+    let (owner, _publishes) = publisher(&pool).await;
+    withdraw_every_direct_train(&owner).await;
+    let journey = occurrence(&pool, "auto", "arrive_by", "09:00", USUAL, date).await;
+    let sweep =
+        async |now: DateTime<Utc>| run_sweep(&app(&pool), &config(), now).await.expect("sweep");
+    let swept = sweep(evening_before(date)).await;
+    assert_eq!(swept.no_service, 1, "{swept:?}");
+    let (_, plan) = plan_of(&pool, journey).await;
+    assert!(plan["noTrains"].is_object(), "{plan}");
+
+    clear_timetable(&owner).await;
+    seed_timetable(&pool, STP_DATE).await;
+    publish(&owner, "back").await;
+    let at = london(date, 8, 20);
+    let _now = crate::routes::pin_london_now_for_tests(at);
+    let swept = sweep(at).await;
+    assert_eq!(swept.pending, 1, "{swept:?}");
+    let (status, plan) = plan_of(&pool, journey).await;
+    assert_eq!(status.as_deref(), Some("no_service"), "{plan}");
+    assert_eq!(plan["noTrains"], Value::Null, "{plan}");
+}
+
+/// Trains of the next date can do for a target on the next day, and those of
+/// the night before for one in the small hours: a day whose own timetable has
+/// none doesn't say that there are none.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_target_another_dates_trains_can_do_for_gets_no_reason() {
+    let pool = connect().await;
+    let date = day(STP_DATE);
+    for (kind, time, offset, said) in [
+        ("depart_after", "07:45", 1, false),
+        ("arrive_by", "00:30", 1, false),
+        ("arrive_by", "00:30", 0, false),
+        ("arrive_by", "03:59", 0, false),
+        ("arrive_by", "04:00", 0, true),
+    ] {
+        let case = format!("{kind} {time} +{offset}");
+        let _cleanup = cleanup(&pool).await;
+        seed_timetable(&pool, STP_DATE).await;
+        seed_timetable(&pool, EVE_OF_STP).await;
+        seed_user(&pool).await;
+        let (owner, _publishes) = publisher(&pool).await;
+        withdraw_every_direct_train(&owner).await;
+        let journey = occurrence(&pool, "auto", kind, time, USUAL, date).await;
+        exec(
+            &pool,
+            &format!(
+                "UPDATE journey_templates SET target_day_offset = {offset} \
+                 WHERE user_id = '{USER}'"
+            ),
+        )
+        .await;
+        let swept = run_sweep(&app(&pool), &config(), evening_before(date))
+            .await
+            .expect("sweep");
+        assert_eq!(swept.no_service, 1, "{case}: {swept:?}");
+        let (_, plan) = plan_of(&pool, journey).await;
+        assert_eq!(plan["noTrains"].is_object(), said, "{case}: {plan}");
     }
 }
 
