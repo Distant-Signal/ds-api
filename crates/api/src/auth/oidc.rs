@@ -276,11 +276,53 @@ pub struct ExchangedLogin {
 }
 
 /// Prefix of the `state` of a login that forced re-authentication
-/// (`OidcClient::authorize_url(true)`). The state is stored server-side
+/// (`OidcClient::authorize_url` with `force_reauth`). The state is stored server-side
 /// with the login's other state and echoed back unchanged, so the prefix
 /// carries "this login was a re-authentication" to the callback without
 /// a column of its own.
 pub const REAUTH_STATE_PREFIX: &str = "reauth.";
+
+/// A way of logging in that a client can ask for by name (`with` on
+/// `GET /auth/login`), passed on to the login service as
+/// [`LOGIN_OPTION_PARAM`] so it can lead straight there. Only a hint: a
+/// service that doesn't know it shows its ordinary screen, and the callback
+/// trusts nothing about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginOption {
+    Discord,
+    Google,
+    Microsoft,
+    Staff,
+}
+
+/// The authorize URL's parameter for a [`LoginOption`].
+pub const LOGIN_OPTION_PARAM: &str = "ds_login";
+
+impl LoginOption {
+    /// The option a request names, exactly as spelled here; `None` for
+    /// anything else.
+    #[must_use]
+    pub fn from_param(raw: &str) -> Option<Self> {
+        match raw {
+            "discord" => Some(Self::Discord),
+            "google" => Some(Self::Google),
+            "microsoft" => Some(Self::Microsoft),
+            "staff" => Some(Self::Staff),
+            _ => None,
+        }
+    }
+
+    /// The value sent as [`LOGIN_OPTION_PARAM`].
+    #[must_use]
+    pub const fn as_param(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::Google => "google",
+            Self::Microsoft => "microsoft",
+            Self::Staff => "staff",
+        }
+    }
+}
 
 /// Whether a login whose ID token carries `auth_time` was a fresh
 /// authentication: at most `window` before `now`. An absent `auth_time`
@@ -505,9 +547,14 @@ impl OidcClient {
     /// `state` is marked ([`REAUTH_STATE_PREFIX`]) so the callback knows to
     /// check the ID token's `auth_time`. It is how an account deletion
     /// gets the recent login it requires.
+    ///
+    /// `option` is the way of logging in the user already chose, if any. A
+    /// forced login leaves it out: that one always starts at the provider's
+    /// ordinary screen.
     pub async fn authorize_url(
         &self,
         force_reauth: bool,
+        option: Option<LoginOption>,
     ) -> Result<(Url, PkceCodeVerifier, CsrfToken, Nonce)> {
         let client = self.client().await?;
         let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
@@ -527,6 +574,9 @@ impl OidcClient {
             request = request
                 .add_prompt(CoreAuthPrompt::Login)
                 .set_max_age(std::time::Duration::ZERO);
+        }
+        if let Some(option) = option.filter(|_| !force_reauth) {
+            request = request.add_extra_param(LOGIN_OPTION_PARAM, option.as_param());
         }
         let (url, csrf_state, nonce) = request
             // No `email` scope: nothing in this app reads an email address
@@ -620,6 +670,68 @@ mod tests {
             window
         ));
         assert!(auth_time_is_fresh(None, now, window));
+    }
+
+    #[test]
+    fn only_the_known_login_options_are_taken() {
+        for name in ["discord", "google", "microsoft", "staff"] {
+            assert_eq!(
+                LoginOption::from_param(name).map(LoginOption::as_param),
+                Some(name)
+            );
+        }
+        for name in ["", "Discord", " discord", "github", "discord&prompt=none"] {
+            assert_eq!(LoginOption::from_param(name), None, "{name:?}");
+        }
+    }
+
+    /// The query of the authorize URL a login leads to.
+    async fn authorize_query(
+        force_reauth: bool,
+        option: Option<LoginOption>,
+    ) -> Vec<(String, String)> {
+        let (server, _) = crate::auth::internal_oauth::test_support::mock_authentik().await;
+        let client = OidcClient::new(OidcConfig {
+            issuer_url: server.uri(),
+            client_id: "test-client".to_string(),
+            client_secret: "test-secret".to_string(),
+            redirect_url: "https://example.invalid/callback".to_string(),
+        })
+        .unwrap();
+        let (url, ..) = client.authorize_url(force_reauth, option).await.unwrap();
+        url.query_pairs().into_owned().collect()
+    }
+
+    fn values<'a>(query: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+        query
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_login_names_no_option() {
+        let query = authorize_query(false, None).await;
+        assert_eq!(values(&query, "client_id"), ["test-client"]);
+        assert_eq!(values(&query, LOGIN_OPTION_PARAM), [""; 0]);
+        assert_eq!(values(&query, "prompt"), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_login_option_is_passed_on() {
+        let query = authorize_query(false, Some(LoginOption::Google)).await;
+        assert_eq!(values(&query, LOGIN_OPTION_PARAM), ["google"]);
+        assert_eq!(values(&query, "prompt"), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_forced_login_leaves_the_option_out() {
+        let query = authorize_query(true, Some(LoginOption::Google)).await;
+        assert_eq!(values(&query, LOGIN_OPTION_PARAM), [""; 0]);
+        assert_eq!(values(&query, "prompt"), ["login"]);
+        assert_eq!(values(&query, "max_age"), ["0"]);
+        assert!(values(&query, "state")[0].starts_with(REAUTH_STATE_PREFIX));
     }
 
     fn claims_with_groups(groups: Option<Vec<String>>) -> RawClaims {

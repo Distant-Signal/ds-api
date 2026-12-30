@@ -74,6 +74,7 @@ SQLX_TEST_SKIPS = (
     "line_timetable::db_tests",
     "no_trains::db_tests",
     "operator_groups::db_tests",
+    "routes::auth::login_db_tests",
     "routes::auth::logout_everywhere_db_tests",
     "routes::station_board::db_tests",
     "routes::departures::group_sqlx_tests",
