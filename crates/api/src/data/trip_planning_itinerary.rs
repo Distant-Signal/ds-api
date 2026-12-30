@@ -11,6 +11,7 @@
 //! waypoint-chaining choices below.
 
 use chrono::{NaiveDate, NaiveTime};
+use common::time::Day;
 use schedule_query::InterchangeData;
 use trip_planner::options::Direction;
 use trip_planner::{
@@ -2742,6 +2743,7 @@ fn latest_walk_start(
     interchange: &InterchangeData,
     date: NaiveDate,
 ) -> Option<u32> {
+    let date = Day::from(date);
     let mut total = 0;
     let mut links = Vec::new();
     for leg in walks {
@@ -2804,6 +2806,7 @@ fn latest_waiting_start(
     interchange: &InterchangeData,
     date: NaiveDate,
 ) -> Option<u32> {
+    let date = Day::from(date);
     walks.iter().rev().try_fold(there_by, |by, leg| {
         let Some((rows, minutes)) = transfer_links(leg, interchange) else {
             return Some(by);
@@ -2815,7 +2818,7 @@ fn latest_waiting_start(
     })
 }
 
-fn runs_at(rows: &[&schedule_query::FixedLink], date: NaiveDate, start: u32) -> bool {
+fn runs_at(rows: &[&schedule_query::FixedLink], date: Day, start: u32) -> bool {
     let window = schedule_query::LinkWindow::new(date, start);
     rows.iter().any(|link| window.applies(link))
 }
@@ -2831,6 +2834,7 @@ pub fn transfer_end(
     let Some((rows, minutes)) = transfer_links(leg, interchange) else {
         return at;
     };
+    let date = Day::from(date);
     let start = (at..at + 1440)
         .find(|start| rows.is_empty() || runs_at(&rows, date, *start))
         .unwrap_or(at);
@@ -4911,9 +4915,10 @@ mod tests {
         // F1 runs EUSTON -> (passes WATFDJ) -> MANCPIC; S1 is slower via
         // MILTNKC. The pass row only exists in the calling points, so this
         // builds the connections and the pass index from them.
+        use common::time::ClockTime;
         use schedule_query::CallingPointForConnections as Cp;
-        let at = |t: &str| Some(t.parse::<NaiveTime>().unwrap());
-        let cp = |tiploc: &str, arr: Option<NaiveTime>, dep: Option<NaiveTime>| Cp {
+        let at = |t: &str| Some(t.parse::<ClockTime>().unwrap());
+        let cp = |tiploc: &str, arr: Option<ClockTime>, dep: Option<ClockTime>| Cp {
             tiploc: tiploc.to_string(),
             booked_arrival: arr,
             booked_departure: dep,
@@ -5322,8 +5327,9 @@ mod tests {
     fn day(
         trains: &[(&str, Calls<'_>)],
     ) -> (Vec<schedule_query::Connection>, schedule_query::PassIndex) {
+        use common::time::ClockTime;
         use schedule_query::CallingPointForConnections as Cp;
-        let at = |t: Option<&str>| t.map(|t| t.parse::<NaiveTime>().unwrap());
+        let at = |t: Option<&str>| t.map(|t| t.parse::<ClockTime>().unwrap());
         let schedules: Vec<(&str, Vec<Cp>)> = trains
             .iter()
             .map(|(uid, calls)| {

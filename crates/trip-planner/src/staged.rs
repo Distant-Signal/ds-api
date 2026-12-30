@@ -64,6 +64,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::rc::Rc;
 
 use chrono::NaiveDate;
+use ds_time::Day;
 use schedule_query::{
     ChangeTime, Connection, FixedLink, InterchangeData, LinkWindow, StopCode, TripCode,
     links_in_lookup_order, minimum_change_time, normalize_tiploc, sibling_tiplocs,
@@ -312,7 +313,7 @@ struct Forward<'a> {
     restrictions: Option<&'a Restrictions>,
     vias: Option<&'a Vias>,
     grid: Grid,
-    date: NaiveDate,
+    date: Day,
     /// The origin's and destination's TIPLOCs, by normalized code.
     origin: FxSet<StopCode>,
     destinations: FxSet<StopCode>,
@@ -352,7 +353,7 @@ impl<'a> Forward<'a> {
             restrictions,
             vias: options.vias,
             grid: Grid::new(options.waypoints.len(), options.vias),
-            date: options.date,
+            date: options.date.into(),
             origin: codes(options.from_tiplocs),
             destinations: codes(options.to_tiplocs),
             targets: options.waypoints.iter().map(|w| set(w)).collect(),

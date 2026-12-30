@@ -179,8 +179,8 @@ impl ScheduleCall {
         };
         let arrival_day = u8::try_from(self.day_offset).unwrap_or(0);
         let departure_day = schedule_query::records::departure_day_offset(
-            self.booked_arrival,
-            Some(departure),
+            common::time::compat::option(self.booked_arrival),
+            Some(departure.into()),
             arrival_day,
         );
         departure == scheduled && i16::from(departure_day) == day_offset

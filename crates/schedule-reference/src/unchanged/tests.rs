@@ -672,8 +672,8 @@ fn a_digest_does_not_depend_on_the_index_order() {
             let index = schedule_query::ScheduleIndex::from_text(&timetable.mca());
             let departures = sorted_departures(schedule_query::departures_by_destination_crs(
                 &index,
-                today,
-                NaiveTime::MIN,
+                today.into(),
+                common::time::ClockTime::MIN,
                 &crs,
             ));
             let rows = departures.iter().flat_map(|(crs, departures)| {

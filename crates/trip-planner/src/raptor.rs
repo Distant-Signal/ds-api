@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::NaiveDate;
+use ds_time::Day;
 use schedule_query::{
     ChangeTime, Connection, InterchangeData, LinkWindow, StopCode, TripCode, minimum_change_time,
     normalize_tiploc, sibling_tiplocs,
@@ -179,7 +180,7 @@ struct ReadySource {
 struct Search<'a> {
     interchange: &'a InterchangeData,
     restrictions: Option<&'a Restrictions>,
-    date: NaiveDate,
+    date: Day,
     departure_min: u32,
     modal: ModalBuffer,
     stop_ids: HashMap<&'a str, usize>,
@@ -206,7 +207,7 @@ impl<'a> Search<'a> {
         Self {
             interchange,
             restrictions,
-            date,
+            date: date.into(),
             departure_min,
             modal: ModalBuffer::new(&interchange.modal_change),
             stop_ids: HashMap::new(),

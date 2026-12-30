@@ -1004,8 +1004,8 @@ pub fn trip_calling_points(
             let (departure_time, departure_day) = clock(departure);
             CallingPointForConnections {
                 tiploc: stop.stop_id.clone(),
-                booked_arrival: (seq > 0).then_some(arrival_time),
-                booked_departure: (seq < last).then_some(departure_time),
+                booked_arrival: (seq > 0).then(|| arrival_time.into()),
+                booked_departure: (seq < last).then(|| departure_time.into()),
                 day_offset: if seq > 0 { arrival_day } else { departure_day },
                 can_board: stop.pickup != 1,
                 can_alight: stop.drop_off != 1,

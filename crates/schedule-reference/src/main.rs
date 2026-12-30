@@ -1777,7 +1777,7 @@ fn log_new_unresolved_booked_tiplocs(
         })
         .collect();
 
-    for tiploc in schedule_query::unresolved_booked_tiplocs(index, today, &tiploc_to_crs) {
+    for tiploc in schedule_query::unresolved_booked_tiplocs(index, today.into(), &tiploc_to_crs) {
         if !UNRESOLVED_TIPLOC_LOG.should_log(&tiploc) {
             continue;
         }
@@ -2055,7 +2055,7 @@ async fn publish_schedule_line_population(
         }
         let mut day = schedule_query::DayTrains::new();
         for uid in index.uids() {
-            if let Some(resolved) = index.schedule_for_uid(uid, date) {
+            if let Some(resolved) = index.schedule_for_uid(uid, date.into()) {
                 day.push(&resolved);
             }
         }
@@ -2113,7 +2113,7 @@ fn line_population_entries(
         .members
         .iter()
         .filter_map(|(train, membership)| {
-            let resolved = index.schedule_for_uid(day.uid(*train), date)?;
+            let resolved = index.schedule_for_uid(day.uid(*train), date.into())?;
             let mut entry = schedule_query::LinePopulationEntry::from(resolved);
             entry.line_due = schedule_query::line_due(&entry.calling_points, |tiploc| {
                 members.station_tiplocs.contains(tiploc)
@@ -2319,7 +2319,7 @@ async fn publish_schedule_network_departures(
         .collect();
     let now = london_local_time_now();
 
-    let by_crs = schedule_query::departures_by_crs(index, today, now, &tiploc_to_crs);
+    let by_crs = schedule_query::departures_by_crs(index, today.into(), now.into(), &tiploc_to_crs);
     let rows = schedule_network_departures_rows(by_crs, today);
 
     match publish_with_retry(sink, &config.publish_retry, &key, async || {
@@ -2540,14 +2540,14 @@ async fn publish_schedule_destination_departures(
         .collect();
     // Midnight, i.e. no publish-time `now`-forward filter at all -- see this
     // function's own doc comment, point 1. Deliberate; do not "fix".
-    let now = chrono::NaiveTime::MIN;
+    let now = common::time::ClockTime::MIN;
 
     // Rebuilt from the index on every attempt: the rows are produced lazily
     // and consumed by the publish, and each attempt is a fresh diff publish
     // under a new `publish_id` (see `publish_with_retry`).
     let result = publish_with_retry(sink, &config.publish_retry, &key, async || {
         let by_destination =
-            schedule_query::departures_by_destination_crs(index, today, now, &tiploc_to_crs);
+            schedule_query::departures_by_destination_crs(index, today.into(), now, &tiploc_to_crs);
         if let Some(unchanged) = unchanged.as_deref_mut() {
             let sorted = unchanged::sorted_departures(by_destination);
             return unchanged
@@ -2660,7 +2660,7 @@ fn calling_point_rows_of<'a>(
     uids: impl Iterator<Item = &'a str> + 'a,
     date: chrono::NaiveDate,
 ) -> impl Iterator<Item = serde_json::Value> + 'a {
-    uids.filter_map(move |uid| index.schedule_for_uid(uid, date))
+    uids.filter_map(move |uid| index.schedule_for_uid(uid, date.into()))
         .filter(|resolved| !resolved.cancelled)
         .flat_map(move |resolved| {
             // Every call a passenger may use in EITHER direction (a
@@ -2804,7 +2804,7 @@ fn schedule_services_rows(
 ) -> Vec<serde_json::Value> {
     let mut resolved: Vec<schedule_query::ResolvedSchedule> = index
         .uids()
-        .filter_map(|uid| index.schedule_for_uid(uid, date))
+        .filter_map(|uid| index.schedule_for_uid(uid, date.into()))
         .filter(|resolved| !resolved.cancelled)
         .collect();
     resolved.sort_unstable_by(|a, b| a.uid.cmp(&b.uid));
@@ -2883,7 +2883,7 @@ fn schedule_associations_rows(
     date: chrono::NaiveDate,
 ) -> Vec<serde_json::Value> {
     associations
-        .on_date(date)
+        .on_date(date.into())
         .into_iter()
         .map(|association| {
             serde_json::json!({
@@ -3810,7 +3810,7 @@ mod poll_once_tests {
             .rev() // deliberately out of order
             .map(|hour| schedule_query::ScheduleDeparture {
                 uid: format!("U{hour:05}"),
-                scheduled: chrono::NaiveTime::from_hms_opt(hour, 0, 0).unwrap(),
+                scheduled: common::time::ClockTime::from_hms_opt(hour, 0, 0).unwrap(),
                 day_offset: 0,
                 destination_crs: None,
                 public_departure: None,
@@ -3851,14 +3851,14 @@ mod poll_once_tests {
             vec![
                 schedule_query::ScheduleDeparture {
                     uid: "F49687".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(0, 7, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(0, 7, 0).unwrap(),
                     day_offset: 1,
                     destination_crs: Some("SNF".to_string()),
                     public_departure: None,
                 },
                 schedule_query::ScheduleDeparture {
                     uid: "C11052".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(23, 50, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(23, 50, 0).unwrap(),
                     day_offset: 0,
                     destination_crs: Some("CRE".to_string()),
                     public_departure: None,
@@ -3896,7 +3896,7 @@ mod poll_once_tests {
         let mut departures: Vec<schedule_query::ScheduleDeparture> = (0..10)
             .map(|hour| schedule_query::ScheduleDeparture {
                 uid: format!("SAME-DAY-{hour:02}"),
-                scheduled: chrono::NaiveTime::from_hms_opt(hour, 0, 0).unwrap(),
+                scheduled: common::time::ClockTime::from_hms_opt(hour, 0, 0).unwrap(),
                 day_offset: 0,
                 destination_crs: None,
                 public_departure: None,
@@ -3904,7 +3904,7 @@ mod poll_once_tests {
             .collect();
         departures.push(schedule_query::ScheduleDeparture {
             uid: "OVERNIGHT".to_string(),
-            scheduled: chrono::NaiveTime::from_hms_opt(0, 7, 0).unwrap(),
+            scheduled: common::time::ClockTime::from_hms_opt(0, 7, 0).unwrap(),
             day_offset: 1,
             destination_crs: None,
             public_departure: None,
@@ -3949,7 +3949,7 @@ mod poll_once_tests {
             "EUS".to_string(),
             vec![schedule_query::ScheduleDeparture {
                 uid: "U1".to_string(),
-                scheduled: chrono::NaiveTime::from_hms_opt(8, 0, 0).unwrap(),
+                scheduled: common::time::ClockTime::from_hms_opt(8, 0, 0).unwrap(),
                 day_offset: 0,
                 destination_crs: Some("CRE".to_string()),
                 public_departure: None,
@@ -3959,7 +3959,7 @@ mod poll_once_tests {
             "WAT".to_string(),
             vec![schedule_query::ScheduleDeparture {
                 uid: "U2".to_string(),
-                scheduled: chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                scheduled: common::time::ClockTime::from_hms_opt(9, 0, 0).unwrap(),
                 day_offset: 0,
                 destination_crs: None,
                 public_departure: None,
@@ -3992,7 +3992,7 @@ mod poll_once_tests {
             "BKG".to_string(),
             vec![schedule_query::ScheduleDeparture {
                 uid: "F49687".to_string(),
-                scheduled: chrono::NaiveTime::from_hms_opt(0, 7, 0).unwrap(),
+                scheduled: common::time::ClockTime::from_hms_opt(0, 7, 0).unwrap(),
                 day_offset: 1,
                 destination_crs: Some("SNF".to_string()),
                 public_departure: None,
@@ -4024,7 +4024,7 @@ mod poll_once_tests {
                 schedule_query::DestinationDeparture {
                     uid: "U1".to_string(),
                     origin_crs: "EUS".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(8, 22, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(8, 22, 0).unwrap(),
                     day_offset: 0,
                     true_origin_crs: None,
                     calling_point_arrival: None,
@@ -4042,7 +4042,7 @@ mod poll_once_tests {
                 schedule_query::DestinationDeparture {
                     uid: "U1".to_string(),
                     origin_crs: "CRE".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(10, 5, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(10, 5, 0).unwrap(),
                     day_offset: 0,
                     true_origin_crs: None,
                     calling_point_arrival: None,
@@ -4064,7 +4064,7 @@ mod poll_once_tests {
             vec![schedule_query::DestinationDeparture {
                 uid: "U2".to_string(),
                 origin_crs: "KGX".to_string(),
-                scheduled: chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                scheduled: common::time::ClockTime::from_hms_opt(9, 0, 0).unwrap(),
                 day_offset: 0,
                 true_origin_crs: None,
                 calling_point_arrival: None,
@@ -4164,7 +4164,7 @@ mod poll_once_tests {
                 schedule_query::DestinationDeparture {
                     uid: "C11052".to_string(),
                     origin_crs: "EUS".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(8, 22, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(8, 22, 0).unwrap(),
                     day_offset: 0,
                     true_origin_crs: Some("EUS".to_string()),
                     calling_point_arrival: None,
@@ -4182,7 +4182,7 @@ mod poll_once_tests {
                 schedule_query::DestinationDeparture {
                     uid: "C11052".to_string(),
                     origin_crs: "CRE".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(10, 5, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(10, 5, 0).unwrap(),
                     day_offset: 0,
                     true_origin_crs: None,
                     calling_point_arrival: None,
@@ -4231,11 +4231,13 @@ mod poll_once_tests {
                 schedule_query::DestinationDeparture {
                     uid: "C11052".to_string(),
                     origin_crs: "EUS".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(8, 22, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(8, 22, 0).unwrap(),
                     day_offset: 0,
                     true_origin_crs: Some("EUS".to_string()),
                     calling_point_arrival: None,
-                    destination_arrival: Some(chrono::NaiveTime::from_hms_opt(11, 30, 0).unwrap()),
+                    destination_arrival: Some(
+                        common::time::ClockTime::from_hms_opt(11, 30, 0).unwrap(),
+                    ),
                     destination_arrival_day_offset: 0,
                     operator_atoc: None,
                     headcode: None,
@@ -4249,7 +4251,7 @@ mod poll_once_tests {
                 schedule_query::DestinationDeparture {
                     uid: "C99999".to_string(),
                     origin_crs: "CRE".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(9, 0, 0).unwrap(),
                     day_offset: 0,
                     true_origin_crs: None,
                     calling_point_arrival: None,
@@ -4299,8 +4301,11 @@ mod poll_once_tests {
                 uid: format!("U{i:05}"),
                 origin_crs: if i % 2 == 0 { "EUS" } else { "CRE" }.to_string(),
                 // Seconds since midnight, wrapped into a real 24h clock.
-                scheduled: chrono::NaiveTime::from_num_seconds_from_midnight_opt(i % 86_400, 0)
-                    .unwrap(),
+                scheduled: common::time::ClockTime::from_num_seconds_from_midnight_opt(
+                    i % 86_400,
+                    0,
+                )
+                .unwrap(),
                 day_offset: 0,
                 true_origin_crs: None,
                 calling_point_arrival: None,
@@ -4344,7 +4349,7 @@ mod poll_once_tests {
                 schedule_query::DestinationDeparture {
                     uid: "LATE".to_string(),
                     origin_crs: "EUS".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(23, 0, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(23, 0, 0).unwrap(),
                     day_offset: 0,
                     true_origin_crs: None,
                     calling_point_arrival: None,
@@ -4362,7 +4367,7 @@ mod poll_once_tests {
                 schedule_query::DestinationDeparture {
                     uid: "EARLY".to_string(),
                     origin_crs: "EUS".to_string(),
-                    scheduled: chrono::NaiveTime::from_hms_opt(1, 0, 0).unwrap(),
+                    scheduled: common::time::ClockTime::from_hms_opt(1, 0, 0).unwrap(),
                     day_offset: 0,
                     true_origin_crs: None,
                     calling_point_arrival: None,
@@ -4661,10 +4666,10 @@ LTWVRMPTN 2211 22113     TF";
                 .collect()
         }
 
-        fn time(value: &serde_json::Value) -> Option<chrono::NaiveTime> {
+        fn time(value: &serde_json::Value) -> Option<common::time::ClockTime> {
             value
                 .as_str()
-                .map(|s| chrono::NaiveTime::parse_from_str(s, "%H:%M:%S").unwrap())
+                .map(|s| common::time::ClockTime::parse_from_str(s, "%H:%M:%S").unwrap())
         }
 
         /// The published rows, turned into the planner's connection array the
@@ -4723,7 +4728,7 @@ LTWVRMPTN 2211 22113     TF";
         #[test]
         fn the_parser_keeps_both_stops_and_their_public_times() {
             let index = index();
-            let c01372 = index.schedule_for_uid("C01372", date()).unwrap();
+            let c01372 = index.schedule_for_uid("C01372", date().into()).unwrap();
             let motherwell = c01372
                 .calling_points
                 .iter()
@@ -4732,11 +4737,11 @@ LTWVRMPTN 2211 22113     TF";
             assert_eq!(motherwell.activity.trim(), "D");
             assert_eq!(
                 motherwell.public_arrival,
-                chrono::NaiveTime::from_hms_opt(17, 1, 0)
+                common::time::ClockTime::from_hms_opt(17, 1, 0)
             );
             assert_eq!(motherwell.public_departure, None, "D: no public departure");
 
-            let c01355 = index.schedule_for_uid("C01355", date()).unwrap();
+            let c01355 = index.schedule_for_uid("C01355", date().into()).unwrap();
             let watford = c01355
                 .calling_points
                 .iter()
@@ -4746,7 +4751,7 @@ LTWVRMPTN 2211 22113     TF";
             assert_eq!(watford.public_arrival, None, "U: no public arrival");
             assert_eq!(
                 watford.public_departure,
-                chrono::NaiveTime::from_hms_opt(20, 31, 0)
+                common::time::ClockTime::from_hms_opt(20, 31, 0)
             );
         }
 
@@ -4848,8 +4853,8 @@ LTWVRMPTN 2211 22113     TF";
             .collect();
             let by_crs = schedule_query::departures_by_crs(
                 &index(),
-                date(),
-                chrono::NaiveTime::MIN,
+                date().into(),
+                common::time::ClockTime::MIN,
                 &tiploc_to_crs,
             );
             let uids_at = |crs: &str| -> Vec<String> {
@@ -6116,9 +6121,9 @@ mod schedule_index_from_file_tests {
         let from_text = schedule_query::ScheduleIndex::from_text(&lines.join("\n"));
 
         let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 17).unwrap();
-        let resolved = streamed.schedule_for_uid("C00573", date);
+        let resolved = streamed.schedule_for_uid("C00573", date.into());
         assert!(resolved.is_some());
-        assert_eq!(resolved, from_text.schedule_for_uid("C00573", date));
+        assert_eq!(resolved, from_text.schedule_for_uid("C00573", date.into()));
         let streamed_resolved = resolved.unwrap();
         assert_eq!(streamed_resolved.calling_points.len(), 3);
         assert_eq!(streamed_resolved.operator_atoc.as_deref(), Some("SR"));
@@ -7087,7 +7092,7 @@ mod schedule_associations_tests {
         let file = tempfile::NamedTempFile::new().expect("temp file");
         std::fs::write(file.path(), aa_line("M00001", "A00001", 'P')).expect("write");
         let (_, associations) = build_schedule_index_from_file(file.path()).expect("read");
-        assert_eq!(associations.on_date(day()).len(), 1);
+        assert_eq!(associations.on_date(day().into()).len(), 1);
     }
 }
 

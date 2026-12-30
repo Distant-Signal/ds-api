@@ -458,7 +458,7 @@ fn required_change(
                 interchange,
                 from_crs,
                 &next.board_crs,
-                local.date_naive(),
+                local.date_naive().into(),
                 local.hour() * 60 + local.minute(),
             )?;
             let link_minutes = u32::try_from(link.minutes.max(0)).unwrap_or(0);

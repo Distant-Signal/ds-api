@@ -48,6 +48,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 
 use chrono::NaiveDate;
+use ds_time::Day;
 use schedule_query::{
     Connection, FixedLink, InterchangeData, LinkWindow, StopCode, TripCode, fixed_links_between,
     normalize_tiploc, sibling_tiplocs, station_links_from, station_member_crs,
@@ -124,7 +125,7 @@ struct Reverse<'a> {
     restrictions: Option<&'a Restrictions>,
     vias: Option<&'a Vias>,
     grid: Grid,
-    date: NaiveDate,
+    date: Day,
     /// The origin's TIPLOCs, by normalized code.
     origin: FxSet<StopCode>,
     /// `targets[s]`: waypoint `s`'s TIPLOCs (what `staged::change_minutes`
@@ -202,7 +203,7 @@ impl<'a> Reverse<'a> {
             restrictions,
             vias: options.vias,
             grid: Grid::new(options.waypoints.len(), options.vias),
-            date: options.date,
+            date: options.date.into(),
             origin: codes(options.from_tiplocs),
             targets: options.waypoints.iter().map(|w| set(w)).collect(),
             target_codes: options.waypoints.iter().map(|w| codes(w)).collect(),

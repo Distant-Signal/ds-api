@@ -25,7 +25,8 @@
 
 use std::collections::HashMap;
 
-use chrono::{NaiveDate, NaiveTime};
+use chrono::NaiveDate;
+use ds_time::ClockTime;
 use schedule_query::{CallingPointForConnections, Connection, InterchangeData};
 use trip_planner::{
     ArriveByOptions, JourneyLeg, RaptorOptions, ScanOptions, StagedJourney, StagedOptions, Vias,
@@ -47,8 +48,8 @@ enum Use {
     PickUp,
 }
 
-fn time(hhmm: &str) -> NaiveTime {
-    NaiveTime::parse_from_str(hhmm, "%H:%M").unwrap()
+fn time(hhmm: &str) -> ClockTime {
+    ClockTime::parse_from_str(hhmm, "%H:%M").unwrap()
 }
 
 /// One call. `arr`/`dep` are `HH:MM` (empty for none); `day` is the
@@ -190,7 +191,6 @@ fn interchange() -> InterchangeData {
 
 /// `HH:MM` on day `day` as minutes from the service date's midnight.
 fn min(day: u32, hhmm: &str) -> u32 {
-    use chrono::Timelike;
     day * 1440 + time(hhmm).num_seconds_from_midnight() / 60
 }
 

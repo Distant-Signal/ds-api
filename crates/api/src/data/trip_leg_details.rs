@@ -137,8 +137,8 @@ pub fn apply_leg_details(
             let at = minutes(
                 departure,
                 schedule_query::records::departure_day_offset(
-                    row.booked_arrival,
-                    Some(departure),
+                    common::time::compat::option(row.booked_arrival),
+                    Some(departure.into()),
                     row_day_offset(row),
                 ),
             );

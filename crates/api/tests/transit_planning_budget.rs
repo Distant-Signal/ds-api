@@ -68,8 +68,8 @@ fn crs(i: u64) -> String {
     format!("C{i:04}")
 }
 
-fn time(minutes: u32) -> chrono::NaiveTime {
-    chrono::NaiveTime::from_num_seconds_from_midnight_opt((minutes % 1440) * 60, 0).unwrap()
+fn time(minutes: u32) -> common::time::ClockTime {
+    common::time::ClockTime::from_num_seconds_from_midnight_opt((minutes % 1440) * 60, 0).unwrap()
 }
 
 /// A rail day as the api reads it: calling points by UID.

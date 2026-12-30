@@ -6610,6 +6610,7 @@ mod crs_tiploc_normalization_tests {
 #[cfg(test)]
 mod schedule_destination_departures_query_tests {
     use super::*;
+    use common::time::compat::option;
     use ds_store::test_support::connect as test_pool;
     use ds_store::test_support::destination_departures::{
         delete_day, fixture_date, row, row_with_calling_point_arrival, time,
@@ -8592,8 +8593,8 @@ LTSTAFFRD 1630         TF";
         // the whole rail day, uncapped, exactly like production.
         let by_destination = schedule_query::departures_by_destination_crs(
             &index,
-            date,
-            chrono::NaiveTime::MIN,
+            date.into(),
+            common::time::ClockTime::MIN,
             &tiploc_to_crs,
         );
 
@@ -8615,13 +8616,13 @@ LTSTAFFRD 1630         TF";
                     .map(move |d| ScheduleDestinationDeparturesRow {
                         service_date: date,
                         destination_crs: destination_crs.clone(),
-                        scheduled: d.scheduled,
+                        scheduled: d.scheduled.into(),
                         day_offset: i16::from(d.day_offset),
                         train_uid: d.uid,
                         origin_crs: d.origin_crs,
                         true_origin_crs: d.true_origin_crs,
-                        calling_point_arrival: d.calling_point_arrival,
-                        destination_arrival: d.destination_arrival,
+                        calling_point_arrival: option(d.calling_point_arrival),
+                        destination_arrival: option(d.destination_arrival),
                         destination_arrival_day_offset: i16::from(d.destination_arrival_day_offset),
                         operator_atoc: d.operator_atoc,
                         headcode: d.headcode,
@@ -8729,8 +8730,8 @@ LTSTAFFRD 1630         TF";
         let date = chrono::NaiveDate::from_ymd_opt(2067, 2, 16).expect("valid fixture date");
         let by_destination = schedule_query::departures_by_destination_crs(
             &index,
-            date,
-            chrono::NaiveTime::MIN,
+            date.into(),
+            common::time::ClockTime::MIN,
             &tiploc_to_crs,
         );
 
@@ -8742,13 +8743,13 @@ LTSTAFFRD 1630         TF";
                     .map(move |d| ScheduleDestinationDeparturesRow {
                         service_date: date,
                         destination_crs: destination_crs.clone(),
-                        scheduled: d.scheduled,
+                        scheduled: d.scheduled.into(),
                         day_offset: i16::from(d.day_offset),
                         train_uid: d.uid,
                         origin_crs: d.origin_crs,
                         true_origin_crs: d.true_origin_crs,
-                        calling_point_arrival: d.calling_point_arrival,
-                        destination_arrival: d.destination_arrival,
+                        calling_point_arrival: option(d.calling_point_arrival),
+                        destination_arrival: option(d.destination_arrival),
                         destination_arrival_day_offset: i16::from(d.destination_arrival_day_offset),
                         operator_atoc: d.operator_atoc,
                         headcode: d.headcode,

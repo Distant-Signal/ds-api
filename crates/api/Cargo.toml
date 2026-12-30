@@ -16,7 +16,8 @@ clap = { version = "4.6.1", features = ["derive", "env"] }
 # The checksum on a personal API token (`personal_tokens::token`), so secret
 # scanners and the api can recognise a real one without a lookup.
 crc32fast = "1.5"
-common = { workspace = true, features = ["default", "postgres", "ts"] }
+# `chrono-compat`: ds-store and the routes still use chrono's types.
+common = { workspace = true, features = ["chrono-compat", "default", "postgres", "ts"] }
 # The line catalogue, embedded (`--lines-dir` defaults to it).
 ds-lines = { workspace = true }
 ds-runtime = { workspace = true, features = ["default", "postgres"] }

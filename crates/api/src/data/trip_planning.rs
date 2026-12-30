@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
+use common::time::compat::option;
 use schedule_query::{CallingPointForConnections, Connection, FixedLink, InterchangeData};
 use sqlx::PgPool;
 
@@ -81,13 +82,13 @@ pub async fn fetch_calling_points_for_date(
             .or_default()
             .push(CallingPointForConnections {
                 tiploc: row.tiploc,
-                booked_arrival: row.booked_arrival,
-                booked_departure: row.booked_departure,
+                booked_arrival: option(row.booked_arrival),
+                booked_departure: option(row.booked_departure),
                 day_offset: row.day_offset.max(0) as u8,
                 can_board: row.can_board.unwrap_or(true),
                 can_alight: row.can_alight.unwrap_or(true),
-                public_arrival: row.public_arrival,
-                public_departure: row.public_departure,
+                public_arrival: option(row.public_arrival),
+                public_departure: option(row.public_departure),
             });
     }
     Ok(Some(by_uid))
@@ -1762,7 +1763,7 @@ mod supplementary_link_tests {
             ..InterchangeData::default()
         };
         // Wednesday 21 October 2026, 10:00.
-        let wednesday = NaiveDate::from_ymd_opt(2026, 10, 21).unwrap();
+        let wednesday = common::time::Day::from_ymd_opt(2026, 10, 21).unwrap();
         let from_vxh: Vec<(&str, i32)> =
             schedule_query::fixed_links_from(&data, "VXH", wednesday, 600)
                 .iter()

@@ -1871,12 +1871,17 @@ struct DatePlan {
 
 /// TRIPS-1: `date`'s graph from the per-date cache, keyed on the latest
 /// schedule publish and the transit feeds ([`graph_marker`]); only a miss
-/// reads and builds it. `None` when nothing is published for `date`.
+/// reads and builds it. `None` when nothing is published for `date`, as for
+/// one past the years the planner's `Day` holds: every search is on a date
+/// that came through here, so none is ever clamped.
 async fn load_graph(
     app: &App,
     date: NaiveDate,
     marker: trip_planning::GraphMarker,
 ) -> Result<Option<Arc<trip_planning::PlanningGraph>>, (StatusCode, String)> {
+    if common::time::compat::try_day(date).is_none() {
+        return Ok(None);
+    }
     load_graph_in(&GRAPH_CACHE, app, date, marker, BuildTrigger::Request)
         .await
         .map(|loaded| loaded.map(|(graph, _)| graph))
@@ -3033,7 +3038,7 @@ fn link_clock(hhmm: &str) -> Option<u32> {
 fn link_runs(
     link: &schedule_query::FixedLink,
     restrictions: Option<&trip_planner::Restrictions>,
-    date: NaiveDate,
+    date: common::time::Day,
     at: u32,
 ) -> bool {
     schedule_query::LinkWindow::new(date, at).applies(link)
@@ -3050,6 +3055,7 @@ fn next_link_start(
     date: NaiveDate,
     from: u32,
 ) -> Option<u32> {
+    let date = date.into();
     let mut next: Option<u32> = None;
     for crs in reached_from(interchange, origin, None, shortest_minutes).keys() {
         let links = schedule_query::links_in_lookup_order(interchange, crs);
@@ -3079,6 +3085,7 @@ fn longest_minutes(
     restrictions: Option<&trip_planner::Restrictions>,
     date: NaiveDate,
 ) -> Option<u32> {
+    let date = date.into();
     // The answer only changes where a link's hours start or have ended.
     let mut changes = vec![0];
     for link in links {
@@ -6688,6 +6695,22 @@ mod db_tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.as_str().unwrap().contains("2099-01-01"));
+    }
+
+    /// chrono reads years the planner's `Day` cannot hold.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p api \
+                routes::trips -- --ignored --test-threads=1`"]
+    async fn a_date_past_the_planners_years_is_a_404_too() {
+        let pool = connect().await;
+        let router = test_router(test_app(pool));
+        let (status, body) = get(
+            router,
+            "/Trips/plan?origin=EUS&destination=MKC&date=%2B12026-01-01".to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+        assert!(body.as_str().unwrap().contains("+12026-01-01"));
     }
 
     /// The end-to-end half of the 2026-09-25 High 4b fix: the cap is enforced

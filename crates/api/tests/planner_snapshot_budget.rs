@@ -25,7 +25,8 @@ use std::time::Instant;
 use api::data::planner_snapshot::{
     Call, DaySet, FORMAT, RailTrip, ServiceRow, TimetableSnapshot, decode, encode,
 };
-use chrono::{Datelike, NaiveDate, NaiveTime};
+use chrono::{Datelike, NaiveDate};
+use common::time::ClockTime;
 use schedule_query::CallingPointForConnections;
 
 struct Rng(u64);
@@ -62,7 +63,7 @@ fn block(rng: &mut Rng, calls: usize) -> Vec<Call> {
     (0..calls)
         .map(|i| {
             seconds += 60 + 30 * rng.next(16) as u32;
-            let at = NaiveTime::from_num_seconds_from_midnight_opt(seconds % 86_400, 0);
+            let at = ClockTime::from_num_seconds_from_midnight_opt(seconds % 86_400, 0);
             let timed = i == 0 || i + 1 == calls || rng.next(10) >= 4;
             let point = CallingPointForConnections {
                 tiploc: String::new(),

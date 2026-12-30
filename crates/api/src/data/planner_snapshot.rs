@@ -65,7 +65,8 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use common::time::ClockTime;
 use schedule_query::CallingPointForConnections;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -154,7 +155,7 @@ pub struct Call(u32, u32, u32, u32, u32, u8, u8);
 impl Call {
     const NONE: u32 = u32::MAX;
 
-    fn time(time: Option<NaiveTime>) -> Result<u32> {
+    fn time(time: Option<ClockTime>) -> Result<u32> {
         match time {
             None => Ok(Self::NONE),
             // A fraction would be lost: refuse rather than plan on a
@@ -176,9 +177,9 @@ impl Call {
         ))
     }
 
-    fn naive(seconds: u32) -> Option<NaiveTime> {
+    fn naive(seconds: u32) -> Option<ClockTime> {
         (seconds != Self::NONE)
-            .then(|| NaiveTime::from_num_seconds_from_midnight_opt(seconds, 0))
+            .then(|| ClockTime::from_num_seconds_from_midnight_opt(seconds, 0))
             .flatten()
     }
 
@@ -1006,7 +1007,7 @@ mod tests {
         }
     }
 
-    fn time(text: &str) -> NaiveTime {
+    fn time(text: &str) -> ClockTime {
         text.parse().unwrap()
     }
 
@@ -1033,7 +1034,7 @@ mod tests {
         assert_eq!(back.day_offset, 1);
         assert!(back.can_board && !back.can_alight);
         let fraction = CallingPointForConnections {
-            booked_arrival: Some(NaiveTime::from_hms_milli_opt(1, 2, 3, 500).unwrap()),
+            booked_arrival: Some(ClockTime::from_hms_milli_opt(1, 2, 3, 500).unwrap()),
             ..point
         };
         assert!(Call::of(0, &fraction).is_err(), "a fraction would be lost");

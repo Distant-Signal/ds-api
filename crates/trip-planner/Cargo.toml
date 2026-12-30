@@ -7,6 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# `chrono-compat`: the options still take chrono's dates.
+ds-time = { workspace = true, features = ["chrono-compat"] }
 schedule-query = { workspace = true }
 chrono = { version = "0.4.44", features = ["serde"] }
 

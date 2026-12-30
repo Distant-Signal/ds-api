@@ -67,7 +67,7 @@ impl Plan<'_> {
 
     /// Whether `walk` can be taken from `at`, in as many minutes.
     fn runs(&self, walk: &TransferLeg, at: u32) -> bool {
-        let window = LinkWindow::new(self.date, at);
+        let window = LinkWindow::new(self.date.into(), at);
         let crs = |tiploc: &String| &self.interchange.tiploc_to_crs[tiploc];
         links_in_lookup_order(self.interchange, crs(&walk.from_tiploc))
             .iter()

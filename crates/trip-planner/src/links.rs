@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use chrono::NaiveDate;
+use ds_time::Day;
 use schedule_query::{
     Connection, FixedLink, InterchangeData, LinkWindow, links_in_lookup_order, normalize_tiploc,
 };
@@ -19,7 +20,7 @@ use crate::restrictions::{self, Restrictions};
 const DAY_MINUTES: u32 = 1440;
 
 /// The first minutes (arrive-by: the last) `link` can be started at.
-pub(crate) fn turns(link: &FixedLink, date: NaiveDate, direction: Direction) -> Vec<u32> {
+pub(crate) fn turns(link: &FixedLink, date: Day, direction: Direction) -> Vec<u32> {
     let runs = |at: u32| LinkWindow::new(date, at).applies(link);
     let clock = |hhmm: &str| -> Option<u32> {
         let (hours, minutes) = (hhmm.get(..2)?, hhmm.get(2..)?);
@@ -48,7 +49,7 @@ pub(crate) fn turns(link: &FixedLink, date: NaiveDate, direction: Direction) -> 
 
 /// The first minute from `at` on that `link` can be started at, on `date` or
 /// the day after.
-pub(crate) fn next_start(link: &FixedLink, date: NaiveDate, at: u32) -> Option<u32> {
+pub(crate) fn next_start(link: &FixedLink, date: Day, at: u32) -> Option<u32> {
     if LinkWindow::new(date, at).applies(link) {
         return Some(at);
     }
@@ -252,6 +253,7 @@ impl Walks {
             }
         }
         let origins = stops.len();
+        let date = Day::from(options.date);
         let mut found: Vec<(usize, usize, u32, Hours)> = Vec::new();
         let mut by_crs: FxMap<&str, Vec<(StopLink<'_>, Hours)>> = FxMap::default();
         let mut from = 0;
@@ -262,7 +264,7 @@ impl Walks {
                         .into_iter()
                         .filter(|to| restrictions::allows_link(options.restrictions, to.link))
                         .map(|to| {
-                            let hours = hours(to.link, options.date);
+                            let hours = hours(to.link, date);
                             (to, hours)
                         })
                         .collect()
@@ -375,7 +377,7 @@ fn minutes(link: &FixedLink) -> u32 {
 
 /// The first and last start of each time `link` runs, on `date` and the day
 /// after.
-fn hours(link: &FixedLink, date: NaiveDate) -> Hours {
+fn hours(link: &FixedLink, date: Day) -> Hours {
     let sorted = |direction| {
         let mut turns = turns(link, date, direction);
         turns.sort_unstable();
@@ -608,9 +610,9 @@ mod tests {
             (1321, Some(1800)),
             (2761, None),
         ] {
-            assert_eq!(next_start(link, date(), at), start, "{at}");
+            assert_eq!(next_start(link, date().into(), at), start, "{at}");
         }
-        assert_eq!(*hours(link, date()), [(360, 1320), (1800, 2760)]);
+        assert_eq!(*hours(link, date().into()), [(360, 1320), (1800, 2760)]);
     }
 
     #[test]

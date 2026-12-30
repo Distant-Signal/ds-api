@@ -33,6 +33,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 
 use chrono::NaiveDate;
+use ds_time::Day;
 use schedule_query::{
     ChangeTime, Connection, InterchangeData, StopCode, TripCode, fixed_links_from_where,
     minimum_change_time, normalize_tiploc, sibling_tiplocs,
@@ -269,7 +270,7 @@ type LinkQueue = BinaryHeap<Reverse<(u32, usize)>>;
 struct Scan<'a> {
     interchange: &'a InterchangeData,
     restrictions: Option<&'a Restrictions>,
-    date: NaiveDate,
+    date: Day,
     goal: Goal,
     origin: HashSet<&'a str>,
     destinations: HashSet<&'a str>,
@@ -663,7 +664,7 @@ pub(crate) fn scan<'a>(
     let mut scan = Scan {
         interchange: options.interchange,
         restrictions,
-        date: options.date,
+        date: options.date.into(),
         goal,
         origin,
         destinations,
