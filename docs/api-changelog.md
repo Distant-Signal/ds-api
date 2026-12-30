@@ -3,6 +3,22 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: logging out can end the log-in service's session too (DS-1368)
+
+`POST /auth/logout` can answer `200` with a body, where it was always a `204`. Off by
+default (`SSO_BROWSER_LOGOUT_URL`), and then it is still a `204`. Clients that don't
+read the answer need no change: the Distant Signal session is over in both cases.
+
+`{"loginServiceLogoutUrl": "https://...", "loginServiceReachable": true}`
+
+- Send the browser (a top-level navigation) to `loginServiceLogoutUrl`. It ends the
+  log-in service's session in this browser only and comes back to `/logged-out` on the
+  site. Other devices and connected apps are left alone.
+- When `loginServiceReachable` is `false`, don't. Tell the person that they are logged
+  out of Distant Signal but the log-in service may still remember this browser, and let
+  them send the request again: without a session it answers the same.
+- Logging out also sends `Cache-Control: no-store` now.
+
 ## 2026-12-30: stricter forced log-ins (DS-1363)
 
 `GET /public/auth/login?reauth=1`, the new log-in at our login service that deleting an

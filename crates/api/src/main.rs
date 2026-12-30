@@ -318,6 +318,7 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
             Some(&data::station_board_confidence::DEFAULT_WEAK_CRS.join(",")),
         )
         .env(api::auth::logout_everywhere::END_SESSION_URL_ENV, None)
+        .env(api::auth::logout_everywhere::BROWSER_LOGOUT_URL_ENV, None)
         .env(
             data::recently_deleted::RETENTION_DAYS_ENV,
             Some(&data::recently_deleted::DEFAULT_RETENTION_DAYS.to_string()),

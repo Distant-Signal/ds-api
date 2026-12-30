@@ -250,6 +250,7 @@ pub const ROUTE_TEMPLATES: &[&str] = &[
     "/lines/[id]/history",
     "/lines/[id]/timetable",
     "/lines/new",
+    "/logged-out",
     "/network/history",
     "/offline",
     "/operators",

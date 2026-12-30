@@ -3364,6 +3364,25 @@ export type LogoutEverywhereResponse = {
 endSessionUrl: string, };
 
 /**
+ * What `POST /auth/logout` answers when logging out also ends the identity
+ * provider's session in this browser. Without that, it is a `204`.
+ */
+export type LogoutResponse = { 
+/**
+ * The identity provider's page that ends its session in this browser
+ * and returns to the site: an absolute `https` URL with no query, the
+ * same for everyone.
+ */
+loginServiceLogoutUrl: string, 
+/**
+ * Whether that page answered just now. If not, the person is logged out
+ * of Distant Signal but may still be logged in to the provider here, so
+ * say so instead of sending them there. Asking again is safe: logging
+ * out without a session answers the same.
+ */
+loginServiceReachable: boolean, };
+
+/**
  * `journey_legs.match_mode` (its CHECK constraint).
  */
 export type MatchMode = "unmatched" | "manual" | "auto";
@@ -7878,6 +7897,7 @@ export const USAGE_EVENTS = {
     "/lines/[id]/history",
     "/lines/[id]/timetable",
     "/lines/new",
+    "/logged-out",
     "/network/history",
     "/offline",
     "/operators",
