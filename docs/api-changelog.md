@@ -66,8 +66,10 @@ account needs. No change to the request.
 
 - A second one could be refused with `login=failed`. It now asks for the log-in again,
   unless the last one was within the past minute.
-- It needs a live session, when it starts and when it comes back. Without one it
-  redirects to `return_to` with `login=failed`: use an ordinary log-in.
+- It needs a live session when it starts. Without one it redirects to `return_to` with
+  `login=failed`: use an ordinary log-in. That session may have ended by the time it
+  comes back.
+- It has to come back for the account that started it, or it is `login=failed` too.
 - The login service has to send an `auth_time`, no more than five minutes ahead of the
   api's clock. A log-in without one used to be accepted.
 - `SESSION_RECENT_LOGIN_MINUTES` is at least 2 (it was 1).

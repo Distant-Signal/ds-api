@@ -1377,7 +1377,8 @@ pub async fn prune_expired_sessions(pool: &PgPool) -> Result<u64> {
 /// 2. `csrf_state` genuinely COULD be hashed the same way `sessions.id` is
 ///    (`routes::auth::callback` only ever compares it for equality against
 ///    the `state` query parameter Authentik echoes back, never sends it
-///    anywhere or reads it back out). It is left plaintext anyway because
+///    anywhere or reads it back out; a forced login's also carries a hash of
+///    its account, `oidc::state_for_account`). It is left plaintext anyway because
 ///    the blast radius a leaked row actually carries is much smaller than a
 ///    leaked session: reading this table at all already requires the same
 ///    direct DB access a leaked `sessions` row would require, and once an

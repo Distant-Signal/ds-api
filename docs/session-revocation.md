@@ -171,12 +171,20 @@ for `prompt=login` and `max_age=60`.
 
 That login is refused (a redirect with `login=failed`, no new session) when:
 
-- the browser has no live session, before or after it. There is no account to
-  compare with then, and an ordinary login is the way in;
-- it is for a different account than that session;
+- the browser has no live session when it starts. There is no account to compare
+  with then, and an ordinary login is the way in;
+- it comes back for a different account than that session's, or the browser has
+  been logged in to another account since;
 - the ID token's `auth_time` is missing, outside the window or more than five
   minutes ahead of our clock. OIDC requires a provider to send it when it is
   asked for a `max_age`.
+
+The session may have ended by the time it comes back: a
+[back-channel logout](#authentik-back-channel-logout) ends all of the user's. So
+the account is remembered with the login's `state`, as a salted hash in
+`oidc_login_state`, and not read from the session. That row can only be used by
+the browser that started the login (its login-state cookie), once, within 15
+minutes.
 
 A recent `auth_time` means a new login at the identity provider. It doesn't say
 what the provider asked for.
