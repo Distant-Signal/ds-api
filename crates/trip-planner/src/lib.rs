@@ -29,7 +29,10 @@ pub use csa::{
 pub use departures::{Candidate, Departures, DeparturesOptions, WalkHolds, departures};
 pub use direct::{DirectBound, DirectOptions, direct_journeys};
 pub use links::{BeatsWalk, BeatsWalkOptions};
-pub use options::{Alternative, Choice, DiversifyOptions, OptionJourney, diversify};
+pub use options::{
+    Alternative, AlternativeKind, Choice, CompareOptions, DiversifyOptions, OptionJourney, compare,
+    diversify,
+};
 pub use overlay::ConnectionOverlay;
 pub use raptor::{
     RaptorJourney, RaptorOptions, raptor_search, raptor_search_restricted, raptor_search_waiting,

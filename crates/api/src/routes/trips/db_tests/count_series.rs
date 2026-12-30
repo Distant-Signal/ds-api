@@ -198,8 +198,16 @@ async fn count_is_refused_out_of_range_and_outside_a_timed_fastest_search() {
             "count must be a whole number from 1 to 8",
         ),
         (
-            "departAfter=08:00&results=options&count=5",
-            "count needs results=fastest",
+            "departAfter=08:00&results=options&count=6",
+            "count must be from 1 to 5 with results=options",
+        ),
+        (
+            "departAfter=08:00&results=options&count=5&alternatives=false",
+            "count can't be used with results=options and alternatives=false",
+        ),
+        (
+            "departAfter=08:00&results=options&count=5&direct=all",
+            "direct can't be used with results=options",
         ),
         ("count=5", "count needs departAfter or arriveBy"),
         (

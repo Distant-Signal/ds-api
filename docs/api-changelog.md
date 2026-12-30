@@ -3,6 +3,46 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: how many options to compare (DS-1223)
+
+`GET /Trips/plan?results=options` takes `count`, 1 to 5: how many options to look
+for. It was a `400`. Without it nothing changes.
+
+- The options you get without `count` still come first, in the same order: those that
+  differ in time and changes, which are never cut, then up to two other routes
+  (`{"kind": "alternative", "viaCrs": "SHF"}`). With `count=5` none of them is
+  missing. The rest, up to `count`, are in this order, each with its label:
+  - `{"kind": "otherOperator", "operators": ["LM"]}`: the longest ride is with that
+    operator, not the best option's. It can be on the same line. With `operator`, it
+    is another of those asked for.
+  - `{"kind": "moreTimeToChange"}`: when every option so far has less than five
+    minutes to spare at a change, one with five more.
+  - `{"kind": "laterTrain"}`, or with `arriveBy` `{"kind": "earlierTrain"}`: the
+    next departures, or the ones before, to fill the list. They are no other way to
+    go, so show them apart.
+- A later train leaves and arrives after the best option (an earlier one, before
+  it), within four hours of it. It takes at most half as long again, or 20 minutes
+  longer if that is more, and never over 90 minutes longer. So there can be fewer
+  than `count`. With a TfL stop at an end, it is also within two hours of the time
+  asked for, as the waits for its trains are worked out for that long.
+- A train that beats the best option of the search is the best one itself: it has
+  `fastest` (`leavesLatest`), not `laterTrain` (`earlierTrain`). An option has at
+  most one of `alternative`, `otherOperator`, `moreTimeToChange`, `laterTrain` and
+  `earlierTrain`, and each can come with `fewestChanges` or `operatorOnly`. The
+  first three can come with `fastest` or `leavesLatest` too.
+- `count` is in the answer. The options are in the order above, not by departure,
+  and there is no `resumeFrom`.
+- It can be used with `waypoints`, `via`, `acrossMidnight` and the operator filters,
+  and without a time. It is a `400` with `alternatives=false` or `direct`.
+- `preferOperator`'s option is one of the `count`. When those that differ in time and
+  changes fill it, the option is left out and `preferOperatorResult` is `noRoom`, a
+  new value.
+- The extra searches stop after a time budget (`TRIP_PLAN_COMPARE_BUDGET_MS`, 1,500
+  unless set), and the answer has what they found. A live re-plan has its own.
+- Only `TRIP_PLAN_COMPARE_SLOTS` (2 unless set) of the `TRIP_PLAN_SLOTS` plans that
+  run at once can have a `count` with `results=options`. When they are busy the
+  answer is the same `503` as when every slot is.
+
 ## 2026-12-29: walks between two platforms of one station (DS-1267)
 
 A walk or transfer between two codes of one station, such as St Pancras's `SPL` and

@@ -23,8 +23,8 @@ use crate::data::station_groups::{self, StationChoice};
 use crate::data::trip_planning_itinerary::LEGACY_DEFAULT_MAX_CHANGES;
 use crate::data::{
     operator_groups, planner_operators, planner_snapshot, tfl_access, transit_planning,
-    trip_plan_departures, trip_plan_live, trip_plan_slots, trip_planning, trip_planning_itinerary,
-    tube_link_walks,
+    trip_plan_compare, trip_plan_departures, trip_plan_live, trip_plan_slots, trip_planning,
+    trip_planning_itinerary, tube_link_walks,
 };
 
 /// Hard cap on `?waypoints=`, enforced before any database read (2026-09-25
@@ -361,7 +361,8 @@ struct TripPlanParams {
     /// `departAfter` or `arriveBy` and no waypoints: up to this many
     /// trains, each search starting a minute after the last one found
     /// left (or, arrive-by, a minute before it arrived), in departure
-    /// order. Kept as a raw string for [`parse_count`]'s own 400.
+    /// order. With `results=options`, 1 to 5: how many options to look for.
+    /// Kept as a raw string for [`parse_count`]'s own 400.
     #[serde(default)]
     count: Option<String>,
     /// `?direct=all` (2026-11-08, DS-398), with `count`: every direct
@@ -610,6 +611,14 @@ static DEPARTURES_BUDGET: LazyLock<std::time::Duration> = LazyLock::new(|| {
     ))
 });
 
+/// A compared pass's budget ([`trip_plan_compare::BUDGET_ENV`]).
+static COMPARE_BUDGET: LazyLock<std::time::Duration> = LazyLock::new(|| {
+    std::time::Duration::from_millis(env_or_default(
+        trip_plan_compare::BUDGET_ENV,
+        trip_plan_compare::DEFAULT_BUDGET_MS,
+    ))
+});
+
 /// [`DEPARTURES_ENABLED`], or a test's [`set_departures_for_tests`].
 fn departures_enabled() -> bool {
     #[cfg(test)]
@@ -779,7 +788,7 @@ fn default_results() -> String {
 /// `GET /Trips/plan?origin=&destination=&date=[&waypoints=][&via=]
 /// [&departAfter=|&arriveBy=][&dayOffset=0|1][&acrossMidnight=true][&avoid=][&avoidStop=][&avoidChange=]
 /// [&results=fastest|options|departures][&alternatives=true|false][&maxChanges=0..12][&live=true|false]
-/// [&count=1..8][&direct=all][&extraChangeMinutes=0..30]`.
+/// [&count=1..8 (options: 1..5)][&direct=all][&extraChangeMinutes=0..30]`.
 ///
 /// - `dayOffset=1` (2026-10-19): the `departAfter`/`arriveBy` time is on
 ///   the morning after `date`, still on `date`'s trains -- "arrive by 00:30
@@ -883,7 +892,13 @@ fn default_results() -> String {
 ///   Every journey carries `labels` (`fastest` or, arrive-by,
 ///   `leavesLatest`; `fewestChanges`;
 ///   `alternative` with `viaCrs`), on `journeys[j]` and each segment's
-///   `itineraries[j]`.
+///   `itineraries[j]`. With `count=1..5` (2026-12-29, DS-1223; not with
+///   `alternatives=false`), up to that many: the Pareto set, which is never
+///   cut, then other routes, other operators, one with more time for a tight
+///   change, and the next departures (arrive-by: the ones before) to fill
+///   up, labelled `alternative`, `otherOperator`, `moreTimeToChange` and
+///   `laterTrain` or `earlierTrain` (`trip_planner::compare`,
+///   [`trip_plan_compare`]). Echoed as `count`.
 /// - `results=departures` (2026-12-27, DS-1068), only with
 ///   `TRIP_PLAN_DEPARTURES` on: the next `count` sensible departures (5
 ///   unless asked; `arriveBy`: the last that arrive in time) in departure
@@ -1071,6 +1086,22 @@ async fn plan_trip_request(
     // `results=departures` always has a count, and plans it in one pass.
     let count = count.or_else(|| departures.then_some(trip_plan_departures::DEFAULT_COUNT));
     let departures_wanted = count.filter(|_| departures).map(usize::from);
+    // As `results=options` with a count is.
+    let options_count = count
+        .filter(|_| params.results == "options")
+        .map(usize::from);
+    if options_count.is_some() && !alternatives {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "count can't be used with results=options and alternatives=false".to_string(),
+        ));
+    }
+    if options_count.is_some() && direct {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "direct can't be used with results=options".to_string(),
+        ));
+    }
     let explicit_extra = parse_extra_change_minutes(params.extra_change_minutes.as_deref())?;
     // A CRS, or a bus stop's or ferry terminal's `tiploc:` code.
     let mut origin = common::location_naming::normalize_location_code(&params.origin);
@@ -1197,7 +1228,10 @@ async fn plan_trip_request(
     // gave no `extraChangeMinutes` while the tight rules are on.
     let change_extra_minutes = change_extra_for_request(&app, headers, explicit_extra).await;
 
-    let permit = request_slot(trip_plan_slots::Mode::of_results(&params.results))?;
+    let permit = request_slot(trip_plan_slots::Mode::of_request(
+        &params.results,
+        options_count.is_some(),
+    ))?;
     let marker = graph_marker(&app, &transit_networks).await?;
     let date = params.date;
     let Some(graph) = load_graph(&app, date, marker.clone()).await? else {
@@ -1239,6 +1273,14 @@ async fn plan_trip_request(
     });
     // Until the response is built, or the client goes away.
     let _cancel = page.clone().map(trip_plan_departures::CancelOnDrop);
+    let compare = options_count.map(|count| {
+        Arc::new(trip_plan_compare::Compare::new(
+            count,
+            *COMPARE_BUDGET,
+            waits_hold.map(|minutes| (date, time, minutes)),
+        ))
+    });
+    let _cancel_compare = compare.clone().map(trip_plan_compare::CancelOnDrop);
     let inputs = DateInputs {
         origin,
         destination,
@@ -1249,6 +1291,7 @@ async fn plan_trip_request(
         via_codes,
         results: params.results.clone(),
         alternatives,
+        compare: compare.clone(),
         max_changes,
         live_requested,
         operator_rule: operator_filter.as_ref().and_then(OperatorFilter::rule),
@@ -1285,7 +1328,7 @@ async fn plan_trip_request(
     // `count` (DS-398): that many `fastest` searches in a row, under the
     // same permit (never with `acrossMidnight`, [`parse_count`]).
     let first_plan = async {
-        match count.filter(|_| !departures) {
+        match count.filter(|_| params.results == "fastest") {
             Some(count) if direct => {
                 plan_trip_departures(
                     &app,
@@ -1338,6 +1381,11 @@ async fn plan_trip_request(
                     second.segments,
                     time,
                     &params.results,
+                    options_count.map(|count| crate::data::trip_plan_overnight::Fill {
+                        count,
+                        interchange: request.interchange(&graph),
+                        change_extra_minutes: request.change_extra_minutes(),
+                    }),
                 ),
             },
             combine_live(first.live, second.live),
@@ -1589,7 +1637,9 @@ pub(crate) struct TripPlanResponse {
     /// for. The segment has at most this many itineraries, in departure
     /// order; fewer when fewer trains run. Always with `results=departures`
     /// (5 unless asked), where a walk, trains sharing the last one's minute
-    /// and the `alternative` journeys come on top.
+    /// and the `alternative` journeys come on top. With `results=options`
+    /// (2026-12-29, DS-1223), the number of options asked for: more only when
+    /// that many differ in time and changes alone, and not in departure order.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     count: Option<u8>,
@@ -1758,6 +1808,8 @@ struct DateInputs {
     results: String,
     /// `options` only: add alternative routes (DS-196).
     alternatives: bool,
+    /// `options` with `?count=` (DS-1223), shared by both dates and every pass.
+    compare: Option<Arc<trip_plan_compare::Compare>>,
     max_changes: u32,
     live_requested: bool,
     /// Ride only what this allows (a journey alternative's "same
@@ -1795,6 +1847,7 @@ impl DateInputs {
             && self.operator_rule.is_none()
             && self.prefer.is_none()
             && self.departures.is_none()
+            && self.compare.is_none()
     }
 }
 
@@ -2209,6 +2262,7 @@ async fn plan_on_date(
         via_search,
         results: inputs.results.clone(),
         alternatives: inputs.alternatives,
+        compare: inputs.compare.clone(),
         max_changes: inputs.max_changes,
         prefer: inputs.prefer.clone(),
         departures: inputs.departures.clone(),
@@ -2375,7 +2429,8 @@ fn series_budget_spent(started: std::time::Instant) -> bool {
 /// `?count=`: absent or empty is `None` (one search, as before);
 /// otherwise a whole number from 1 to [`MAX_COUNT`], with
 /// `results=fastest`, `departAfter` or `arriveBy` (`has_time`), no
-/// waypoints and no `acrossMidnight`; or with `results=departures` on any
+/// waypoints and no `acrossMidnight`; or with `results=departures`, or up to
+/// `trip_planner::options::MAX_OPTIONS` with `results=options`, on any
 /// request. Checked before any database read.
 fn parse_count(
     raw: Option<&str>,
@@ -2401,8 +2456,15 @@ fn parse_count(
     if results == "departures" {
         return Ok(Some(count));
     }
-    if results != "fastest" {
-        return bad("count needs results=fastest".to_string());
+    if results == "options" {
+        let most = trip_planner::options::MAX_OPTIONS;
+        return if usize::from(count) <= most {
+            Ok(Some(count))
+        } else {
+            bad(format!(
+                "count must be from 1 to {most} with results=options, not '{raw}'"
+            ))
+        };
     }
     if !has_time {
         return bad("count needs departAfter or arriveBy".to_string());
@@ -3358,6 +3420,7 @@ struct PlanRequest {
     via_search: Option<Arc<trip_planner::Vias>>,
     results: String,
     alternatives: bool,
+    compare: Option<Arc<trip_plan_compare::Compare>>,
     max_changes: u32,
     /// `?preferOperator=`'s extra option, see [`DateInputs`].
     prefer: Option<Arc<trip_planning_itinerary::Prefer>>,
@@ -3400,6 +3463,7 @@ impl PlanRequest {
             via_search: self.via_search.clone(),
             results: self.results.clone(),
             alternatives: self.alternatives,
+            compare: self.compare.clone(),
             max_changes: self.max_changes,
             prefer: self.prefer.clone(),
             departures: self.departures.clone(),
@@ -3471,6 +3535,7 @@ async fn run_plan(
         let input = trip_planning_itinerary::TripPlanInput {
             search: trip_planning_itinerary::SegmentSearch {
                 series: None,
+                count: request.compare.as_ref().map(|c| c.pass(request.date)),
                 prefer: request.prefer.as_deref(),
                 connections: &graph.connections,
                 interchange: request.interchange(&graph),
@@ -4337,6 +4402,7 @@ pub(crate) async fn plan_for_journey(
         results: query.results.to_string(),
         // A journey's alternatives keep the bare Pareto set (DS-196).
         alternatives: false,
+        compare: None,
         max_changes: query
             .max_changes
             .min(trip_planning_itinerary::MAX_CHANGES_LIMIT),
@@ -4408,6 +4474,7 @@ pub(crate) async fn plan_for_journey(
             second.segments,
             time,
             query.results,
+            None,
         ),
         None => first.segments,
     };
@@ -5304,10 +5371,13 @@ mod tests {
                 .unwrap_err()
                 .1
         };
-        assert_eq!(
-            refused("options", true, 0, false),
-            "count needs results=fastest"
-        );
+        // With `options`, up to five on any request.
+        let options = |raw| parse_count(Some(raw), "options", false, 3, true);
+        assert_eq!(options("5").unwrap(), Some(5));
+        for bad in ["0", "6"] {
+            let message = options(bad).unwrap_err().1;
+            assert!(message.contains("from 1 to"), "{bad}: {message}");
+        }
         assert_eq!(
             refused("fastest", false, 0, false),
             "count needs departAfter or arriveBy"
@@ -7401,6 +7471,40 @@ mod db_tests {
             body["journeys"][1]["labels"], itineraries[1]["labels"],
             "{body:?}"
         );
+
+        // With a count, the later fast train fills the list, marked; with a
+        // full one it is left out.
+        let next = serde_json::json!([{"kind": "laterTrain"}]);
+        let (status, body) = plan("departAfter=08:30&results=options&count=5").await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(
+            uids(&body),
+            ["TESTALTF1", "TESTALTC1", "TESTALTF2"],
+            "{body:?}"
+        );
+        assert_eq!(body["count"], 5);
+        assert_eq!(body["journeys"][2]["labels"], next, "{body:?}");
+        let (_, body) = plan("departAfter=08:30&results=options&count=2").await;
+        assert_eq!(uids(&body), ["TESTALTF1", "TESTALTC1"], "{body:?}");
+        let (_, body) = plan("arriveBy=11:45&results=options&count=5").await;
+        assert_eq!(
+            uids(&body),
+            ["TESTALTF2", "TESTALTC1", "TESTALTF1"],
+            "{body:?}"
+        );
+        assert_eq!(
+            body["journeys"][2]["labels"],
+            serde_json::json!([{"kind": "earlierTrain"}]),
+            "{body:?}"
+        );
+        for refused in [
+            "count=6",
+            "count=5&alternatives=false",
+            "count=5&direct=all",
+        ] {
+            let (status, body) = plan(&format!("results=options&{refused}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body:?}");
+        }
 
         let (status, body) = plan("departAfter=08:30&results=options&alternatives=false").await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -10002,6 +10106,7 @@ mod station_groups_shadow_tests {
             via_search: None,
             results: "fastest".to_string(),
             alternatives: false,
+            compare: None,
             max_changes: 4,
             prefer: None,
             departures: None,
@@ -10180,6 +10285,7 @@ mod station_groups_shadow_tests {
                 via_codes: Vec::new(),
                 results: "fastest".to_string(),
                 alternatives: false,
+                compare: None,
                 max_changes: 4,
                 live_requested: false,
                 operator_rule: None,

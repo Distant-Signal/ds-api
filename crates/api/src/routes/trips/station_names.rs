@@ -93,7 +93,11 @@ fn codes(
                 OptionLabel::Fastest
                 | OptionLabel::LeavesLatest
                 | OptionLabel::FewestChanges
-                | OptionLabel::OperatorOnly { operators: _ } => {}
+                | OptionLabel::OperatorOnly { operators: _ }
+                | OptionLabel::OtherOperator { operators: _ }
+                | OptionLabel::MoreTimeToChange
+                | OptionLabel::LaterTrain
+                | OptionLabel::EarlierTrain => {}
             }
         }
         for via in journey.via_satisfied_by.iter().flatten() {

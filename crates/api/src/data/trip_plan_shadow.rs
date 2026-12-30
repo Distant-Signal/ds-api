@@ -778,6 +778,7 @@ pub(crate) mod tests {
         plan_trip(&TripPlanInput {
             search: SegmentSearch {
                 series: None,
+                count: None,
                 connections: &connections,
                 interchange: data,
                 date: date(),

@@ -3530,7 +3530,11 @@ viaCrs: string | null, } | { "kind": "operatorOnly",
 /**
  * The preferred operators' codes.
  */
-operators: Array<string>, };
+operators: Array<string>, } | { "kind": "otherOperator", 
+/**
+ * The code of that operator.
+ */
+operators: Array<string>, } | { "kind": "moreTimeToChange" } | { "kind": "laterTrain" } | { "kind": "earlierTrain" };
 
 /**
  * Whether the train got the passenger to the ticket's destination, from
@@ -3843,7 +3847,7 @@ basis: string, computedAt: string, previousWorking: PreviousWorking, };
  * `GET /Trips/plan`'s `preferOperatorResult`:
  * `trip_planning_itinerary::PREFER_OUTCOMES`.
  */
-export type PreferOperatorResult = "none" | "tooSlow" | "labelled" | "added";
+export type PreferOperatorResult = "none" | "tooSlow" | "noRoom" | "labelled" | "added";
 
 export type Preferences = { pinnedLines: Array<string>, pinnedStations: Array<string>, pinnedOperators: Array<string>, 
 /**
@@ -7299,7 +7303,9 @@ transitNotices?: Array<TransitPlanNotice>,
  * for. The segment has at most this many itineraries, in departure
  * order; fewer when fewer trains run. Always with `results=departures`
  * (5 unless asked), where a walk, trains sharing the last one's minute
- * and the `alternative` journeys come on top.
+ * and the `alternative` journeys come on top. With `results=options`
+ * (2026-12-29, DS-1223), the number of options asked for: more only when
+ * that many differ in time and changes alone, and not in departure order.
  */
 count?: number, 
 /**
