@@ -10,8 +10,8 @@ use trip_planner::options::Direction;
 use trip_planner::{
     ArriveByOptions, BeatsWalk, BeatsWalkOptions, Candidate, ConnectionOverlay, Departures,
     DeparturesOptions, DirectBound, DirectOptions, JourneyLeg, RaptorJourney, RaptorOptions,
-    TransferLeg, departures, direct_journeys, latest_departures_by_trips_from,
-    raptor_arrive_by_waiting, raptor_search_waiting,
+    TransferLeg, Within, departures, direct_journeys, latest_departures_by_trips_from,
+    raptor_arrive_by_waiting, raptor_search_waiting, trim,
 };
 
 #[derive(Clone, Copy)]
@@ -90,16 +90,16 @@ impl Plan<'_> {
         })
     }
 
-    /// One `options` search from (to) `at`, as far as `limit`.
+    /// One `options` search from (to) `at`, as far as `within` says.
     pub(crate) fn search(
         &self,
         direction: Direction,
         at: u32,
-        limit: Option<u32>,
+        Within { limit, worst }: Within,
     ) -> Vec<Candidate<RaptorJourney>> {
         let found = match direction {
-            Direction::DepartAfter => raptor_search_waiting(
-                RaptorOptions {
+            Direction::DepartAfter => {
+                let options = RaptorOptions {
                     connections: limit.map_or(self.connections, |limit| {
                         let end = self
                             .connections
@@ -112,10 +112,9 @@ impl Plan<'_> {
                     departure_min: at,
                     date: self.date,
                     max_rounds: self.max_changes + 2,
-                },
-                self.overlay,
-                None,
-            ),
+                };
+                trim::worst(worst, || raptor_search_waiting(options, self.overlay, None))
+            }
             Direction::ArriveBy => {
                 let options = ArriveByOptions {
                     connections: self.connections,
@@ -127,13 +126,15 @@ impl Plan<'_> {
                     arrive_by_min: at,
                     date: self.date,
                 };
-                let latest = latest_departures_by_trips_from(
-                    &options,
-                    limit.unwrap_or(0),
-                    self.overlay,
-                    None,
-                    self.max_changes + 1,
-                );
+                let latest = trim::worst(worst, || {
+                    latest_departures_by_trips_from(
+                        &options,
+                        limit.unwrap_or(0),
+                        self.overlay,
+                        None,
+                        self.max_changes + 1,
+                    )
+                });
                 raptor_arrive_by_waiting(&options, self.overlay, None, &latest)
             }
         };
@@ -189,8 +190,8 @@ impl Plan<'_> {
         let Ok(found) = departures(
             options,
             direct,
-            |at, limit| {
-                Ok::<_, std::convert::Infallible>(self.search(options.direction, at, limit))
+            |at, within| {
+                Ok::<_, std::convert::Infallible>(self.search(options.direction, at, within))
             },
             |at, slack| {
                 // Built only if a walk is found.

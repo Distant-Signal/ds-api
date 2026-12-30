@@ -2230,7 +2230,10 @@ fn bench_departures_cpu() {
         let one = || -> usize {
             plans
                 .iter()
-                .map(|plan| plan.search(direction, bound, None).len())
+                .map(|plan| {
+                    plan.search(direction, bound, trip_planner::Within::default())
+                        .len()
+                })
                 .sum()
         };
         let five = || -> usize {

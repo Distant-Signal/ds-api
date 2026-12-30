@@ -33,7 +33,7 @@ use chrono::NaiveDate;
 use trip_planner::departures::{list_position, walk_step};
 use trip_planner::options::{Direction, MAX_ALTERNATIVES, rank};
 use trip_planner::{
-    BeatsWalk, BeatsWalkOptions, Candidate, Departures, DeparturesOptions, WalkHolds,
+    BeatsWalk, BeatsWalkOptions, Candidate, Departures, DeparturesOptions, WalkHolds, Within,
 };
 
 use super::trip_planning_itinerary::{
@@ -141,6 +141,8 @@ pub struct Page {
     longest_pass: AtomicU64,
     /// Whether a pass was cut short by the time or the number of searches.
     ran_out: AtomicBool,
+    /// Whether to time its passes for the metrics.
+    timed: bool,
 }
 
 /// The stretch of the day a page is for.
@@ -185,6 +187,17 @@ impl Page {
             searches: AtomicUsize::new(0),
             longest_pass: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
+            timed: true,
+        }
+    }
+
+    /// The same page asked for again to check it (`data::trip_plan_trim`), with
+    /// no budget: time would make two passes differ.
+    #[must_use]
+    pub fn for_check(&self) -> Self {
+        Self {
+            timed: false,
+            ..Self::new(self.count, Duration::MAX, self.asked)
         }
     }
 
@@ -200,6 +213,10 @@ impl Page {
     fn passed(&self, took: Duration) {
         let took_us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
         self.longest_pass.fetch_max(took_us, Ordering::Relaxed);
+        if self.timed {
+            metrics::histogram!(ds_runtime::metrics::metric_name(PASS_SECONDS_METRIC))
+                .record(took.as_secs_f64());
+        }
     }
 
     /// Whether the request is out of time, or cancelled.
@@ -542,7 +559,7 @@ pub fn plan_departures(
             None => next_minute(direction, at),
         }
     };
-    let search = |at: u32, limit: Option<u32>| {
+    let search = |at: u32, within: Within| {
         if page.cancelled.load(Ordering::Relaxed) {
             return Err("the request was cancelled".to_string());
         }
@@ -555,7 +572,7 @@ pub fn plan_departures(
             search: SegmentSearch {
                 results: "options",
                 alternatives: input.search.alternatives && first.is_none(),
-                series: Some(SeriesSearch { limit }),
+                series: Some(SeriesSearch { within }),
                 ..input.search
             },
             time: match input.time {
@@ -587,8 +604,6 @@ pub fn plan_departures(
         TimeBound::ArriveBy(_) => set_waypoint_deadline_mins(&mut segments, interchange, extra),
     }
     page.passed(started.elapsed());
-    metrics::histogram!(ds_runtime::metrics::metric_name(PASS_SECONDS_METRIC))
-        .record(started.elapsed().as_secs_f64());
     Ok(segments)
 }
 

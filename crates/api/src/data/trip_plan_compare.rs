@@ -57,6 +57,13 @@ impl Compare {
         }
     }
 
+    /// The same asked again to check the answer (`data::trip_plan_trim`), with
+    /// no budget: time would make two passes differ.
+    #[must_use]
+    pub const fn for_check(&self) -> Self {
+        Self::new(self.count, Duration::MAX, self.waits)
+    }
+
     /// Starts a pass over `date`.
     pub fn pass(&self, date: NaiveDate) -> Pass<'_> {
         Pass {

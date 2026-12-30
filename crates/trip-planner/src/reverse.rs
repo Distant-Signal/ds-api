@@ -697,15 +697,29 @@ fn by_trips(
     overlay: Option<&ConnectionOverlay>,
     max_rounds: u32,
 ) -> Vec<Option<u32>> {
-    let connections = connections_by(
+    let mut connections = connections_by(
         options.connections,
         overlay,
         earliest,
         options.arrive_by_min,
     );
+    let mut trim = crate::trim::LatestDepartures::new(
+        options.interchange,
+        reverse.restrictions,
+        !options.waypoints.is_empty() || options.vias.is_some(),
+        options.from_tiplocs,
+    );
     let mut previous = reverse.initial_labels(options);
     let mut out = Vec::with_capacity(max_rounds as usize);
     for _ in 0..max_rounds {
+        if let Some(trim) = &mut trim {
+            trim.round(
+                &mut connections,
+                (options.from_tiplocs, options.to_tiplocs),
+                previous.origin_departure,
+                options.arrive_by_min,
+            );
+        }
         let mut current = previous.clone();
         current.touched = false;
         reverse.sweep(&connections, Some(&previous), &mut current);
@@ -813,7 +827,7 @@ fn build_by_trips(
             continue;
         }
         let trains = index as u32 + 1;
-        let best = search(RaptorOptions {
+        let forward = RaptorOptions {
             connections,
             interchange: options.interchange,
             from_tiplocs: options.from_tiplocs,
@@ -821,10 +835,11 @@ fn build_by_trips(
             departure_min: departure,
             date: options.date,
             max_rounds: trains,
-        })
-        .into_iter()
-        .filter(|j| j.arrival_min <= deadline)
-        .min_by_key(|j| (j.arrival_min, j.changes));
+        };
+        let best = crate::trim::worst(Some(deadline), || search(forward))
+            .into_iter()
+            .filter(|j| j.arrival_min <= deadline)
+            .min_by_key(|j| (j.arrival_min, j.changes));
         if let Some(journey) = best
             && out
                 .last()
@@ -928,7 +943,8 @@ fn build_staged_by_trips(
         if out.last().is_some_and(|j| departure <= j.departure_min) {
             continue;
         }
-        let best = search(&staged, departure, index as u32 + 1)
+        let trains = index as u32 + 1;
+        let best = crate::trim::worst(Some(deadline), || search(&staged, departure, trains))
             .into_iter()
             .filter(|j| j.arrival_min <= deadline)
             .min_by_key(|j| (j.arrival_min, j.changes));

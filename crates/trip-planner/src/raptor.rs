@@ -613,6 +613,7 @@ fn search(
     // the previous round already boarded from, so it could only repeat that
     // round's arrivals, never improve on them.
     let mut rounds = 0;
+    let mut trim = crate::trim::LeaveAfter::new(options.interchange, restrictions, false);
     for round in 1..=options.max_rounds as usize {
         let cutoff = search
             .best_of(&to, round - 1)
@@ -625,11 +626,17 @@ fn search(
                 None => break,
             }
         };
-        let improved = search.run_round(
-            round,
-            crate::overlay::connections_from(options.connections, overlay, start)
-                .take_while(|connection| connection.departure_min < cutoff),
-        );
+        let improved = if let Some(trim) = &mut trim {
+            let ends = (options.from_tiplocs, options.to_tiplocs);
+            let needed = trim.round((options.connections, overlay), ends, start, cutoff);
+            search.run_round(round, needed.iter().copied())
+        } else {
+            search.run_round(
+                round,
+                crate::overlay::connections_from(options.connections, overlay, start)
+                    .take_while(|connection| connection.departure_min < cutoff),
+            )
+        };
         rounds = round;
         if !improved {
             break;

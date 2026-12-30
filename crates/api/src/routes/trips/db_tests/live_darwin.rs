@@ -524,10 +524,20 @@ async fn an_option_found_cancelled_after_the_last_replan_is_marked_and_not_the_f
     assert_eq!(direct["liveFeasible"], true, "{direct:?}");
     assert!(has_fastest(direct), "{direct:?}");
 
-    // `results=departures` plans again too, but not once out of time.
+    // `results=departures` plans again too, but not once out of time. Trimmed
+    // (DS-1238) it does just the same, and so is every pass of it: the budget
+    // expects a re-plan to take no longer than the first pass did.
     for (budget, replans) in [(60, 1), (0, 0)] {
         let _on = set_departures_budget_for_tests(std::time::Duration::from_secs(budget));
-        let body = plan_results(&pool, ["ZRA", "ZRC"], "departures").await;
+        let mut bodies = Vec::new();
+        for trimmed in [false, true] {
+            let _trim = trip_plan_trim::set_enabled_for_tests(trimmed);
+            PASSES_TRIMMED.take();
+            bodies.push(plan_results(&pool, ["ZRA", "ZRC"], "departures").await);
+            assert_eq!(PASSES_TRIMMED.take(), vec![trimmed; 1 + replans]);
+        }
+        let body = &bodies[0];
+        assert_eq!(body, &bodies[1]);
         assert_eq!(body["live"]["replans"], replans, "{body:?}");
         let itineraries = body["segments"][0]["itineraries"]
             .as_array()
@@ -539,6 +549,14 @@ async fn an_option_found_cancelled_after_the_last_replan_is_marked_and_not_the_f
             "{body:?}"
         );
     }
+
+    // Nothing else is trimmed.
+    let trim = trip_plan_trim::set_enabled_for_tests(true);
+    PASSES_TRIMMED.take();
+    let options = plan_results(&pool, ["ZRA", "ZRC"], "options").await;
+    assert_eq!(options, body);
+    assert_eq!(PASSES_TRIMMED.take(), [false, false]);
+    drop(trim);
 
     let fastest = plan(&pool, ["ZRA", "ZRC"]).await;
     assert_eq!(train_uids(&fastest, 0), ["TDWR0"], "{fastest:?}");

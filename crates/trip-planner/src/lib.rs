@@ -3,7 +3,8 @@
 //! and RAPTOR (`raptor`, Phase 4), plus the differential test asserting
 //! they agree; arrive-by (`reverse`), waypoints (`staged`), avoid lists
 //! (`restrictions`), pass-through vias (`via`), diverse journey options
-//! (`options`), the next few departures (`departures`) and
+//! (`options`), the next few departures (`departures`), searches that skip the
+//! trains they have no use for (`trim`) and
 //! virtual access stops for ends with no train of their own (`access`). See
 //! docs/superpowers/specs/2026-09-22-dynamic-trip-planning-design.md §1.
 
@@ -19,6 +20,7 @@ pub mod raptor;
 pub mod restrictions;
 pub mod reverse;
 pub mod staged;
+pub mod trim;
 pub mod via;
 
 pub use access::{AccessEnd, AccessLink, with_access};
@@ -26,7 +28,7 @@ pub use csa::{
     Journey, JourneyLeg, ScanOptions, TrainLeg, TransferLeg, scan_connections,
     scan_connections_restricted, scan_connections_with_overlay,
 };
-pub use departures::{Candidate, Departures, DeparturesOptions, WalkHolds, departures};
+pub use departures::{Candidate, Departures, DeparturesOptions, WalkHolds, Within, departures};
 pub use direct::{DirectBound, DirectOptions, direct_journeys};
 pub use links::{BeatsWalk, BeatsWalkOptions};
 pub use options::{
