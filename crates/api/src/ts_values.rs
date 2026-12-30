@@ -228,6 +228,44 @@ pub enum RevisionLegFate {
     NotUsed,
 }
 
+/// `journey_train_records.state` (its CHECK constraint).
+#[derive(TS)]
+#[ts(rename_all = "snake_case")]
+pub enum TrainRecordState {
+    Following,
+    Final,
+    NotKept,
+}
+
+/// `journey_train_records.provenance` (its CHECK constraint).
+#[derive(TS)]
+#[ts(rename_all = "snake_case")]
+pub enum TrainRecordProvenance {
+    Recorded,
+    Rebuilt,
+}
+
+/// One of `journey_train_records.sources` (its CHECK constraint).
+#[derive(TS)]
+#[ts(rename_all = "snake_case")]
+pub enum TrainRecordSource {
+    Trust,
+    Darwin,
+    Timetable,
+    Archive,
+}
+
+/// One of `journey_train_records.missing` (its CHECK constraint).
+#[derive(TS)]
+#[ts(rename_all = "snake_case")]
+pub enum TrainRecordGap {
+    Timetable,
+    ActualTimes,
+    Forecasts,
+    Platforms,
+    Reasons,
+}
+
 /// A Delay Repay estimate's `scheme`: `delay_repay_rules::Scheme::as_str`
 /// of every scheme with bands (an own scheme has no estimate).
 #[derive(TS)]

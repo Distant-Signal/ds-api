@@ -6,15 +6,15 @@ use crate::data::journeys;
 use crate::test_support::{FixtureCleanup, assert_synthetic_date};
 use sqlx::postgres::PgPoolOptions;
 
-const USER: &str = "revision-test-user";
+pub(crate) const USER: &str = "revision-test-user";
 
-fn date() -> NaiveDate {
+pub(crate) fn date() -> NaiveDate {
     let date = NaiveDate::from_ymd_opt(2099, 5, 4).expect("valid date");
     assert_synthetic_date(date);
     date
 }
 
-async fn connect() -> PgPool {
+pub(crate) async fn connect() -> PgPool {
     let database_url =
         std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
     PgPoolOptions::new()
@@ -23,7 +23,7 @@ async fn connect() -> PgPool {
         .expect("connect to postgres")
 }
 
-async fn cleanup(pool: &PgPool) -> FixtureCleanup {
+pub(crate) async fn cleanup(pool: &PgPool) -> FixtureCleanup {
     FixtureCleanup::new(
         pool,
         [
@@ -46,13 +46,13 @@ async fn cleanup(pool: &PgPool) -> FixtureCleanup {
     .await
 }
 
-async fn exec(pool: &PgPool, sql: &str) {
+pub(crate) async fn exec(pool: &PgPool, sql: &str) {
     sqlx::query(sql).execute(pool).await.expect(sql);
 }
 
 /// Two trains from ZRA (RVTSTA) to ZRB (RVTSTB): RV0001 10:00-11:00 and
 /// RV0002 10:30-11:30, public times.
-async fn seed(pool: &PgPool) -> (i64, i64) {
+pub(crate) async fn seed(pool: &PgPool) -> (i64, i64) {
     exec(pool, &format!("INSERT INTO users (id) VALUES ('{USER}')")).await;
     exec(
         pool,
@@ -82,7 +82,7 @@ async fn seed(pool: &PgPool) -> (i64, i64) {
     (one, two)
 }
 
-async fn create(pool: &PgPool, trains_id: i64) -> (i64, i64) {
+pub(crate) async fn create(pool: &PgPool, trains_id: i64) -> (i64, i64) {
     let mut tx = pool.begin().await.expect("begin");
     let (journey_id, legs) = journeys::create_journey_from_itinerary(
         &mut tx,
@@ -103,7 +103,7 @@ async fn create(pool: &PgPool, trains_id: i64) -> (i64, i64) {
     (journey_id, legs[0].0)
 }
 
-fn london(hour: u32, minute: u32) -> DateTime<Utc> {
+pub(crate) fn london(hour: u32, minute: u32) -> DateTime<Utc> {
     let local = date().and_hms_opt(hour, minute, 0).expect("time");
     match common::zone::london_resolve(local) {
         common::zone::LocalTime::Single(at) => at,
@@ -618,20 +618,20 @@ async fn an_edit_of_a_started_journey_with_no_revision_keeps_the_plan_it_had() {
 }
 
 /// RV0001's Darwin service with its schedule, sent ahead of the day.
-const DARWIN_SCHEDULE: &str = "\
+pub(crate) const DARWIN_SCHEDULE: &str = "\
 WITH s AS (INSERT INTO darwin_services (rid, uid, ssd, schedule_ts, message_ts) \
            VALUES ('209905048RV0001', 'RV0001', '2099-05-04', now(), now())) \
 INSERT INTO darwin_calls (rid, tiploc, wtd, ssd, ptd, schedule_ts) \
 VALUES ('209905048RV0001', 'RVTSTA', '10:00', '2099-05-04', '10:00', now())";
 
 /// A station board read for RV0001's first stop.
-const BOARD: &str = "\
+pub(crate) const BOARD: &str = "\
 INSERT INTO tracked_stop_boards (train_uid, service_date, crs, polled_at, departures) \
 VALUES ('RV0001', '2099-05-04', 'ZRA', now(), '[]')";
 
 /// `sql` with `{train}` as RV0001's id. The writers' tables: through the owner,
 /// as the api's own role only reads them.
-async fn feed(pool: &PgPool, sql: &[&str]) {
+pub(crate) async fn feed(pool: &PgPool, sql: &[&str]) {
     let owner = ds_store::test_support::schedule_fixture_pool(pool).await;
     for sql in sql {
         exec(
@@ -646,7 +646,7 @@ async fn feed(pool: &PgPool, sql: &[&str]) {
     }
 }
 
-async fn change_train(pool: &PgPool, (journey_id, leg_id): (i64, i64), trains_id: i64) {
+pub(crate) async fn change_train(pool: &PgPool, (journey_id, leg_id): (i64, i64), trains_id: i64) {
     journeys::create_subscription_and_bind_leg(pool, journey_id, leg_id, USER, trains_id)
         .await
         .expect("change train")

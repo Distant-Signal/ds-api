@@ -40,6 +40,7 @@ pub mod journey_repeat;
 pub mod journey_replace;
 pub mod journey_revisions;
 pub mod journey_templates;
+pub mod journey_train_records;
 pub mod journeys;
 pub mod leave_by;
 pub mod leg_arrival;

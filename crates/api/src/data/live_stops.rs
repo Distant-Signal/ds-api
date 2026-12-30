@@ -28,8 +28,9 @@
 //! `routes::train::attach_journey_stops_public`); every other caller of
 //! `build_journey_stops_batch` keeps CIF-only stops.
 //!
-//! Darwin's tables are pruned 14 days after the service date, so an
-//! older live-only train has no Darwin stops; the TRUST fallback (also
+//! Darwin's rows are pruned some days after the service date (ds-workers'
+//! `cold-archive.md`), so an older live-only train has no Darwin stops,
+//! unless a journey holds it; the TRUST fallback (also
 //! pruned, but later) or nothing remains, and the route still answers.
 //!
 //! Each fallback hit counts on `distant_signal_api_journey_stops_fallback_total`

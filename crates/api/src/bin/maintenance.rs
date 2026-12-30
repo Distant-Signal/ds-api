@@ -113,6 +113,8 @@ async fn run() -> anyhow::Result<()> {
     // `RECENTLY_DELETED_RETENTION_DAYS`, read and checked as the api reads
     // it; the sweep uses it whether or not the feature is on.
     let recently_deleted = api::data::recently_deleted::Settings::from_env()?;
+    // `JOURNEY_TRAIN_RECORDS_SINCE`, as the api: this pass writes most of them.
+    api::data::journey_train_records::init_from_env()?;
     ds_runtime::logging::init_with_filter(
         "api-maintenance",
         ds_runtime::logging::EnvFilter::try_from_default_env()

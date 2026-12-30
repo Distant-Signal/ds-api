@@ -433,7 +433,10 @@ pub async fn export_account(pool: &PgPool, user_id: &str) -> Result<Option<Accou
                                    'legs', (SELECT COALESCE(jsonb_agg(to_jsonb(rl) ORDER BY rl.position), '[]'::jsonb) \
                                             FROM journey_revision_legs rl WHERE rl.revision_id = r.id)) \
                                ORDER BY r.revision_no), '[]'::jsonb) \
-                          FROM journey_revisions r WHERE r.journey_id = j.id)) \
+                          FROM journey_revisions r WHERE r.journey_id = j.id), \
+                 'train_records', (SELECT COALESCE(jsonb_agg(to_jsonb(tr) - 'journey_id' \
+                               ORDER BY tr.service_date, tr.trains_id), '[]'::jsonb) \
+                          FROM journey_train_records tr WHERE tr.journey_id = j.id)) \
              FROM journeys j WHERE user_id = $1 ORDER BY id",
             user_id,
         )
@@ -760,6 +763,7 @@ pub(crate) mod db_tests {
         // Mid-journey changes: a booked revision, a break and the opt-out.
         exec(pool, &format!("INSERT INTO journey_revisions (journey_id, revision_no, reason, actor, is_compensation_baseline) VALUES ({journey}, 1, 'booked', 'owner', TRUE)"), &[]).await;
         exec(pool, &format!("INSERT INTO journey_revision_legs (revision_id, position, kind, service_date) VALUES ((SELECT id FROM journey_revisions WHERE journey_id = {journey}), 1, 'train', CURRENT_DATE)"), &[]).await;
+        exec(pool, &format!("INSERT INTO journey_train_records (journey_id, trains_id, train_uid, service_date, state, provenance, record, completed_at) VALUES ({journey}, 1, 'REC-' || $1, CURRENT_DATE, 'final', 'recorded', '{{\"v\": 1}}', NOW())"), u).await;
         exec(pool, &format!("INSERT INTO journey_breaks (journey_id, user_id, cause, fault, severity, break_position, fingerprint) VALUES ({journey}, $1, 'user_missed', 'user', 1, 1, 'f')"), u).await;
         exec(pool, "INSERT INTO notification_preferences (user_id, journey_suggestions) VALUES ($1, FALSE)", u).await;
         exec(pool, "INSERT INTO notification_holds (user_id, target, line_id, line_rank, title, body, url, tag, decided_at, expires_at) VALUES ($1, 'line:line-' || $1, 'line-' || $1, 2, 't', 'b', '/lines', 'line', NOW(), NOW() + INTERVAL '1 day')", u).await;

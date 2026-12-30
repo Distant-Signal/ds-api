@@ -91,6 +91,11 @@ export type AccessLegEnd = "origin" | "destination" | "both";
  */
 export type AccessResponse = { origin: StopAccess | null, destination: StopAccess | null, };
 
+/**
+ * Where an actual time came from.
+ */
+export type ActualSource = "trust" | "darwin";
+
 export type AddJourneyLegResponse = { legId: number, legPublicId: string, 
 /**
  * `Some` only for a `knownTrain`-mode leg -- mirrors
@@ -3088,6 +3093,43 @@ notices: Array<TransitLegNotice>,
 liveArrivals?: LiveArrivalsFilter, };
 
 /**
+ * What a leg's train did, on each leg of `GET /Journeys/{id}/revisions`.
+ */
+export type LegTrainRecord = { 
+/**
+ * `following` until the train is over, which is a day or two after it
+ * ran. It does not mean that the train is still running: `status` says.
+ */
+state: TrainRecordState, 
+/**
+ * `rebuilt` when it was put together afterwards.
+ */
+provenance: TrainRecordProvenance, sources: Array<TrainRecordSource>, 
+/**
+ * What wasn't kept; empty while `following`.
+ */
+missing: Array<TrainRecordGap>, capturedAt: string, completedAt: string | null, 
+/**
+ * The day the train started, which can be the day before the leg's
+ * `serviceDate`.
+ */
+trainDate: string | null, 
+/**
+ * The train's last status; `null` when it was never reported.
+ */
+status: string | null, cancellation: RecordedCancellation | null, stops: Array<RecordedStop>, 
+/**
+ * The stops of the leg, as indices into `stops`; `null` when they can't be
+ * told.
+ */
+boardingIndex: number | null, alightingIndex: number | null, 
+/**
+ * How late the train was at the leg's last stop, in minutes; `null` when it
+ * did not arrive there or that isn't known.
+ */
+arrivalDelayMinutes: number | null, };
+
+/**
  * A leg a move saved without its timetable link, as `POST
  * /Journeys/itinerary` says it in a leg's `timetableNotSaved`.
  */
@@ -4344,6 +4386,48 @@ retentionDays: number,
 connectedAppRetentionDays: number, items: Array<RecentlyDeletedJourney>, };
 
 /**
+ * A recorded train's cancellation. The stops it took away are the ones marked
+ * `cancelled`.
+ */
+export type RecordedCancellation = { 
+/**
+ * Whether every stop was cancelled, or only some.
+ */
+full: boolean, reasonCode: string | null, 
+/**
+ * `null` when the reason isn't known in words.
+ */
+reasonText: string | null, at: string | null, };
+
+/**
+ * One stop of a recorded train. A place it only passes is left out. Every
+ * field is `null` when it isn't known.
+ */
+export type RecordedStop = { crs: string | null, tiploc: string | null, name: string | null, 
+/**
+ * The public times; `workingArrival` and `workingDeparture` are the
+ * railway's own, to the minute.
+ */
+publicArrival: string | null, publicDeparture: string | null, workingArrival: string | null, workingDeparture: string | null, actualArrival: string | null, actualArrivalSource: ActualSource | null, actualDeparture: string | null, actualDepartureSource: ActualSource | null, 
+/**
+ * Darwin's last forecast.
+ */
+forecastArrival: string | null, forecastDeparture: string | null, 
+/**
+ * Whole minutes against the public time (else the working one); negative
+ * is early.
+ */
+arrivalDelayMinutes: number | null, departureDelayMinutes: number | null, 
+/**
+ * The timetable's platform, and the one Darwin last gave.
+ */
+bookedPlatform: string | null, platform: string | null, 
+/**
+ * The train ran past without stopping.
+ */
+skipped: boolean, cancelled: boolean, };
+
+/**
  * `journey_templates.recurrence_kind` as the api accepts it (R2):
  * `weekly` (the weekdays) or `dates` (only the extra dates). `cycle` is
  * kept for shift rotas and not offered.
@@ -4740,7 +4824,19 @@ export type RevisionLeg = { position: number, sourceLegId: number | null, source
  * going back to this plan keeps them; `null` otherwise and on a
  * revision written before them.
  */
-originStopId: string | null, destinationStopId: string | null, transitNetwork: string | null, transitLineId: string | null, headsign: string | null, };
+originStopId: string | null, destinationStopId: string | null, transitNetwork: string | null, transitLineId: string | null, headsign: string | null, 
+/**
+ * The time window of a leg to be matched to a train, in London's time;
+ * all `null` when it had none, or the plan is from before they were kept
+ * (DS-1373).
+ */
+departAfter: string | null, departBefore: string | null, arriveAfter: string | null, arriveBefore: string | null, 
+/**
+ * What the leg's train really did. `null` for a leg with no train
+ * (`trainUid` is `null`: which train it was isn't known), for a journey
+ * with a single plan, and when nothing has been recorded.
+ */
+record: LegTrainRecord | null, };
 
 /**
  * `journey_revision_legs.fate` (its CHECK constraint).
@@ -6515,6 +6611,26 @@ export type TrainDetail = "live" | "snapshot" | "unavailable";
  * `GET /public/trains/by-headcode`'s body.
  */
 export type TrainHeadcodePage = { results: Array<TrainSearchResult>, serviceDate: string, provisional: boolean, provisionalFrom: string, };
+
+/**
+ * One of `journey_train_records.missing` (its CHECK constraint).
+ */
+export type TrainRecordGap = "timetable" | "actual_times" | "forecasts" | "platforms" | "reasons";
+
+/**
+ * `journey_train_records.provenance` (its CHECK constraint).
+ */
+export type TrainRecordProvenance = "recorded" | "rebuilt";
+
+/**
+ * One of `journey_train_records.sources` (its CHECK constraint).
+ */
+export type TrainRecordSource = "trust" | "darwin" | "timetable" | "archive";
+
+/**
+ * `journey_train_records.state` (its CHECK constraint).
+ */
+export type TrainRecordState = "following" | "final" | "not_kept";
 
 /**
  * `GET /public/trains/resolve`'s 200 body: the live board row's train, as

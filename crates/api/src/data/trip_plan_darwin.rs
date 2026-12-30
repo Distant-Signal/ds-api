@@ -198,7 +198,10 @@ fn parse_minute(raw: Option<&str>) -> Option<NaiveTime> {
 
 /// `raw` as the instant nearest `scheduled`, which it estimates or
 /// confirms; `None` without a scheduled time to date it against.
-fn instant_near(raw: Option<&str>, scheduled: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+pub(crate) fn instant_near(
+    raw: Option<&str>,
+    scheduled: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
     resolve_london_estimate_near(scheduled?, parse_minute(raw)?)
 }
 

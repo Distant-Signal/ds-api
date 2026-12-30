@@ -38,13 +38,15 @@ use sqlx::PgPool;
 
 use crate::data::booked_call::BookedCall;
 use crate::data::journey::{self, HeldCalls};
+use crate::data::journey_train_records::{self, LegTrainRecord};
 use crate::data::leg_visit::{self, BoardingHint, ReadCalls};
 use crate::data::regular_journeys::london_date;
 
 /// The legs of journey `$1` as a snapshot for revision `$2`: one
 /// `journey_revision_legs` row per leg, in `leg_order`. The same SELECT
 /// as the backfill migration (`20261023090500_journey_revisions_backfill.sql`),
-/// so a snapshot never depends on which wrote it. Booked times are the
+/// which has no time window: a leg it, or a release before DS-1373, wrote has
+/// none, whatever it was. Booked times are the
 /// train's public (else working) times at the leg's stations, else the
 /// pin's departure; a leg with no train yet gets none. [`book_picked_calls`]
 /// then corrects those of a leg with its calls picked.
@@ -57,7 +59,8 @@ INSERT INTO journey_revision_legs \
      atoc_code, origin_crs, destination_crs, booked_departure, booked_arrival, \
      transit_mode, origin_place, destination_place, line_name, \
      planned_departure, planned_arrival, ticket_ids, \
-     origin_stop_id, destination_stop_id, transit_network, transit_line_id, headsign) \
+     origin_stop_id, destination_stop_id, transit_network, transit_line_id, headsign, \
+     depart_after, depart_before, arrive_after, arrive_before) \
 SELECT $2, \
        CASE WHEN $3::BIGINT[] IS NULL THEN ROW_NUMBER() OVER (ORDER BY jl.leg_order)::INT \
             ELSE ($4::INT[])[array_position($3, jl.id)] END, \
@@ -100,7 +103,7 @@ SELECT $2, \
              WHERE t.tracked_train_id = jl.train_subscription_id), \
            '{}'), \
        jl.origin_stop_id, jl.destination_stop_id, jl.transit_network, jl.transit_line_id, \
-       jl.headsign \
+       jl.headsign, jl.depart_after, jl.depart_before, jl.arrive_after, jl.arrive_before \
 FROM journey_legs jl \
 LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
 LEFT JOIN trains tr ON tr.id = ts.trains_id \
@@ -238,12 +241,12 @@ async fn insert_revision(
 }
 
 /// Revision 1 for a journey with none, from its current legs; the latest
-/// revision's id either way, with the trains its legs were matched to since
-/// ([`fill_matched`]), so that a change about to be made keeps them. The caller
+/// revision's id either way, with the trains the versions' legs were matched to
+/// since ([`fill_versions`]), so that a change about to be made keeps them. The caller
 /// holds the journey row lock.
 pub async fn ensure_booked(conn: &mut sqlx::PgConnection, journey_id: i64) -> anyhow::Result<i64> {
     if let Some((id, _)) = latest(conn, journey_id).await? {
-        fill_matched(conn, journey_id, id).await?;
+        fill_versions(conn, journey_id, id).await?;
         return Ok(id);
     }
     insert_revision(conn, journey_id, 1, None).await
@@ -282,6 +285,156 @@ async fn fill_matched(
         .execute(&mut *conn)
         .await?;
     book_picked_calls(conn, revision_id, Some(&legs)).await
+}
+
+/// SQL: whether the time windows of the version legs `{a}` and `{b}` are the
+/// same, as far as `{a}` has one recorded.
+fn same_window_sql(a: &str, b: &str) -> String {
+    let window = |leg: &str| {
+        format!(
+            "({leg}.depart_after, {leg}.depart_before, {leg}.arrive_after, {leg}.arrive_before)"
+        )
+    };
+    format!(
+        "(ROW{a} IS NULL OR ROW{a} IS NOT DISTINCT FROM ROW{b})",
+        a = window(a),
+        b = window(b)
+    )
+}
+
+/// [`fill_matched`] for the latest revision, `latest_id`, and then the same for
+/// the ones before it: a version saved before the notifier found its leg a train
+/// gets that train too, or nothing would say later which one it was. Only when
+/// the leg still has the version's date, stations and time window, and its train
+/// was matched, not picked by its owner.
+///
+/// The late matching can also move a leg to the same train on another date (a
+/// night train). The versions on the run it was moved off are moved with it. A
+/// person picking another day changes the leg's own date, so theirs stay.
+///
+/// All or nothing: on an error only the latest one is filled, as before.
+async fn fill_versions(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    latest_id: i64,
+) -> anyhow::Result<()> {
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    match try_fill_versions(&mut tx, journey_id, latest_id).await {
+        Ok(()) => Ok(tx.commit().await?),
+        Err(err) => {
+            tx.rollback().await?;
+            tracing::warn!(error = ?err, journey_id, "could not add matched trains to earlier versions");
+            fill_matched(conn, journey_id, latest_id).await
+        }
+    }
+}
+
+/// SQL, for `$1` a journey's id: the version legs `rl` whose own leg `jl` has
+/// since been moved to `tr`, another date's run of their train `old`.
+const MOVED_RUN: &str = "\
+    rl.revision_id = r.id AND jl.id = rl.source_leg_id AND jl.journey_id = r.journey_id \
+    AND ts.id = jl.train_subscription_id AND tr.id = ts.trains_id AND old.id = rl.trains_id \
+    AND tr.id <> old.id AND UPPER(tr.train_uid) = UPPER(old.train_uid) \
+    AND UPPER(rl.train_uid) = UPPER(tr.train_uid) \
+    AND tr.service_date <> old.service_date AND rl.service_date = jl.service_date \
+    AND rl.origin_crs IS NOT DISTINCT FROM \
+        UPPER(COALESCE(jl.origin_crs, ts.pin_origin_crs, tr.origin_crs)) \
+    AND rl.destination_crs IS NOT DISTINCT FROM \
+        UPPER(COALESCE(jl.destination_crs, ts.pin_destination_crs, tr.destination_crs))";
+
+async fn try_fill_versions(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    latest_id: i64,
+) -> anyhow::Result<()> {
+    let (moved, positions): (Vec<i64>, Vec<i32>) = sqlx::query_as(&format!(
+        "UPDATE journey_revision_legs rl \
+         SET train_uid = NULL, trains_id = NULL, booked_departure = NULL, booked_arrival = NULL \
+         FROM journey_revisions r, journey_legs jl, train_subscriptions ts, trains tr, trains old \
+         WHERE r.journey_id = $1 AND {MOVED_RUN} \
+         RETURNING rl.revision_id, rl.position"
+    ))
+    .bind(journey_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .unzip::<i64, i32, _, _>();
+    fill_matched(conn, journey_id, latest_id).await?;
+    sqlx::query(&format!(
+        "UPDATE journey_revision_legs rl \
+         SET train_uid = n.train_uid, trains_id = n.trains_id, atoc_code = n.atoc_code, \
+             booked_departure = n.booked_departure, booked_arrival = n.booked_arrival \
+         FROM journey_revisions r, journey_revision_legs n, journey_legs jl \
+         WHERE r.journey_id = $1 AND rl.revision_id = r.id AND r.id <> $2 \
+           AND n.revision_id = $2 AND n.source_leg_id = rl.source_leg_id \
+           AND jl.id = rl.source_leg_id AND rl.kind = 'train' AND rl.train_uid IS NULL \
+           AND n.train_uid IS NOT NULL AND n.trains_id IS NOT NULL \
+           AND rl.service_date = n.service_date \
+           AND rl.origin_crs IS NOT DISTINCT FROM n.origin_crs \
+           AND rl.destination_crs IS NOT DISTINCT FROM n.destination_crs \
+           AND (jl.match_mode = 'auto' AND {} \
+                OR EXISTS (SELECT 1 FROM UNNEST($3::BIGINT[], $4::INT[]) AS m(revision_id, position) \
+                            WHERE m.revision_id = rl.revision_id AND m.position = rl.position))",
+        same_window_sql("rl", "n")
+    ))
+    .bind(journey_id)
+    .bind(latest_id)
+    .bind(&moved)
+    .bind(&positions)
+    .execute(&mut *conn)
+    .await?;
+    if !moved.is_empty() {
+        // What was written of the run no version is on any more.
+        sqlx::query(
+            "DELETE FROM journey_train_records rec WHERE rec.journey_id = $1 \
+               AND NOT EXISTS (SELECT 1 FROM journey_revisions r \
+                               JOIN journey_revision_legs l ON l.revision_id = r.id \
+                               WHERE r.journey_id = $1 AND l.trains_id = rec.trains_id)",
+        )
+        .bind(journey_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// [`fill_versions`] for every journey with an earlier version that a match has
+/// changed something for. The hourly pass: while the leg is still the journey's,
+/// it holds its train itself, and a change fills the versions first.
+pub(crate) async fn fill_matched_versions(pool: &PgPool) -> anyhow::Result<()> {
+    let journeys: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT r.journey_id FROM journey_revisions r, journey_revision_legs rl, \
+                journey_legs jl, train_subscriptions ts, trains tr \
+         WHERE rl.revision_id = r.id AND rl.kind = 'train' AND rl.train_uid IS NULL \
+           AND jl.id = rl.source_leg_id AND jl.journey_id = r.journey_id \
+           AND ts.id = jl.train_subscription_id AND tr.id = ts.trains_id \
+           AND jl.match_mode = 'auto' AND rl.service_date = jl.service_date \
+           AND {earlier} \
+         UNION \
+         SELECT r.journey_id FROM journey_revisions r, journey_revision_legs rl, \
+                journey_legs jl, train_subscriptions ts, trains tr, trains old \
+         WHERE {MOVED_RUN} AND {earlier}",
+        earlier = has_earlier_plan_sql("r.journey_id")
+    ))
+    .fetch_all(pool)
+    .await?;
+    for journey_id in journeys {
+        let mut tx = pool.begin().await?;
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM journeys WHERE id = $1 FOR UPDATE SKIP LOCKED")
+                .bind(journey_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        // Being changed now, which fills them too, or deleted.
+        if held.is_none() {
+            continue;
+        }
+        if let Some((latest_id, _)) = latest(&mut tx, journey_id).await? {
+            fill_versions(&mut tx, journey_id, latest_id).await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 /// Writes revision `revision_id`'s legs from the journey's current ones.
@@ -677,17 +830,43 @@ pub async fn rewrites_booked(
     }))
 }
 
-/// One plan's legs as compared for "did anything change".
+/// A leg of a plan as compared for "did anything change": what it is, and the
+/// time window of a train leg that has no train yet, if any is recorded.
+type LegSignature = (String, Option<String>);
+
+/// Whether the plan is still `stored`. A version from before its window was
+/// kept has none, which is no change by itself.
+fn same_plan(stored: &[LegSignature], current: &[LegSignature]) -> bool {
+    stored.len() == current.len()
+        && stored
+            .iter()
+            .zip(current)
+            .all(|(was, is)| was.0 == is.0 && (was.1.is_none() || was.1 == is.1))
+}
+
+/// SQL: the window half of a [`LegSignature`], for the leg `{leg}` with the
+/// train `{uid}`.
+fn window_signature_sql(leg: &str, uid: &str) -> String {
+    format!(
+        "CASE WHEN {uid} IS NULL AND {leg}.kind = 'train' \
+                   AND COALESCE({leg}.depart_after, {leg}.depart_before, \
+                                {leg}.arrive_after, {leg}.arrive_before) IS NOT NULL \
+              THEN jsonb_build_array({leg}.depart_after, {leg}.depart_before, \
+                                     {leg}.arrive_after, {leg}.arrive_before)::text END"
+    )
+}
+
 async fn plan_signature(
     conn: &mut sqlx::PgConnection,
     revision_id: i64,
-) -> anyhow::Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
+) -> anyhow::Result<Vec<LegSignature>> {
+    Ok(sqlx::query_as(&format!(
         "SELECT concat_ws('|', source_leg_id, kind, train_uid, service_date, origin_crs, \
                           destination_crs, transit_mode, origin_place, destination_place, \
-                          planned_departure, planned_arrival) \
-         FROM journey_revision_legs WHERE revision_id = $1 ORDER BY position",
-    )
+                          planned_departure, planned_arrival), {} \
+         FROM journey_revision_legs l WHERE revision_id = $1 ORDER BY position",
+        window_signature_sql("l", "l.train_uid")
+    ))
     .bind(revision_id)
     .fetch_all(&mut *conn)
     .await?)
@@ -735,25 +914,28 @@ async fn another_call_picked(
 async fn current_signature(
     conn: &mut sqlx::PgConnection,
     journey_id: i64,
-) -> anyhow::Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
+) -> anyhow::Result<Vec<LegSignature>> {
+    Ok(sqlx::query_as(&format!(
         "SELECT concat_ws('|', jl.id, jl.kind, tr.train_uid, jl.service_date, \
                           UPPER(COALESCE(jl.origin_crs, ts.pin_origin_crs, tr.origin_crs)), \
                           UPPER(COALESCE(jl.destination_crs, ts.pin_destination_crs, tr.destination_crs)), \
                           jl.transit_mode, jl.origin_place, jl.destination_place, \
-                          jl.planned_departure, jl.planned_arrival) \
+                          jl.planned_departure, jl.planned_arrival), {} \
          FROM journey_legs jl \
          LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
          LEFT JOIN trains tr ON tr.id = ts.trains_id \
          WHERE jl.journey_id = $1 ORDER BY jl.leg_order",
-    )
+        window_signature_sql("jl", "tr.train_uid")
+    ))
     .bind(journey_id)
     .fetch_all(&mut *conn)
     .await?)
 }
 
 /// Appends the next revision, a snapshot of the journey's current legs,
-/// and sets the superseded revision's fates ([`supersede`]). The caller
+/// and sets the superseded revision's fates ([`supersede`]). The trains of
+/// every version are then followed to their end
+/// (`data::journey_train_records`). The caller
 /// holds the journey row lock and has already changed `journey_legs`.
 /// `break_position` is the 1-based position, in the superseded revision,
 /// of the first leg that no longer works (the trigger), and `trigger_fate`
@@ -798,6 +980,7 @@ pub async fn append_revision(
         .execute(&mut *conn)
         .await?;
     }
+    journey_train_records::follow(conn, journey_id).await?;
     Ok(id)
 }
 
@@ -1031,7 +1214,8 @@ async fn record(
     if rewrites_booked(conn, journey_id, now).await? {
         return refresh(conn, journey_id, latest_id, repick).await;
     }
-    if plan_signature(conn, latest_id).await? == current_signature(conn, journey_id).await?
+    let stored = plan_signature(conn, latest_id).await?;
+    if same_plan(&stored, &current_signature(conn, journey_id).await?)
         && match repick {
             Some(repick) => !another_call_picked(conn, latest_id, repick).await?,
             None => true,
@@ -1055,7 +1239,8 @@ pub async fn refresh_booked(conn: &mut sqlx::PgConnection, journey_id: i64) -> a
 
 /// Before a replacement (§4.4): revision 1 written if missing, and while
 /// it is the only revision, refreshed from the legs as they are now, keeping
-/// booked times. A later one only gets the trains it lacks ([`fill_matched`]).
+/// booked times. With later ones, each only gets the trains it lacks
+/// ([`fill_versions`]).
 /// Returns the latest revision's id and number.
 pub async fn prepare_replacement(
     conn: &mut sqlx::PgConnection,
@@ -1071,7 +1256,7 @@ pub async fn prepare_replacement(
             Ok((id, 1))
         }
         Some((id, no)) => {
-            fill_matched(conn, journey_id, id).await?;
+            fill_versions(conn, journey_id, id).await?;
             Ok((id, no))
         }
     }
@@ -1150,6 +1335,21 @@ pub struct RevisionLeg {
     pub transit_network: Option<String>,
     pub transit_line_id: Option<String>,
     pub headsign: Option<String>,
+    /// The time window of a leg to be matched to a train, in London's time;
+    /// all `null` when it had none, or the plan is from before they were kept
+    /// (DS-1373).
+    pub depart_after: Option<NaiveTime>,
+    pub depart_before: Option<NaiveTime>,
+    pub arrive_after: Option<NaiveTime>,
+    pub arrive_before: Option<NaiveTime>,
+    /// What the leg's train really did. `null` for a leg with no train
+    /// (`trainUid` is `null`: which train it was isn't known), for a journey
+    /// with a single plan, and when nothing has been recorded.
+    #[sqlx(skip)]
+    pub record: Option<LegTrainRecord>,
+    /// What finds the train's record.
+    #[serde(skip)]
+    pub trains_id: Option<i64>,
     #[serde(skip)]
     pub revision_id: i64,
 }
@@ -1200,7 +1400,8 @@ pub async fn list_revisions(pool: &PgPool, journey_id: i64) -> anyhow::Result<Ve
                 l.transit_mode, l.origin_place, l.destination_place, l.line_name, \
                 l.planned_departure, l.planned_arrival, l.ticket_ids, l.fate, \
                 l.origin_stop_id, l.destination_stop_id, l.transit_network, \
-                l.transit_line_id, l.headsign \
+                l.transit_line_id, l.headsign, l.depart_after, l.depart_before, \
+                l.arrive_after, l.arrive_before, l.trains_id \
          FROM journey_revision_legs l \
          LEFT JOIN stations so ON so.crs = l.origin_crs \
          LEFT JOIN stations sd ON sd.crs = l.destination_crs \
@@ -1353,4 +1554,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod db_tests;
+pub(crate) mod db_tests;

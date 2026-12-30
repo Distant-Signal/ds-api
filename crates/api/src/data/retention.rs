@@ -117,6 +117,7 @@ pub async fn prune_personal_data(
         .await?,
         ..RetentionOutcome::default()
     };
+    crate::data::journey_train_records::run(pool, now).await;
 
     if policy.past_travel_days > 0 {
         let date = cutoff_date(now, policy.past_travel_days);

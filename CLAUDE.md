@@ -100,7 +100,8 @@ TfL arrivals and other public writes; the MCP service token and delegated
 calls get their own budgets. Journeys own ordered `journey_legs`, each
 bound to a `train_subscriptions` row or an open time window; tracking a
 train is a one-leg journey. Journey breaks and append-only revisions
-record mid-journey changes (`docs/journey-breaks.md`). Use
+record mid-journey changes (`docs/journey-breaks.md`), and what an earlier
+plan's trains did is kept (`docs/journey-history.md`). Use
 `london_now()`/`london_today()` for "today".
 
 **Trip planner.** `trip-planner` (CSA and RAPTOR) searches a day's
