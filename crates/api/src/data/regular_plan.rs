@@ -106,6 +106,15 @@ pub enum PlanLeg {
 }
 
 impl PlanLeg {
+    /// A walk, or a transfer the plan has no mode for.
+    fn is_walk(&self) -> bool {
+        matches!(
+            self,
+            PlanLeg::Untracked { transit_mode, .. }
+                if matches!(transit_mode.as_str(), "walk" | "transfer")
+        )
+    }
+
     /// A train, or a ride on a transit network's timetable: what a change is
     /// counted between.
     fn is_ride(&self) -> bool {
@@ -668,6 +677,44 @@ pub struct OwnerEdits {
     pub removed: Vec<RemovedLeg>,
 }
 
+impl OwnerEdits {
+    /// These edits as a new plan names places. Until DS-1267 a walk or ride to
+    /// a station no train called at had the station's code for a name there.
+    /// Two platforms of one station are left as they are, for
+    /// [`same_platform_walk`] to tell their codes. Never stored.
+    pub(crate) async fn with_names(&self, pool: &PgPool) -> Self {
+        let is_code = |place: &str| {
+            is_crs(place) || crate::data::queries::tiploc_of_destination_key(place).is_some()
+        };
+        let codes: Vec<String> = self
+            .removed
+            .iter()
+            .filter(|leg| leg.kind == LEG_KIND_UNTRACKED)
+            .flat_map(|leg| leg.origin.iter().chain(&leg.destination))
+            .filter(|place| is_code(place))
+            .cloned()
+            .collect();
+        let mut edits = self.clone();
+        if codes.is_empty() {
+            return edits;
+        }
+        let names = journey_alternatives::station_names(pool, &codes).await;
+        let by_name = |place: &Option<String>| {
+            place.as_ref().map(|place| match names.get(place) {
+                Some(name) if is_code(place) => name.clone(),
+                _ => place.clone(),
+            })
+        };
+        for leg in &mut edits.removed {
+            let (origin, destination) = (by_name(&leg.origin), by_name(&leg.destination));
+            if leg.kind == LEG_KIND_UNTRACKED && origin != destination {
+                (leg.origin, leg.destination) = (origin, destination);
+            }
+        }
+        edits
+    }
+}
+
 /// A leg of the day's that its owner took out: between stations (a CRS each)
 /// for a train, between places for any other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
@@ -693,11 +740,45 @@ impl RemovedLeg {
                 ..
             } => (LEG_KIND_UNTRACKED, origin_name, destination_name),
         };
+        let gone = (self.origin.as_deref(), self.destination.as_deref());
+        let planned = (origin.as_deref(), destination.as_deref());
         self.kind == kind
             && (origin.is_some() || destination.is_some())
-            && same_place(self.origin.as_deref(), origin.as_deref())
-            && same_place(self.destination.as_deref(), destination.as_deref())
+            && ((same_place(gone.0, planned.0) && same_place(gone.1, planned.1))
+                || (leg.is_walk() && same_platform_walk(gone, planned)))
     }
+}
+
+/// A walk's ends, by name.
+type Ends<'a> = (Option<&'a str>, Option<&'a str>);
+
+/// Whether two walks are one between two codes of a station, saved by either
+/// side of DS-1267: "St Pancras (SPL)" to "St Pancras (STP)", or before it
+/// "St Pancras" at both ends, or the bare code at an end no train called at.
+fn same_platform_walk(a: Ends<'_>, b: Ends<'_>) -> bool {
+    let known = |coded: Ends<'_>, plain: Ends<'_>| {
+        let (Some(from), Some(to)) = (
+            coded.0.and_then(name_and_code),
+            coded.1.and_then(name_and_code),
+        ) else {
+            return false;
+        };
+        let end = |(name, code): (&str, &str), plain: Option<&str>| {
+            same_place(Some(name), plain) || plain == Some(code)
+        };
+        from.0 == to.0 && from.1 != to.1 && end(from, plain.0) && end(to, plain.1)
+    };
+    known(a, b) || known(b, a)
+}
+
+/// "St Pancras (SPL)" as its name and code.
+fn name_and_code(place: &str) -> Option<(&str, &str)> {
+    let (name, code) = place.strip_suffix(')')?.rsplit_once(" (")?;
+    (!name.is_empty() && is_crs(code)).then_some((name, code))
+}
+
+fn is_crs(code: &str) -> bool {
+    code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())
 }
 
 fn same_place(a: Option<&str>, b: Option<&str>) -> bool {
@@ -1545,7 +1626,7 @@ mod tests {
             };
         }
         PlanLeg::Untracked {
-            transit_mode: "walk".to_string(),
+            transit_mode: kind.to_string(),
             origin_name: origin,
             destination_name: destination,
             line_name: None,
@@ -1659,6 +1740,80 @@ mod tests {
         assert_eq!(
             (second.departure, second.arrival, second.change_count),
             (at(8, 40), at(8, 45), 0)
+        );
+    }
+
+    /// Such a walk had one name at both ends, or a bare code at one, until
+    /// DS-1267 put the codes after them: planned before and deleted after, or
+    /// the other way round, it is the same walk.
+    #[test]
+    fn a_deleted_platform_walk_is_known_with_or_without_its_codes() {
+        let kept = |mode: &str, planned: (&str, &str), gone: (&str, &str)| {
+            way(vec![
+                leg("train", "BTN", "SPL", (8, 0), (9, 0)),
+                leg(mode, planned.0, planned.1, (9, 0), (9, 5)),
+                leg("train", "STP", "LUT", (9, 10), (9, 40)),
+            ])
+            .without(&[removed("untracked", gone.0, gone.1)])
+            .unwrap()
+            .legs
+            .len()
+                == 3
+        };
+        let old = ("St Pancras", "St Pancras");
+        let new = ("St Pancras (SPL)", "St Pancras (STP)");
+        for mode in ["walk", "transfer"] {
+            for (planned, gone) in [
+                (new, new),
+                (new, old),
+                (old, new),
+                (new, ("St Pancras", "STP")),
+                (("SPL", "St Pancras"), new),
+            ] {
+                assert!(!kept(mode, planned, gone), "{mode} {planned:?} {gone:?}");
+            }
+        }
+        // A name can end like a code itself.
+        let (new_abc, old_abc) = (
+            ("Foo (ABC) (SPL)", "Foo (ABC) (STP)"),
+            ("Foo (ABC)", "Foo (ABC)"),
+        );
+        assert!(!kept("walk", new_abc, old_abc));
+        assert!(kept("walk", new_abc, ("Foo", "Foo")));
+        // The old names don't say which way it went: taken for either, as a
+        // plan has one of the two and the owner deleted it.
+        assert!(!kept("walk", ("St Pancras (STP)", "St Pancras (SPL)"), old));
+        // Another walk, the walk back, a ride, and places that only look it.
+        let back = ("St Pancras (STP)", "St Pancras (SPL)");
+        assert!(kept("walk", new, back));
+        assert!(kept("walk", new, ("St Pancras", "Euston")));
+        assert!(kept("walk", new, ("Euston", "Euston")));
+        assert!(kept("walk", new, ("STP", "SPL")));
+        assert!(kept("metro", new, old));
+        assert!(kept(
+            "walk",
+            ("Depot (ABC)", "Yard (DEF)"),
+            ("Depot", "Yard")
+        ));
+        assert!(kept("walk", ("Home (ABC)", "Home (ABC)"), ("Home", "Home")));
+
+        // Of two such walks only the one deleted goes.
+        let left = way(vec![
+            leg("walk", new.0, new.1, (8, 0), (8, 5)),
+            leg("train", "STP", "KGX", (8, 10), (8, 40)),
+            leg(
+                "walk",
+                "Kings Cross (KGX)",
+                "Kings Cross (KGL)",
+                (8, 40),
+                (8, 45),
+            ),
+        ])
+        .without(&[removed("untracked", "Kings Cross", "Kings Cross")])
+        .unwrap();
+        assert_eq!(
+            left.legs.iter().map(ends).collect::<Vec<_>>(),
+            ["St Pancras (SPL) St Pancras (STP)", "STP KGX"]
         );
     }
 
