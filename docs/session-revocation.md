@@ -106,17 +106,24 @@ session check. Sessions already ended stay ended.
 
 `DELETE /api/account` answers `403 recent_login_required` unless the
 session's login is at most `SESSION_RECENT_LOGIN_MINUTES` old (default 15;
-1 to 1440; the api refuses to start outside that). The login time is
+2 to 1440; the api refuses to start outside that). The login time is
 `sessions.created_at`: a login sets it, "log out other sessions" carries it
 over to the session it reissues, and nothing else moves it, so a stolen
 cookie cannot freshen itself. The site satisfies it by sending the user to
 `/api/auth/login?reauth=1&return_to=...`, which asks the identity provider
-for `prompt=login` and `max_age=0`. Authentik honours both, and does not
-need any setting for it. The callback also refuses (redirecting with `login=failed`, no new session) a re-authentication
-whose ID token's `auth_time` is outside the window (a provider that
-ignored the prompt) or that is for a different account than the browser's
-session. A provider that sends no `auth_time` is accepted on the strength
-of the prompt alone.
+for `prompt=login` and `max_age=60`.
+
+That login is refused (a redirect with `login=failed`, no new session) when:
+
+- the browser has no live session, before or after it. There is no account to
+  compare with then, and an ordinary login is the way in;
+- it is for a different account than that session;
+- the ID token's `auth_time` is missing, outside the window or more than five
+  minutes ahead of our clock. OIDC requires a provider to send it when it is
+  asked for a `max_age`.
+
+A recent `auth_time` means a new login at the identity provider. It doesn't say
+what the provider asked for.
 
 ## When a group change takes effect
 

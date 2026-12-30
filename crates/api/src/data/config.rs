@@ -180,8 +180,8 @@ pub struct ServiceArguments {
     /// otherwise). Measured from the session's creation, which a login
     /// sets and nothing else moves (`data::users::invalidate_all_sessions_and_reissue`
     /// carries it over). The frontend satisfies it with
-    /// `GET /public/auth/login?reauth=1`, which forces the provider to ask
-    /// again. Must be between 1 and 1440.
+    /// `GET /public/auth/login?reauth=1`, which asks the provider for a new
+    /// login. Must be between 2 and 1440.
     #[arg(long, env, default_value_t = 15)]
     pub session_recent_login_minutes: i64,
 

@@ -3,6 +3,21 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: stricter forced log-ins (DS-1363)
+
+`GET /public/auth/login?reauth=1`, the new log-in at our login service that deleting an
+account needs. No change to the request.
+
+- A second one could be refused with `login=failed`. It now asks for the log-in again,
+  unless the last one was within the past minute.
+- It needs a live session, when it starts and when it comes back. Without one it
+  redirects to `return_to` with `login=failed`: use an ordinary log-in.
+- The login service has to send an `auth_time`, no more than five minutes ahead of the
+  api's clock. A log-in without one used to be accepted.
+- `SESSION_RECENT_LOGIN_MINUTES` is at least 2 (it was 1).
+
+Ordinary log-ins are as before.
+
 ## 2026-12-30: a log-in can name the option to use (DS-1352)
 
 Additive. `GET /public/auth/login` takes `with`: `discord`, `google`, `microsoft` or

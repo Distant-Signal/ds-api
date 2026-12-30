@@ -71,12 +71,13 @@ pub fn with_dead_client_detection(options: PgConnectOptions) -> PgConnectOptions
 
 /// Startup checks on the session settings: the lifetimes
 /// (`SessionLifetime::try_from_config`) and the recent-login window
-/// (`SESSION_RECENT_LOGIN_MINUTES`, 1..=1440).
+/// (`SESSION_RECENT_LOGIN_MINUTES`, 2..=1440: at 1, a login just inside
+/// `auth::oidc::REAUTH_MAX_AGE_SECS` could be too old by the time it is back).
 fn validate_session_settings(config: &ServiceArguments) -> Result<()> {
     crate::data::users::SessionLifetime::try_from_config(config)?;
     ensure!(
-        (1..=1440).contains(&config.session_recent_login_minutes),
-        "session_recent_login_minutes (SESSION_RECENT_LOGIN_MINUTES) must be between 1 and 1440"
+        (2..=1440).contains(&config.session_recent_login_minutes),
+        "session_recent_login_minutes (SESSION_RECENT_LOGIN_MINUTES) must be between 2 and 1440"
     );
     Ok(())
 }

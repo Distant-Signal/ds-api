@@ -81,8 +81,8 @@ fn cookie_secure(app: &App) -> bool {
 #[derive(Deserialize)]
 struct LoginParams {
     return_to: Option<String>,
-    /// `1` or `true`: make the identity provider authenticate the user
-    /// again (`prompt=login`, `max_age=0`). Used by the account deletion
+    /// `1` or `true`: ask the identity provider for a new login
+    /// (`prompt=login` and a short `max_age`). Used by the account deletion
     /// screen to satisfy `recent_login_required`.
     reauth: Option<String>,
     /// The way of logging in the user chose: `discord`, `google`,
@@ -146,6 +146,21 @@ async fn login(
 
     let params = params.ok().map(|Query(p)| p);
     let force_reauth = wants_reauth(params.as_ref().and_then(|p| p.reauth.as_deref()));
+    // A forced login is for an account that is logged in here. The callback
+    // checks this again, and that it is the same account.
+    if force_reauth {
+        match session_owner(&app, &headers).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let return_to = captured_return_to(params.and_then(|p| p.return_to).as_deref());
+                return login_failed_redirect(&post_login_target(
+                    return_to.as_deref(),
+                    &app.config.sso_post_login_redirect_url,
+                ));
+            }
+            Err(response) => return *response,
+        }
+    }
     let option = params
         .as_ref()
         .and_then(|p| p.with.as_deref())
@@ -233,6 +248,29 @@ fn login_failed_redirect(target: &str) -> Response {
         location.push_str(fragment);
     }
     Redirect::to(&location).into_response()
+}
+
+/// The user whose live session this browser carries, if any. `Err` is the
+/// response for a lookup that failed.
+async fn session_owner(
+    app: &App,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<String>, Box<Response>> {
+    let Some(token) = auth::parse_cookie(headers, auth::SESSION_COOKIE_NAME) else {
+        return Ok(None);
+    };
+    match users::get_session_with_user(&app.database, &auth::hash_session_token(&token)).await {
+        Ok(user) => Ok(user.map(|user| user.id)),
+        Err(err) => {
+            if let Some(unavailable) = crate::unavailable::response_for(&err) {
+                return Err(Box::new(unavailable.into_response()));
+            }
+            tracing::error!(error = ?err, "session lookup for a re-authentication failed");
+            Err(Box::new(
+                (StatusCode::INTERNAL_SERVER_ERROR, "login failed").into_response(),
+            ))
+        }
+    }
 }
 
 /// [`login_failed_redirect`] for a callback whose login state is already
@@ -384,37 +422,30 @@ async fn callback(
     } = exchanged;
 
     // A login that forced re-authentication (`?reauth=1`, marked on its
-    // `state`) has to really have been one: refuse when the provider's
-    // `auth_time` says the user last authenticated longer ago than the
-    // recent-login window (a provider that ignored `prompt=login`), and
-    // when it is a different account from the session this browser carried,
-    // so the account deletion screen cannot be pointed at someone else.
+    // `state`) has to be a new login at the provider, for the account this
+    // browser is logged in to. It is refused when the provider's `auth_time`
+    // is missing, older than the recent-login window or well ahead of our
+    // clock, when it is for another account, and when the browser has no live
+    // session any more: there is no account to compare with then, and an
+    // ordinary login is the way in.
     if stored
         .csrf_state
         .starts_with(auth::oidc::REAUTH_STATE_PREFIX)
     {
         let window = chrono::Duration::minutes(app.config.session_recent_login_minutes);
         if !auth::oidc::auth_time_is_fresh(auth_time, chrono::Utc::now(), window) {
-            tracing::warn!("re-authentication refused: the provider's auth_time is stale");
+            tracing::warn!(
+                "re-authentication refused: the provider's auth_time is missing or not recent"
+            );
             return consumed_login_failed(&app, stored.return_to.as_deref());
         }
-        if let Some(prior) = auth::parse_cookie(&headers, auth::SESSION_COOKIE_NAME) {
-            match users::get_session_with_user(&app.database, &auth::hash_session_token(&prior))
-                .await
-            {
-                Ok(Some(prior_user)) if prior_user.id != identity.sub => {
-                    tracing::warn!("re-authentication refused: a different account");
-                    return consumed_login_failed(&app, stored.return_to.as_deref());
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    if let Some(unavailable) = crate::unavailable::response_for(&err) {
-                        return unavailable.into_response();
-                    }
-                    tracing::error!(error = ?err, "prior session lookup failed");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "login failed").into_response();
-                }
+        match session_owner(&app, &headers).await {
+            Ok(Some(owner)) if owner == identity.sub => {}
+            Ok(_) => {
+                tracing::warn!("re-authentication refused: not the account that is logged in");
+                return consumed_login_failed(&app, stored.return_to.as_deref());
             }
+            Err(response) => return *response,
         }
     }
 
@@ -1236,6 +1267,29 @@ mod login_db_tests {
     use tower::ServiceExt;
 
     use crate::auth::oidc::{OidcClient, OidcConfig};
+    use crate::auth::{SESSION_COOKIE_NAME, hash_session_token};
+
+    /// Leaves one session, an hour old: `owner`'s, for the cookie `old`.
+    async fn session(pool: &PgPool, owner: &str) {
+        sqlx::query("INSERT INTO users (id) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(owner)
+            .execute(pool)
+            .await
+            .expect("user");
+        sqlx::query("DELETE FROM sessions")
+            .execute(pool)
+            .await
+            .expect("no sessions");
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, created_at, expires_at) \
+             VALUES ($1, $2, NOW() - INTERVAL '1 hour', NOW() + INTERVAL '13 days')",
+        )
+        .bind(hash_session_token("old"))
+        .bind(owner)
+        .execute(pool)
+        .await
+        .expect("session");
+    }
 
     #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
     #[ignore = "needs DATABASE_URL (a role that can create databases)"]
@@ -1252,6 +1306,7 @@ mod login_db_tests {
         })
         .expect("oidc client");
         let router = super::router().with_state(app);
+        session(&pool, "ada").await;
 
         for (query, option, prompt) in [
             ("?with=discord&return_to=%2Flines", Some("discord"), None),
@@ -1265,6 +1320,7 @@ mod login_db_tests {
                 .oneshot(
                     Request::builder()
                         .uri(format!("/auth/login{query}"))
+                        .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}=old"))
                         .body(Body::empty())
                         .expect("request"),
                 )
@@ -1289,6 +1345,191 @@ mod login_db_tests {
                 .await
                 .expect("count");
         assert_eq!(kept, 2, "the option leaves return_to alone");
+    }
+
+    /// An app whose login service logs `ada` in with this `auth_time`, for the
+    /// nonce `nonce`. The server has to outlive the login.
+    async fn app_logging_in(
+        pool: &PgPool,
+        auth_time: Option<i64>,
+    ) -> (crate::app::App, wiremock::MockServer) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        use crate::auth::internal_oauth::test_support::{mock_authentik, sign_token, valid_claims};
+
+        let (server, _) = mock_authentik().await;
+        let issuer = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/authorize"),
+                "token_endpoint": format!("{issuer}/token"),
+                "jwks_uri": format!("{issuer}/jwks"),
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["RS256"],
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let id_token = sign_token(&valid_claims(&issuer, |claims| {
+            claims["sub"] = "ada".into();
+            claims["aud"] = "test-client".into();
+            claims["iat"] = chrono::Utc::now().timestamp().into();
+            claims["nonce"] = "nonce".into();
+            if let Some(auth_time) = auth_time {
+                claims["auth_time"] = auth_time.into();
+            }
+        }));
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "access",
+                "token_type": "Bearer",
+                "id_token": id_token,
+            })))
+            .mount(&server)
+            .await;
+        let mut app = crate::test_support::inert_app(pool.clone());
+        std::sync::Arc::get_mut(&mut app)
+            .expect("the app is not shared yet")
+            .oidc = OidcClient::new(OidcConfig {
+            issuer_url: issuer,
+            client_id: "test-client".to_string(),
+            client_secret: "test-secret".to_string(),
+            redirect_url: "https://example.invalid/callback".to_string(),
+        })
+        .expect("oidc client");
+        (app, server)
+    }
+
+    /// The callback of a login by `ada` whose ID token carries `auth_time`,
+    /// from a browser with the cookie `old`. Returns where it leads and the
+    /// owner of a session it made.
+    async fn finish_login(
+        pool: &PgPool,
+        csrf_state: &str,
+        auth_time: Option<i64>,
+    ) -> (String, Option<String>) {
+        use crate::auth::LOGIN_STATE_COOKIE_NAME;
+
+        let (app, _server) = app_logging_in(pool, auth_time).await;
+        crate::data::users::insert_login_state(
+            pool,
+            "attempt",
+            "verifier",
+            "nonce",
+            csrf_state,
+            Some("/account"),
+        )
+        .await
+        .expect("login state");
+        let response = super::router()
+            .with_state(app)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/callback?code=code&state={csrf_state}"))
+                    .header(
+                        header::COOKIE,
+                        format!("{LOGIN_STATE_COOKIE_NAME}=attempt; {SESSION_COOKIE_NAME}=old"),
+                    )
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("callback");
+        let location = response.headers()[header::LOCATION]
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        let made = sqlx::query_scalar("SELECT user_id FROM sessions WHERE id <> $1")
+            .bind(hash_session_token("old"))
+            .fetch_optional(pool)
+            .await
+            .expect("sessions");
+        (location, made)
+    }
+
+    fn refused() -> (String, Option<String>) {
+        ("/account?login=failed".to_string(), None)
+    }
+
+    fn accepted() -> (String, Option<String>) {
+        ("/account".to_string(), Some("ada".to_string()))
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_reauthentication_needs_a_recent_auth_time(pool: PgPool) {
+        let now = chrono::Utc::now().timestamp();
+        for (state, auth_time, expected) in [
+            ("reauth.x", Some(now - 5), accepted()),
+            ("reauth.x", Some(now + 5), accepted()),
+            ("reauth.x", Some(now - 3600), refused()),
+            ("reauth.x", Some(now + 3600), refused()),
+            ("reauth.x", None, refused()),
+            // An ordinary login may use the login service's own older session.
+            ("x", Some(now - 3600), accepted()),
+            ("x", None, accepted()),
+        ] {
+            session(&pool, "ada").await;
+            let got = finish_login(&pool, state, auth_time).await;
+            assert_eq!(got, expected, "{state} {auth_time:?}");
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_reauthentication_is_for_the_account_that_is_logged_in(pool: PgPool) {
+        let recent = Some(chrono::Utc::now().timestamp() - 5);
+        session(&pool, "grace").await;
+        assert_eq!(finish_login(&pool, "reauth.x", recent).await, refused());
+
+        // The session has gone since the login started, or has run out.
+        sqlx::query("DELETE FROM sessions")
+            .execute(&pool)
+            .await
+            .expect("no sessions");
+        assert_eq!(finish_login(&pool, "reauth.x", recent).await, refused());
+        session(&pool, "ada").await;
+        sqlx::query("UPDATE sessions SET expires_at = NOW() - INTERVAL '1 minute'")
+            .execute(&pool)
+            .await
+            .expect("expired");
+        assert_eq!(finish_login(&pool, "reauth.x", recent).await, refused());
+
+        // An ordinary login needs no session, and may switch accounts.
+        assert_eq!(finish_login(&pool, "x", recent).await, accepted());
+        session(&pool, "grace").await;
+        assert_eq!(finish_login(&pool, "x", recent).await, accepted());
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_reauthentication_does_not_start_without_a_session(pool: PgPool) {
+        let (app, _server) = app_logging_in(&pool, None).await;
+        let response = super::router()
+            .with_state(app)
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/login?reauth=1&return_to=%2Faccount")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("login");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/account?login=failed"
+        );
+        let started: i64 = sqlx::query_scalar("SELECT count(*) FROM oidc_login_state")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(started, 0);
     }
 }
 
