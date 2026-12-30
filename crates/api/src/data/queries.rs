@@ -3338,6 +3338,8 @@ pub struct IncidentRow {
     /// stopped listing without clearing it ("Ended (no longer listed)"),
     /// see `data::incident_removal`. `None` while it is still listed.
     pub source_removed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The stored cause, raw: see `incident_cause::served`.
+    pub extracted_category: Option<String>,
 }
 
 /// `incident_id` is this table's primary key (see `upsert_incidents`'s own
@@ -3352,7 +3354,7 @@ pub async fn incident_by_id(pool: &PgPool, incident_id: &str) -> Result<Option<I
     let sql = format!(
         "SELECT incident_id, summary, description, operators, affected_stations, priority, \
                 validity_periods, is_planned, is_cleared, first_seen_at, \
-                {fetched_at} AS fetched_at, source_removed_at \
+                {fetched_at} AS fetched_at, source_removed_at, extracted_category \
          FROM incidents WHERE incident_id = $1",
         fetched_at = ds_store::incidents::FETCHED_AT_SQL,
     );
@@ -3477,6 +3479,8 @@ pub struct IncidentSummaryRow {
     /// (Decision 7 above still holds), only read for the row's state
     /// (`IncidentTiming`, 2026-10-20).
     pub validity_periods: serde_json::Value,
+    /// The stored cause, raw: see `incident_cause::served`.
+    pub extracted_category: Option<String>,
 }
 
 /// An incident's state, as the archive shows and filters on it
@@ -3648,6 +3652,11 @@ pub struct IncidentSearchPage {
     /// recounting it on every "Load more" would cost a second scan per
     /// page for nothing.
     pub total: Option<i64>,
+    /// With a cause filter, how many incidents match every other filter but
+    /// have no known cause, so a caller can say what the filter leaves out.
+    /// Counted with `total`; `None` without a cause filter, or when the
+    /// filter asks for those too.
+    pub without_cause: Option<i64>,
 }
 
 /// The document `search_incidents`' free-text filter matches: an incident's
@@ -3745,6 +3754,7 @@ pub async fn search_incidents_at(
     first_seen_from: Option<chrono::DateTime<chrono::Utc>>,
     first_seen_to: Option<chrono::DateTime<chrono::Utc>>,
     text: Option<&str>,
+    causes: Option<&[&str]>,
     after: Option<&IncidentSearchCursor>,
     limit: i64,
     now: chrono::DateTime<chrono::Utc>,
@@ -3774,6 +3784,8 @@ pub async fn search_incidents_at(
             "
     );
 
+    let cause_sql = super::incident_cause::cause_sql();
+
     // `fetched_at`: the display time (plan 2c.4), as in `incident_by_id`.
     let sql = format!(
         r"
@@ -3781,13 +3793,14 @@ pub async fn search_incidents_at(
                    COALESCE(affected_lines, '{{}}') AS affected_lines,
                    priority, is_planned, is_cleared, first_seen_at,
                    {fetched_at} AS fetched_at,
-                   source_removed_at, validity_periods
+                   source_removed_at, validity_periods, extracted_category
             FROM incidents
             WHERE {filters}
-              AND ($11::timestamptz IS NULL
-                   OR (first_seen_at, incident_id) < ($11, $12))
+              AND ($11::text[] IS NULL OR {cause_sql} = ANY($11))
+              AND ($12::timestamptz IS NULL
+                   OR (first_seen_at, incident_id) < ($12, $13))
             ORDER BY first_seen_at DESC, incident_id DESC
-            LIMIT $13
+            LIMIT $14
             ",
         fetched_at = ds_store::incidents::FETCHED_AT_SQL,
     );
@@ -3802,15 +3815,16 @@ pub async fn search_incidents_at(
         .bind(first_seen_to)
         .bind(text)
         .bind(now)
+        .bind(causes)
         .bind(after.map(|c| c.first_seen_at))
         .bind(after.map(|c| c.incident_id.as_str()))
         .bind(fetch)
         .fetch_all(pool)
         .await?;
 
-    let total = if after.is_none() {
-        let count_sql = format!("SELECT count(*) FROM incidents WHERE {filters}");
-        let count: i64 = sqlx::query_scalar(&count_sql)
+    let (total, without_cause) = if after.is_none() {
+        let count_sql = super::incident_cause::count_sql(&filters);
+        let (total, without_cause): (i64, i64) = sqlx::query_as(&count_sql)
             .bind(operators.as_deref())
             .bind(line.as_deref())
             .bind(is_planned)
@@ -3821,11 +3835,17 @@ pub async fn search_incidents_at(
             .bind(first_seen_to)
             .bind(text)
             .bind(now)
+            .bind(causes)
             .fetch_one(pool)
             .await?;
-        Some(count)
+        (
+            Some(total),
+            causes
+                .filter(|causes| !causes.contains(&super::incident_cause::NO_CAUSE))
+                .map(|_| without_cause),
+        )
     } else {
-        None
+        (None, None)
     };
 
     let has_more = rows.len() as i64 > limit;
@@ -3847,6 +3867,7 @@ pub async fn search_incidents_at(
         results: page_rows,
         next_cursor,
         total,
+        without_cause,
     })
 }
 
@@ -3881,6 +3902,7 @@ pub async fn search_incidents(
         first_seen_from,
         first_seen_to,
         text,
+        None,
         after,
         limit,
         chrono::Utc::now(),
@@ -3980,6 +4002,80 @@ mod incident_search_query_tests {
         .execute(pool)
         .await
         .expect("seed fixture incidents row");
+    }
+
+    /// The cause filter: one, several, or `none` for no known cause, which
+    /// takes in `other`, nothing stored and a value this api doesn't know.
+    /// The first page says how many the other filters match without a cause.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p api \
+                incident_search_query_tests -- --ignored --test-threads=1`"]
+    async fn search_incidents_cause_filter_counts_what_it_leaves_out() {
+        let pool = test_pool().await;
+        delete_fixtures(&pool).await;
+        for (hour, stored) in (1..).zip([
+            Some("signal_failure"),
+            Some("flooding"),
+            Some("other"),
+            None,
+            Some("Signalling Fault"),
+            Some("signal_failure"),
+        ]) {
+            let id = format!("archive-test-cause-{hour}");
+            // The last one is another operator's.
+            let operator = if hour == 6 { "ZY" } else { "ZX" };
+            seed_incident(&pool, &id, &[operator], &[], 1, false, false, at(hour)).await;
+            sqlx::query("UPDATE incidents SET extracted_category = $2 WHERE incident_id = $1")
+                .bind(&id)
+                .bind(stored)
+                .execute(&pool)
+                .await
+                .expect("store the cause");
+        }
+        let search = async |causes: Option<&[&str]>, after: Option<&IncidentSearchCursor>| {
+            let page = search_incidents_at(
+                &pool,
+                Some(vec!["ZX".to_string()]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                causes,
+                after,
+                2,
+                at(12),
+            )
+            .await
+            .expect("search");
+            let hours: Vec<String> = page
+                .results
+                .iter()
+                .map(|row| row.incident_id.replace("archive-test-cause-", ""))
+                .collect();
+            (
+                hours.join(","),
+                page.total,
+                page.without_cause,
+                page.next_cursor,
+            )
+        };
+
+        let (rows, total, without, _) = search(Some(&["signal_failure"]), None).await;
+        assert_eq!((rows.as_str(), total, without), ("1", Some(1), Some(3)));
+        let (rows, total, without, _) = search(Some(&["signal_failure", "flooding"]), None).await;
+        assert_eq!((rows.as_str(), total, without), ("2,1", Some(2), Some(3)));
+        let (rows, total, without, cursor) = search(Some(&["none"]), None).await;
+        assert_eq!((rows.as_str(), total, without), ("5,4", Some(3), None));
+        let (rows, total, without, _) = search(Some(&["none"]), cursor.as_ref()).await;
+        assert_eq!((rows.as_str(), total, without), ("3", None, None));
+        let (rows, total, without, _) = search(None, None).await;
+        assert_eq!((rows.as_str(), total, without), ("5,4", Some(5), None));
+
+        delete_fixtures(&pool).await;
     }
 
     fn at(hour: u32) -> chrono::DateTime<chrono::Utc> {
@@ -4836,6 +4932,7 @@ mod incident_search_query_tests {
                     None,
                     None,
                     None,
+                    None,
                     100,
                     now,
                 )
@@ -4909,6 +5006,7 @@ mod incident_search_query_tests {
             None,
             None,
             Some(IncidentState::Upcoming),
+            None,
             None,
             None,
             None,

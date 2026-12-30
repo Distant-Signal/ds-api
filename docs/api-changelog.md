@@ -14,6 +14,24 @@ regular journey was being paused could be a `500` for either. Both now go throug
 with a `revisionCount` of 0. A break that an Undo opened again keeps its id. A read
 that had started before the Undo could end it, and a new one with another id followed.
 
+## 2026-12-29: what caused an incident (DS-1255)
+
+`GET /public/incidents` and `GET /public/incidents/{id}` have a new field, `cause`, such
+as `signal_failure`, `train_fault` or `flooding`. Additive.
+
+- It is read by software from the operator's text, so present it as that, not as an
+  official finding. `null` means the cause isn't known: the text gives none, or gives one
+  outside the list. Say nothing then. A client should also say nothing for a value it
+  doesn't know, as the list may grow.
+- An incident where a person was hit by a train is an `emergency_services_incident`, in
+  the field, the filter and the counts. Only its own text says more.
+- `GET /public/incidents?cause=` filters by it, as a comma-separated "any of". `none`
+  finds incidents with no known cause. Any other value is a `400`.
+- With `cause`, the first page has `withoutCause`: how many incidents match the other
+  filters but have no known cause, so a client can say what the filter leaves out. It is
+  `null` without `cause`, when `cause` includes `none` (they are in the results), and on
+  later pages, like `total`.
+
 ## 2026-12-29: `GET /Trips/plan` names its stations (DS-1224)
 
 A plan has `stationNames`, from station code to name, so a client needn't look each
