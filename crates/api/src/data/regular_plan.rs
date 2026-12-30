@@ -354,7 +354,8 @@ pub struct NoTrains {
     /// `depart_after` or `arrive_by`, on the day itself.
     pub target_kind: String,
     pub target_time: NaiveTime,
-    /// It kept to the regular journey's vias, avoided stations or operators.
+    /// It kept to the regular journey's vias, avoided stations, operators or limit
+    /// on changes.
     pub limited: bool,
 }
 

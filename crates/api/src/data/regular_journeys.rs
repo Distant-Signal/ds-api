@@ -92,6 +92,17 @@ pub struct UsualItinerary {
     pub legs: Vec<UsualItineraryLeg>,
 }
 
+impl UsualItinerary {
+    /// Its changes between trains, as the trip planner counts them.
+    pub fn change_count(&self) -> u32 {
+        let trains = self
+            .legs
+            .iter()
+            .filter(|leg| leg.kind == journeys::LEG_KIND_TRAIN);
+        u32::try_from(trains.count()).map_or(u32::MAX, |trains| trains.saturating_sub(1))
+    }
+}
+
 /// One leg of a [`UsualItinerary`]. A train leg (`kind` absent or `train`)
 /// has a train UID, its stations and its booked departure; an untracked
 /// leg (`kind: "untracked"`) its mode, places and minutes.

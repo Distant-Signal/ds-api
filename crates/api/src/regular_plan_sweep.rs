@@ -35,8 +35,8 @@
 //!    `data::day_overrides`, that day's target, and later that day's usual
 //!    train) through its own planning slot (`ReplanSlot::Regular`,
 //!    one permit, never a user's or the break sweep's), with the template's
-//!    vias, avoids, `maxChanges` and operator filter, `results=options`
-//!    with live data, so a train known to be cancelled is never picked;
+//!    vias, avoids, `maxChanges` ([`change_limit`]) and operator filter, with
+//!    live data, so a train known to be cancelled is never picked;
 //! 3. chooses (`regular_plan::choose`): the usual trains, else the usual
 //!    operator within 5 minutes, else the target's best;
 //! 4. in remind mode stores the choice and up to four alternatives
@@ -73,7 +73,7 @@ use crate::data::journey_templates;
 use crate::data::journeys;
 use crate::data::regular_journeys::{self, PlanOptions, UsualItinerary};
 use crate::data::regular_plan::{self, LooseTickets, NoTrains, OwnerEdits, PlanOption, StoredPlan};
-use crate::data::trip_planning_itinerary::{PlannedItinerary, TimeBound};
+use crate::data::trip_planning_itinerary::{MAX_CHANGES_LIMIT, PlannedItinerary, TimeBound};
 use crate::routes::trips::{ReplanQuery, ReplanSlot};
 
 /// The sweep's tunables, from the environment (chart
@@ -216,6 +216,8 @@ struct Candidate {
     target_day_offset: i16,
     plan_options: Option<Json<serde_json::Value>>,
     usual_itinerary: Option<Json<serde_json::Value>>,
+    /// The template's own, also on a weekday with a different time.
+    template_itinerary: Option<Json<serde_json::Value>>,
     regular_plan_status: Option<String>,
     regular_planned_at: Option<DateTime<Utc>>,
     /// It is no longer the sweep's to plan (a break, a later revision, a target
@@ -266,6 +268,7 @@ fn candidates_sql() -> String {
                 jt.plan_options, \
                 CASE WHEN o.template_id IS NOT NULL THEN o.usual_itinerary \
                      ELSE jt.usual_itinerary END AS usual_itinerary, \
+                jt.usual_itinerary AS template_itinerary, \
                 j.regular_plan_status, j.regular_planned_at, \
                 {settled} AS only_withdrawn, {withdrawn} AS has_withdrawn \
          FROM journey_templates jt \
@@ -589,16 +592,17 @@ fn day_has_all_trains(target_time: NaiveTime, day_offset: i16) -> bool {
     day_offset == 0 && target_time.hour() * 60 + target_time.minute() >= NIGHT_ENDS_MINUTE
 }
 
-/// What `query` finds in the timetable alone, `None` when its date has none.
+/// What `query` finds in the timetable alone, within its limit on changes.
+/// `None` when its date has none.
 async fn timetabled(
     app: &App,
     query: ReplanQuery,
 ) -> anyhow::Result<Option<Vec<PlannedItinerary>>> {
-    let query = ReplanQuery {
+    let mut query = ReplanQuery {
         live: false,
         ..query
     };
-    crate::routes::trips::plan_for_journey(app, &query, ReplanSlot::Regular)
+    crate::routes::regular_plan::best_ways(app, &mut query, ReplanSlot::Regular)
         .await
         .map_err(|(status, message)| anyhow::anyhow!("plan failed ({status}): {message}"))
 }
@@ -607,6 +611,9 @@ async fn timetabled(
 /// timetable has no train. `None` when it has, and they are all cancelled, or
 /// when another date's may do: [`day_has_all_trains`], or one that left the night
 /// before and still runs in the morning.
+///
+/// A way that needs last night's sleeper and then one of today's trains isn't
+/// found by either search.
 async fn no_trains(
     app: &App,
     candidate: &Candidate,
@@ -644,6 +651,24 @@ async fn no_trains(
         target_time: candidate.target_time,
         limited: query.limited(),
     }))
+}
+
+/// The most changes a plan may have, `None` without a limit. A usual itinerary
+/// with more raises it: its owner chose that way with the limit set, as a
+/// `/Trips/plan` search for the fastest only warns of it.
+fn change_limit(
+    options: &PlanOptions,
+    usual: Option<&UsualItinerary>,
+    template: Option<&UsualItinerary>,
+) -> Option<u32> {
+    let limit = u32::try_from(options.max_changes?).ok()?;
+    let usual = usual.into_iter().chain(template);
+    Some(
+        usual
+            .map(UsualItinerary::change_count)
+            .fold(limit, u32::max)
+            .min(MAX_CHANGES_LIMIT),
+    )
 }
 
 /// There is no way to plan the day: `no_service`, and a train that no longer
@@ -774,7 +799,7 @@ async fn plan_occurrence(
     } else {
         TimeBound::DepartAfter(minutes)
     };
-    let query = match crate::routes::trips::regular_plan_query(
+    let mut query = match crate::routes::trips::regular_plan_query(
         app,
         &candidate.origin_crs,
         &candidate.destination_crs,
@@ -795,6 +820,9 @@ async fn plan_occurrence(
             return mark_pending(app, candidate, marker, now).await;
         }
     };
+    let template: Option<UsualItinerary> =
+        regular_journeys::decode_stored(candidate.template_itinerary.clone());
+    query.change_limit = change_limit(&options, usual.as_ref(), template.as_ref());
     let Some(itineraries) =
         crate::routes::regular_plan::departures(app, query.clone(), ReplanSlot::Regular)
             .await

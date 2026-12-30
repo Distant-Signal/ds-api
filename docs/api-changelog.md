@@ -3,6 +3,15 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: a regular journey's limit on changes (DS-1306)
+
+`maxChanges` in a regular journey's `planOptions` is now a limit on the plan of each
+day: neither `choice` nor `alternatives` in `regularPlan` has more changes. It had no
+effect. A day with no way there within it is `no_service`.
+
+A usual itinerary with more changes than that raises the limit to its own. Changes are
+counted as `changeCount` counts them: walks and Tube links between stations aren't any.
+
 ## 2026-12-30: which journeys "stop tracking" means (DS-1323)
 
 Additive. `DELETE /Train/{trackingId}` takes `journeys`, a comma-separated list of up
