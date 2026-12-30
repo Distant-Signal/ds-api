@@ -2273,6 +2273,80 @@ async fn accepting_a_suggestion_keeps_the_legs_added_to_the_day() {
     }
 }
 
+/// A leg to a station no train calls at was saved with the station's code for
+/// a name before DS-1267. Deleted then, it isn't planned again by its name.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_leg_deleted_with_a_code_for_a_name_stays_deleted() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, DATE).await;
+    seed_user(&pool).await;
+    let date = day(DATE);
+    let _links = FixtureCleanup::new(
+        &pool,
+        vec![
+            "DELETE FROM fixed_links WHERE to_crs = 'ZPC'".to_string(),
+            "DELETE FROM tiploc_crs WHERE tiploc = 'RGTSTC'".to_string(),
+            "DELETE FROM stations WHERE crs = 'ZPC'".to_string(),
+        ],
+    )
+    .await;
+    exec(
+        &pool,
+        "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+         VALUES ('RGTSTC', 'ZPC', 'Regular C', 'RGC', 1)",
+    )
+    .await;
+    exec(
+        &pool,
+        "INSERT INTO stations (crs, name) VALUES ('ZPC', 'Regular C')",
+    )
+    .await;
+    exec(
+        &pool,
+        "INSERT INTO fixed_links (mode, from_crs, to_crs, minutes, valid_from, valid_to, \
+                                  days_mask, source_sequence) \
+         VALUES ('TUBE', 'ZPB', 'ZPC', 10, '0000', '2359', '1111111', 1)",
+    )
+    .await;
+    for (destination, legs) in [("ZPC", 1), ("Regular C", 1), ("ZPD", 2)] {
+        let journey = occurrence(&pool, "manual", "depart_after", "07:45", USUAL, date).await;
+        exec(
+            &pool,
+            &format!(
+                "UPDATE journey_templates SET destination_crs = 'ZPC' \
+                 WHERE id = (SELECT source_template_id FROM journeys WHERE id = {journey})"
+            ),
+        )
+        .await;
+        sqlx::query("UPDATE journeys SET regular_plan = $2 WHERE id = $1")
+            .bind(journey)
+            .bind(serde_json::json!({ "ownerEdits": { "removed": [
+                { "kind": "untracked", "origin": "Regular B", "destination": destination }
+            ] } }))
+            .execute(&pool)
+            .await
+            .expect("store the deletion");
+        let swept = run_sweep(&app(&pool), &config(), evening_before(date))
+            .await
+            .expect("sweep");
+        let (status, plan) = plan_of(&pool, journey).await;
+        assert_eq!(
+            status.as_deref(),
+            Some("suggested"),
+            "{destination}: {swept:?} {plan}"
+        );
+        let planned = plan["choice"]["legs"].as_array().expect("legs");
+        assert_eq!(planned.len(), legs, "{destination}: {plan}");
+        // As it was deleted, for a build that has no names for them.
+        assert_eq!(
+            plan["ownerEdits"]["removed"][0]["destination"], destination,
+            "{plan}"
+        );
+    }
+}
+
 /// The sweep never brings back a leg the owner deleted: neither the day's only
 /// train, nor one of two.
 #[tokio::test]
