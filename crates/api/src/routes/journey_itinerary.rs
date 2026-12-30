@@ -624,7 +624,7 @@ fn no_account() -> RouteError {
     RouteError::coded(
         StatusCode::UNAUTHORIZED,
         "invalid_token",
-        idempotency::NO_ACCOUNT,
+        crate::data::account::NO_ACCOUNT,
     )
 }
 
@@ -900,6 +900,11 @@ async fn save_itinerary(
                 };
             }
         }
+    } else if !crate::data::account::hold_account(&mut tx, &user.user_id)
+        .await
+        .map_err(internal("read the account"))?
+    {
+        return Err(no_account());
     }
 
     // The caps again, counted on this transaction under the user's quota

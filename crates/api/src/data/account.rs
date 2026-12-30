@@ -20,8 +20,33 @@
 //!    anyone other than the user ever created one.
 //!
 //! See `docs/personal-data-retention.md` for the full per-table table.
+//!
+//! # Lock order
+//!
+//! Every transaction that locks a user's rows takes them in this order, so
+//! two of their requests at once never deadlock. Skip what isn't needed;
+//! never go back up the list.
+//!
+//! 1. the user: [`hold_account`], or `FOR UPDATE` in the deletion here;
+//! 2. the `Idempotency-Key` (`delegated::claim_idempotency_key`, which holds
+//!    the user itself);
+//! 3. the quota locks (`data::quota`, which says why they may also come
+//!    before the user);
+//! 4. a group, then regular journeys, in id order
+//!    (`regular_journeys::lock_with_pair`, `journeys::hold_templates_of`,
+//!    `regular_journeys::wait_for_new_occurrences`);
+//! 5. journeys, in id order (`journeys::lock_journeys_on_train` for a train's);
+//! 6. the per-train locks of their trains, in id order
+//!    (`journeys::lock_journey_trains`);
+//! 7. journey legs;
+//! 8. train subscriptions, then their tickets;
+//! 9. journey breaks.
+//!
+//! A group's share quota is the exception: it is counted last, under the rows
+//! above, and nothing is locked after it.
 
 use anyhow::Result;
+use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -134,6 +159,36 @@ pub(crate) async fn hold_account(conn: &mut sqlx::PgConnection, user_id: &str) -
         .fetch_optional(conn)
         .await?;
     Ok(user.is_some())
+}
+
+/// The 401 for an account deleted while its request ran, as a session of it
+/// gets afterwards.
+pub(crate) const NO_ACCOUNT: &str = "session expired or unknown";
+
+/// The user's account was deleted while their request ran
+/// ([`require_account`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AccountDeleted;
+
+impl std::fmt::Display for AccountDeleted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the account was deleted while the request ran")
+    }
+}
+
+impl std::error::Error for AccountDeleted {}
+
+/// [`hold_account`], failing with [`AccountDeleted`] when there is no such
+/// user. A route's error helper asks [`deleted_response_for`].
+pub(crate) async fn require_account(conn: &mut sqlx::PgConnection, user_id: &str) -> Result<()> {
+    anyhow::ensure!(hold_account(conn, user_id).await?, AccountDeleted);
+    Ok(())
+}
+
+/// The `401` when `err` is an [`AccountDeleted`].
+pub(crate) fn deleted_response_for(err: &anyhow::Error) -> Option<(StatusCode, String)> {
+    err.is::<AccountDeleted>()
+        .then(|| (StatusCode::UNAUTHORIZED, NO_ACCOUNT.to_owned()))
 }
 
 async fn delete_account_once(pool: &PgPool, user_id: &str) -> Result<Option<AccountDeletion>> {

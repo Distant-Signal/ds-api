@@ -676,6 +676,7 @@ pub async fn delete_journey_delegated(
         tx.rollback().await?;
         return Ok(DelegatedDeleteOutcome::NotFound);
     }
+    crate::data::journeys::hold_templates_of(&mut tx, &[journey_id], user_id).await?;
     let row: Option<String> = sqlx::query_scalar(
         "SELECT created_via FROM journeys WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )

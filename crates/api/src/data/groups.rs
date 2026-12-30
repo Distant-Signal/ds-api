@@ -1402,6 +1402,9 @@ async fn ensure_share_room(
 /// multi-leg journey uses, or a row an older binary wrote during a
 /// rollout) is still shared as a `group_trains` row, which the group
 /// pages keep listing until the contract phase.
+///
+/// The train's journeys are locked before the train, as a change to one of
+/// them locks both (`data::account`, "Lock order").
 pub async fn add_train_to_group(
     pool: &PgPool,
     group_id: &str,
@@ -1418,6 +1421,13 @@ pub async fn add_train_to_group(
         tx.rollback().await?;
         return Ok(false);
     }
+    let journeys = crate::data::journeys::lock_journeys_on_train(
+        &mut tx,
+        train_subscription_id,
+        user_id,
+        crate::data::journeys::JourneyLock::KeyShare,
+    )
+    .await?;
     let owned: Option<(i64,)> = sqlx::query_as(
         "SELECT id FROM train_subscriptions WHERE id = $1 AND user_id = $2 FOR KEY SHARE",
     )
@@ -1433,12 +1443,13 @@ pub async fn add_train_to_group(
     let own_journey: Option<i64> = sqlx::query_scalar(concat!(
         "SELECT j.id FROM journeys j \
          JOIN journey_legs jl ON jl.journey_id = j.id \
-         WHERE jl.train_subscription_id = $1 AND j.user_id = $2 AND ",
+         WHERE jl.train_subscription_id = $1 AND j.user_id = $2 AND j.id = ANY($3) AND ",
         crate::data::train_tracking::only_leg_of_its_journey_sql!(),
-        " ORDER BY j.id LIMIT 1 FOR KEY SHARE OF j"
+        " ORDER BY j.id LIMIT 1"
     ))
     .bind(train_subscription_id)
     .bind(user_id)
+    .bind(&journeys)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(journey_id) = own_journey {

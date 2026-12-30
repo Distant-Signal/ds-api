@@ -1461,7 +1461,9 @@ pub async fn get_by_tracking_ids(
 /// The train's own journeys (one-leg journeys bound to it, DS-124) take
 /// the same name in the same transaction: the journey is what the lists
 /// show, so a name given on the train page must show there. One way only:
-/// renaming a journey leaves its train's name alone.
+/// renaming a journey leaves its train's name alone. They are locked before
+/// the train, as a change to one of them locks both (`data::account`, "Lock
+/// order").
 pub async fn rename_tracked_train(
     pool: &PgPool,
     id: i64,
@@ -1474,6 +1476,13 @@ pub async fn rename_tracked_train(
         tx.rollback().await?;
         return Ok(false);
     }
+    let journeys = crate::data::journeys::lock_journeys_on_train(
+        &mut tx,
+        id,
+        user_id,
+        crate::data::journeys::JourneyLock::NoKeyUpdate,
+    )
+    .await?;
     let result = sqlx::query(
         "UPDATE train_subscriptions SET custom_name = $1 WHERE id = $2 AND user_id = $3",
     )
@@ -1489,12 +1498,13 @@ pub async fn rename_tracked_train(
         "UPDATE journeys j SET custom_name = $1, updated_at = NOW() \
          FROM journey_legs jl \
          WHERE jl.journey_id = j.id AND jl.train_subscription_id = $2 AND j.user_id = $3 \
-           AND j.custom_name IS DISTINCT FROM $1 AND ",
+           AND j.id = ANY($4) AND j.custom_name IS DISTINCT FROM $1 AND ",
         only_leg_of_its_journey_sql!()
     ))
     .bind(custom_name)
     .bind(id)
     .bind(user_id)
+    .bind(&journeys)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

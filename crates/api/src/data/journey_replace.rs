@@ -271,6 +271,13 @@ async fn replace_on(
             return Ok(Replaced::Changed);
         }
     }
+    journeys::lock_journey_trains(
+        &mut *tx,
+        &[journey_id],
+        user_id,
+        journeys::itinerary_trains(legs),
+    )
+    .await?;
     let current: Vec<LegRow> = sqlx::query_as(
         "SELECT id, leg_order, train_subscription_id, service_date FROM journey_legs \
          WHERE journey_id = $1 ORDER BY leg_order FOR UPDATE",

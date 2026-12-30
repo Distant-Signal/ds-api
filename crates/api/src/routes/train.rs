@@ -1989,6 +1989,9 @@ fn internal_error(operation: &'static str) -> impl Fn(anyhow::Error) -> (StatusC
         if let Some(exceeded) = crate::data::quota::response_for(&err) {
             return exceeded;
         }
+        if let Some(deleted) = crate::data::account::deleted_response_for(&err) {
+            return deleted;
+        }
         tracing::error!(error = ?err, operation, "train tracking request failed");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
