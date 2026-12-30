@@ -72,6 +72,9 @@ pub struct Move<'a> {
     /// For each of the new legs, why its ride's timetable link was left
     /// out, if it was ([`ReplaceResponse::timetable_not_saved`]).
     pub not_saved: &'a [Option<journeys::TimetableNotSaved>],
+    /// The leg the open break is about, whose fate is `trigger_fate`. When it
+    /// isn't in the plan before, every leg of that is `not_used`.
+    pub broken_leg_id: Option<i64>,
 }
 
 /// What a replacement may not touch (§11, amended DS-534).
@@ -377,6 +380,7 @@ async fn replace_on(
         planning && journey_revisions::rewrites_booked(&mut *tx, journey_id, now).await?;
     // Whether the plan before this change can be gone back to.
     let mut undoable = true;
+    let mut trigger_fate = trigger_fate;
     let trigger_position = if in_place {
         None
     } else {
@@ -399,7 +403,22 @@ async fn replace_on(
         .bind(position)
         .fetch_one(&mut *tx)
         .await?;
-        Some(position)
+        let mut trigger_position = position;
+        if let Some(broken) = moved.and_then(|moved| moved.broken_leg_id) {
+            let broken: Option<i32> = sqlx::query_scalar(
+                "SELECT position FROM journey_revision_legs \
+                 WHERE revision_id = $1 AND source_leg_id = $2",
+            )
+            .bind(previous_id)
+            .bind(broken)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match broken {
+                Some(position) => trigger_position = position,
+                None => trigger_fate = "not_used",
+            }
+        }
+        Some(trigger_position)
     };
 
     let from_order = current[from].leg_order;

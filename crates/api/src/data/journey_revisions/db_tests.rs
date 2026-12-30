@@ -1232,3 +1232,81 @@ async fn a_dropped_plans_departure_counts_only_on_a_day_that_broke() {
         assert_eq!(read(10, 10).await, (false, true), "{what}: moved");
     }
 }
+
+/// A cancelled train and a move: the next train after midnight is a late one,
+/// whatever its leg is dated, and the next morning's is another day. So is one
+/// the day before.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_move_past_midnight_keeps_the_baseline_and_one_to_another_day_moves_it() {
+    let pool = connect().await;
+    let meta = RevisionMeta {
+        cause: Some("cancelled".to_string()),
+        fault: "operator".to_string(),
+        moved: true,
+        ..RevisionMeta::user_choice()
+    };
+    for (what, from, to, leg_a_day_on, baseline) in [
+        ("the 00:10", ("23:50", 0), ("00:10", 1), false, 1),
+        (
+            "the 00:10, dated by the clock",
+            ("23:50", 0),
+            ("00:10", 1),
+            true,
+            1,
+        ),
+        ("the next morning", ("10:00", 0), ("09:00", 1), true, 2),
+        ("the same day", ("00:10", 1), ("09:00", 1), true, 1),
+        ("the day before", ("10:00", 1), ("09:00", 0), true, 2),
+        (
+            "the 23:50 before a 00:10",
+            ("00:10", 1),
+            ("23:50", 0),
+            true,
+            1,
+        ),
+    ] {
+        let _cleanup = cleanup(&pool).await;
+        let (one, two) = seed(&pool).await;
+        for (uid, (time, offset)) in [("RV0001", from), ("RV0002", to)] {
+            let sql = format!(
+                "UPDATE schedule_calling_points_full \
+                 SET day_offset = {offset}, booked_departure = '{time}', public_departure = '{time}' \
+                 WHERE service_date = '2099-05-04' AND uid = '{uid}' AND seq = 1"
+            );
+            let arrival = format!(
+                "UPDATE schedule_calling_points_full SET day_offset = 1 \
+                 WHERE service_date = '2099-05-04' AND uid = '{uid}' AND seq = 2"
+            );
+            feed(&pool, &[&sql, &arrival]).await;
+        }
+        let journey = create(&pool, one).await;
+        if leg_a_day_on {
+            exec(
+                &pool,
+                &format!(
+                    "UPDATE journey_legs SET service_date = '2099-05-05' WHERE id = {}",
+                    journey.1
+                ),
+            )
+            .await;
+        }
+        assert_eq!(
+            change_as(&pool, journey, two, &meta).await,
+            baseline,
+            "{what}"
+        );
+        let revisions = list_revisions(&pool, journey.0).await.expect("list");
+        assert!(
+            revisions
+                .iter()
+                .all(|plan| plan.legs[0].booked_departure.is_some()),
+            "{what}"
+        );
+        assert_eq!(
+            revisions[0].fault.as_deref(),
+            Some(if baseline == 2 { "none" } else { "operator" }),
+            "{what}"
+        );
+    }
+}

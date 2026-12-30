@@ -39,6 +39,7 @@ use sqlx::PgPool;
 use crate::data::booked_call::BookedCall;
 use crate::data::journey::{self, HeldCalls};
 use crate::data::leg_visit::{self, BoardingHint, ReadCalls};
+use crate::data::regular_journeys::london_date;
 
 /// The legs of journey `$1` as a snapshot for revision `$2`: one
 /// `journey_revision_legs` row per leg, in `leg_order`. The same SELECT
@@ -142,6 +143,11 @@ pub struct RevisionMeta {
     pub break_id: Option<i64>,
     /// The revision a [`Reason::Revert`] goes back to.
     pub reverts_to: Option<i32>,
+    /// Whether it moves the whole journey (`POST /Journeys/{id}/move`). To
+    /// another day ([`is_another_day`]) that is its owner's change, with the
+    /// fault `none`, even when a break led to it: the wait until then is no
+    /// delay.
+    pub moved: bool,
     /// `owner` or `system`.
     pub actor: &'static str,
 }
@@ -155,6 +161,7 @@ impl RevisionMeta {
             fault: "none".to_string(),
             break_id: None,
             reverts_to: None,
+            moved: false,
             actor: "owner",
         }
     }
@@ -168,6 +175,7 @@ impl RevisionMeta {
             fault: "none".to_string(),
             break_id: None,
             reverts_to: None,
+            moved: false,
             actor: "system",
         }
     }
@@ -763,7 +771,17 @@ pub async fn append_revision(
     if let Some((previous_id, _)) = previous {
         supersede(conn, previous_id, id, trigger, now).await?;
     }
-    let baseline = if meta.moves_baseline() {
+    let another_day = match previous {
+        Some((previous_id, _)) if meta.moved => moves_to_another_day(conn, previous_id, id).await?,
+        _ => false,
+    };
+    if another_day {
+        sqlx::query("UPDATE journey_revisions SET fault = 'none' WHERE id = $1")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    let baseline = if another_day || meta.moves_baseline() {
         Some(id)
     } else if let Some(target) = meta.reverts_to {
         baseline_of_revert(conn, journey_id, target, id).await?
@@ -781,6 +799,41 @@ pub async fn append_revision(
         .await?;
     }
     Ok(id)
+}
+
+/// How far from the plan before a moved journey has to set off, earlier or
+/// later, to be travelled on another day ([`is_another_day`]).
+const ANOTHER_DAY_APART: chrono::Duration = chrono::Duration::hours(4);
+
+/// Whether a move from a plan that sets off at `before` to one at `after` is to
+/// another day, not to another train of the same trip: on another date in London
+/// and more than [`ANOTHER_DAY_APART`] earlier or later. So the 00:10 taken for
+/// a cancelled 23:50 is late, and the next morning's train isn't. Nor is a train
+/// the day before early. Not when a time is unknown.
+fn is_another_day(before: Option<DateTime<Utc>>, after: Option<DateTime<Utc>>) -> bool {
+    before.zip(after).is_some_and(|(before, after)| {
+        london_date(before) != london_date(after) && (after - before).abs() > ANOTHER_DAY_APART
+    })
+}
+
+/// [`is_another_day`] for the first departures of revisions `before` and
+/// `after`. By the clock, as a night train's leg can be dated by its train or
+/// by the day it leaves.
+async fn moves_to_another_day(
+    conn: &mut sqlx::PgConnection,
+    before: i64,
+    after: i64,
+) -> anyhow::Result<bool> {
+    let (before, after) = sqlx::query_as(
+        "SELECT MIN(COALESCE(booked_departure, planned_departure)) FILTER (WHERE revision_id = $1), \
+                MIN(COALESCE(booked_departure, planned_departure)) FILTER (WHERE revision_id = $2) \
+         FROM journey_revision_legs WHERE revision_id IN ($1, $2)",
+    )
+    .bind(before)
+    .bind(after)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(is_another_day(before, after))
 }
 
 /// The compensation baseline after going back to revision `target`, written as
@@ -1223,6 +1276,29 @@ pub async fn summary(pool: &PgPool, journey_id: i64) -> anyhow::Result<RevisionS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_day_is_another_date_and_more_than_four_hours_apart() {
+        let at = |text: &str| Some(text.parse::<DateTime<Utc>>().unwrap());
+        // London is an hour ahead of these.
+        for (before, after, another) in [
+            ("2099-05-04T22:50:00Z", "2099-05-04T23:10:00Z", false),
+            ("2099-05-04T22:50:00Z", "2099-05-05T02:50:00Z", false),
+            ("2099-05-04T22:50:00Z", "2099-05-05T02:51:00Z", true),
+            ("2099-05-04T07:00:00Z", "2099-05-05T07:00:00Z", true),
+            ("2099-05-04T07:00:00Z", "2099-05-04T17:00:00Z", false),
+            ("2099-05-05T07:00:00Z", "2099-05-04T07:00:00Z", true),
+            ("2099-05-04T23:10:00Z", "2099-05-04T22:50:00Z", false),
+        ] {
+            assert_eq!(
+                is_another_day(at(before), at(after)),
+                another,
+                "{before} {after}"
+            );
+        }
+        assert!(!is_another_day(None, at("2099-05-05T07:00:00Z")));
+        assert!(!is_another_day(at("2099-05-05T07:00:00Z"), None));
+    }
 
     #[test]
     fn going_back_is_measured_as_the_plan_it_restored() {

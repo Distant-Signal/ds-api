@@ -666,7 +666,9 @@ fn started() -> RouteError {
 /// journey (its id, name, regular journey and revisions). While it is planned in
 /// advance revision 1, the booked plan, becomes the new plan; otherwise (one of
 /// its trains has live data, or it has had a break) the move is the next
-/// revision, and resolves an open break. 409 `journey_started` once a leg has left; 404
+/// revision, and resolves an open break, whose train keeps what happened to it
+/// in the plan before. A move to another day is what Delay Repay is measured
+/// against from then on (`journey_revisions::is_another_day`). 409 `journey_started` once a leg has left; 404
 /// when not the caller's. Answers as `POST .../replace` does
 /// (`ReplaceResponse`). A day the regular plan sweep planned is no longer
 /// that day: its plan is cleared, and the new legs are the owner's pick,
@@ -707,6 +709,25 @@ async fn has_started(app: &App, journey_id: i64, now: DateTime<Utc>) -> Result<b
         .map_err(|err| internal("read journey")(err.into()))?;
     let (started,) = started.ok_or_else(not_found)?;
     Ok(started)
+}
+
+/// What a move's revision records: what broke, if a break is open.
+fn move_meta(open: Option<&journey_breaks::BreakRow>) -> RevisionMeta {
+    match open {
+        Some(row) => RevisionMeta {
+            reason: Reason::Replace,
+            cause: Some(row.cause.clone()),
+            fault: row.fault.clone(),
+            break_id: Some(row.id),
+            reverts_to: None,
+            moved: true,
+            actor: "owner",
+        },
+        None => RevisionMeta {
+            moved: true,
+            ..RevisionMeta::user_choice()
+        },
+    }
 }
 
 async fn move_journey(
@@ -767,17 +788,10 @@ async fn move_journey(
     let open = journey_breaks::open_break(&app.database, journey_id)
         .await
         .map_err(internal("read break"))?;
-    let meta = match &open {
-        Some(row) => RevisionMeta {
-            reason: Reason::Replace,
-            cause: Some(row.cause.clone()),
-            fault: row.fault.clone(),
-            break_id: Some(row.id),
-            reverts_to: None,
-            actor: "owner",
-        },
-        None => RevisionMeta::user_choice(),
-    };
+    let broken = open.as_ref().and_then(|row| {
+        row.trigger_leg_id
+            .zip(journey_breaks::Cause::parse(&row.cause))
+    });
     let outcome = journey_replace::replace(
         &app.database,
         &Replacement {
@@ -786,8 +800,8 @@ async fn move_journey(
             from_leg_id: *first,
             through_leg_id: Some(*last),
             legs: &resolved,
-            meta,
-            trigger_fate: "not_used",
+            meta: move_meta(open.as_ref()),
+            trigger_fate: broken.map_or("not_used", |(_, cause)| cause.trigger_fate()),
             now,
             idempotency,
             freeze: journey_replace::Freeze::Arrived,
@@ -796,6 +810,7 @@ async fn move_journey(
             moved: Some(journey_replace::Move {
                 read_leg_ids: &leg_ids,
                 not_saved: &not_saved,
+                broken_leg_id: broken.map(|(leg_id, _)| leg_id),
             }),
         },
     )

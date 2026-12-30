@@ -3,6 +3,21 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: moving a journey that went wrong (DS-1362)
+
+`POST /Journeys/{id}/move` with a break open:
+
+- To another day, the new plan becomes the `isCompensationBaseline`, and its `fault` is
+  `none`. Its `cause` still says what led to it. Delay Repay used to be worked out against
+  the first day, so a cancelled train moved to the next day looked a day late, and
+  one moved to the day before looked early even when its train was late. Another day is a
+  first departure on another date and more than four hours earlier or later, so the 00:10
+  taken for a cancelled 23:50 still counts as late.
+- In the plan before, the leg that broke gets its real `fate`, such as `cancelled`. It was
+  `not_used`, as the other legs are.
+
+Moves made before this keep what was stored.
+
 ## 2026-12-30: a plan is kept once its trains have live data (DS-1362)
 
 Additive: no field changes. A change to a journey used to rewrite its first plan until

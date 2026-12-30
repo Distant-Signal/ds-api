@@ -1308,6 +1308,101 @@ async fn a_move_keeps_a_ride_that_is_not_in_the_timetable() {
     assert!(moved.get("timetableNotSaved").is_none(), "{moved}");
 }
 
+/// A move with a break open: the train that broke keeps its fate, and only a
+/// move to another date is what Delay Repay is measured against. On another
+/// date the plan that broke no longer says the journey has started.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_cancelled_journey_can_be_moved_to_another_day() {
+    let pool = connect().await;
+    let date = day(DAY1);
+    for (to, baseline, in_plan) in [(DAY2, 2, true), (DAY1, 1, true), (DAY2, 3, false)] {
+        let (_cleanup, token) = setup(&pool).await;
+        let _now = crate::routes::pin_london_now_for_tests(london(date, 6, 0));
+        let router = router(pool.clone());
+        let journey = save_journey(&router, &token).await;
+        // Its second train, the third leg.
+        sqlx::query(
+            "INSERT INTO journey_breaks (journey_id, user_id, cause, fault, severity, \
+                 trigger_leg_id, break_position, fingerprint) \
+             SELECT journey_id, $2, 'cancelled', 'operator', 3, id, 3, 'f' \
+             FROM journey_legs WHERE journey_id = $1 AND leg_order = 3",
+        )
+        .bind(journey)
+        .bind(USER)
+        .execute(&pool)
+        .await
+        .expect("break");
+        let before = if in_plan { 1 } else { 2 };
+        if !in_plan {
+            // A later plan, which doesn't have the leg it is about.
+            exec(
+                &pool,
+                &format!(
+                    "WITH later AS (UPDATE journey_revisions SET revision_no = 2 \
+                                    WHERE journey_id = {journey} RETURNING id) \
+                     UPDATE journey_revision_legs SET source_leg_id = NULL \
+                     WHERE position = 3 AND revision_id = (SELECT id FROM later)"
+                ),
+            )
+            .await;
+        }
+        let (_, preview) = call(
+            &router,
+            "GET",
+            &format!("/Journeys/{journey}/repeat?basis=current&date={to}&time=08:20"),
+            &token,
+            None,
+        )
+        .await;
+        let legs = json!({"legs": request_legs(&preview["choice"])});
+        let uri = format!("/Journeys/{journey}/move");
+        let (status, body) = call(&router, "POST", &uri, &token, Some(legs.clone())).await;
+        assert_eq!(
+            (status, body["revisionNo"].as_i64()),
+            (StatusCode::OK, Some(before + 1)),
+            "to {to}: {body}"
+        );
+        let fates: Vec<String> = sqlx::query_scalar(
+            "SELECT l.fate FROM journey_revision_legs l \
+             JOIN journey_revisions r ON r.id = l.revision_id \
+             WHERE r.journey_id = $1 AND r.revision_no = $2 ORDER BY l.position",
+        )
+        .bind(journey)
+        .bind(before)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let broken = if in_plan { "cancelled" } else { "not_used" };
+        assert_eq!(fates, ["not_used", "not_used", broken, "not_used"]);
+        let (measured_against, cause): (i32, Option<String>) = sqlx::query_as(
+            "SELECT (SELECT revision_no FROM journey_revisions \
+                      WHERE journey_id = $1 AND is_compensation_baseline), \
+                    (SELECT cause FROM journey_revisions WHERE journey_id = $1 AND revision_no = $2)",
+        )
+        .bind(journey)
+        .bind(before + 1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (measured_against, cause.as_deref()),
+            (baseline, Some("cancelled")),
+            "to {to}"
+        );
+
+        // Past every departure of the first day.
+        let _now = crate::routes::pin_london_now_for_tests(london(date, 12, 0));
+        let (status, body) = call(&router, "POST", &uri, &token, Some(legs)).await;
+        let expected = if to == DAY1 {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(status, expected, "to {to}, again: {body}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a live database: DATABASE_URL"]
 async fn a_journey_that_has_started_is_not_moved() {
