@@ -172,11 +172,18 @@ impl PlanOption {
     /// and with a place for each leg they added. `None` when it goes another
     /// way than what they left of the day: a train they deleted isn't in it,
     /// or no train of it calls where they change.
-    pub(crate) fn fit(&self, edits: &OwnerEdits, day: &[DayLeg]) -> Option<Self> {
+    /// `names` are [`OwnerEdits::names`].
+    pub(crate) fn fit(
+        &self,
+        edits: &OwnerEdits,
+        names: &HashMap<String, String>,
+        day: &[DayLeg],
+    ) -> Option<Self> {
         if *edits == OwnerEdits::default() {
             return Some(self.clone());
         }
-        self.without(&edits.removed)?.placed(day, &edits.added)
+        self.without_named(&edits.removed, names)?
+            .placed(day, &edits.added)
     }
 
     /// `None` when the added legs have no place in it.
@@ -187,10 +194,19 @@ impl PlanOption {
     }
 
     fn without(&self, removed: &[RemovedLeg]) -> Option<Self> {
+        self.without_named(removed, &HashMap::new())
+    }
+
+    /// [`Self::without`], with the names of the codes `removed` has for places.
+    fn without_named(
+        &self,
+        removed: &[RemovedLeg],
+        names: &HashMap<String, String>,
+    ) -> Option<Self> {
         let mut left = self.clone();
         let mut no_train_is_theirs = false;
         for gone in removed {
-            if let Some(index) = left.legs.iter().position(|leg| gone.is(leg)) {
+            if let Some(index) = left.legs.iter().position(|leg| gone.is(leg, names)) {
                 let leg = left.legs.remove(index);
                 if leg.is_ride() {
                     left.change_count = left.change_count.saturating_sub(1);
@@ -699,40 +715,26 @@ pub struct OwnerEdits {
 }
 
 impl OwnerEdits {
-    /// These edits as a new plan names places. Until DS-1267 a walk or ride to
-    /// a station no train called at had the station's code for a name there.
-    /// Two platforms of one station are left as they are, for
-    /// [`same_platform_walk`] to tell their codes. Never stored.
-    pub(crate) async fn with_names(&self, pool: &PgPool) -> Self {
-        let is_code = |place: &str| {
-            is_crs(place) || crate::data::queries::tiploc_of_destination_key(place).is_some()
-        };
+    /// The names of the places the deleted legs have a code for. Until DS-1267
+    /// a walk or ride to a station no train called at had the station's code
+    /// for a name there, and a new plan has the name.
+    pub(crate) async fn names(&self, pool: &PgPool) -> HashMap<String, String> {
         let codes: Vec<String> = self
             .removed
             .iter()
             .filter(|leg| leg.kind == LEG_KIND_UNTRACKED)
             .flat_map(|leg| leg.origin.iter().chain(&leg.destination))
-            .filter(|place| is_code(place))
+            .filter(|place| {
+                is_crs(place) || crate::data::queries::tiploc_of_destination_key(place).is_some()
+            })
             .cloned()
             .collect();
-        let mut edits = self.clone();
         if codes.is_empty() {
-            return edits;
+            return HashMap::new();
         }
-        let names = journey_alternatives::station_names(pool, &codes).await;
-        let by_name = |place: &Option<String>| {
-            place.as_ref().map(|place| match names.get(place) {
-                Some(name) if is_code(place) => name.clone(),
-                _ => place.clone(),
-            })
-        };
-        for leg in &mut edits.removed {
-            let (origin, destination) = (by_name(&leg.origin), by_name(&leg.destination));
-            if leg.kind == LEG_KIND_UNTRACKED && origin != destination {
-                (leg.origin, leg.destination) = (origin, destination);
-            }
-        }
-        edits
+        let mut names = journey_alternatives::station_names(pool, &codes).await;
+        names.retain(|code, _| codes.contains(code));
+        names
     }
 }
 
@@ -747,8 +749,11 @@ pub struct RemovedLeg {
 }
 
 impl RemovedLeg {
-    /// Whether saving `leg` would bring this one back.
-    fn is(&self, leg: &PlanLeg) -> bool {
+    /// Whether saving `leg` would bring this one back. A place that has a name
+    /// in `names` is known by that too, but not only by it: a place's own name
+    /// can read like another station's code. Two codes of one name are left to
+    /// [`same_platform_walk`], which tells them apart.
+    fn is(&self, leg: &PlanLeg, names: &HashMap<String, String>) -> bool {
         let (kind, origin, destination) = match leg {
             PlanLeg::Train {
                 origin_crs,
@@ -763,9 +768,19 @@ impl RemovedLeg {
         };
         let gone = (self.origin.as_deref(), self.destination.as_deref());
         let planned = (origin.as_deref(), destination.as_deref());
+        let looked_up = |place: &Option<String>| {
+            place
+                .as_ref()
+                .map(|place| names.get(place).unwrap_or(place).clone())
+        };
+        let by_name = (looked_up(&self.origin), looked_up(&self.destination));
+        let use_names = kind == LEG_KIND_UNTRACKED && by_name.0 != by_name.1;
+        let same = |gone: Option<&str>, by_name: &Option<String>, planned: Option<&str>| {
+            same_place(gone, planned) || (use_names && same_place(by_name.as_deref(), planned))
+        };
         self.kind == kind
             && (origin.is_some() || destination.is_some())
-            && ((same_place(gone.0, planned.0) && same_place(gone.1, planned.1))
+            && ((same(gone.0, &by_name.0, planned.0) && same(gone.1, &by_name.1, planned.1))
                 || (leg.is_walk() && same_platform_walk(gone, planned)))
     }
 }
@@ -798,7 +813,7 @@ fn name_and_code(place: &str) -> Option<(&str, &str)> {
     (!name.is_empty() && is_crs(code)).then_some((name, code))
 }
 
-fn is_crs(code: &str) -> bool {
+pub(crate) fn is_crs(code: &str) -> bool {
     code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())
 }
 
@@ -1764,6 +1779,32 @@ mod tests {
             (second.departure, second.arrival, second.change_count),
             (at(8, 40), at(8, 45), 0)
         );
+    }
+
+    /// A place's own name can be three capitals that are a station's code too,
+    /// at either end, beside an end that is a code for a name.
+    #[test]
+    fn a_deleted_leg_is_known_by_its_own_name_or_its_codes_name() {
+        let names = HashMap::from([
+            ("BAR".to_string(), "Bare".to_string()),
+            ("EUS".to_string(), "Euston".to_string()),
+        ]);
+        let kept = |planned: (&str, &str), gone: (&str, &str)| {
+            way(vec![
+                leg("train", "WOK", "WAT", (8, 0), (8, 30)),
+                leg("walk", planned.0, planned.1, (8, 30), (8, 40)),
+            ])
+            .without_named(&[removed("untracked", gone.0, gone.1)], &names)
+            .unwrap()
+            .legs
+            .len()
+                == 2
+        };
+        for planned in [("BAR", "Euston"), ("Bare", "Euston"), ("BAR", "EUS")] {
+            assert!(!kept(planned, ("BAR", "EUS")), "{planned:?}");
+        }
+        assert!(kept(("BAR", "Euston"), ("Bare", "Euston")));
+        assert!(kept(("BAR", "Barking"), ("BAR", "EUS")));
     }
 
     /// Such a walk had one name at both ends, or a bare code at one, until

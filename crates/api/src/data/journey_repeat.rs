@@ -19,7 +19,9 @@
 //!   earliest arrival ([`pick`]);
 //! - the untracked legs before that and after it (a walk or a bus to the
 //!   station, a Tube ride with no timetable link) are kept, moved by as much
-//!   as the ride next to them moved ([`with_untracked`]).
+//!   as the ride next to them moved ([`with_untracked`]). A walk between two
+//!   platforms of a station that was saved without their codes gets them
+//!   where they are known ([`Shape::name_platforms`]).
 //!
 //! A journey with such a ride (or from a regular journey planned with
 //! `transit=true`) is planned with the Tube, DLR and tram timetables
@@ -37,7 +39,10 @@
 //! [`Unsupported`]. With such rides and no train there is no usual train to
 //! look for: the choice is the way that arrives first.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Timelike, Utc};
+use ds_store::station_groups::StationGroups;
 use serde::Serialize;
 use sqlx::PgPool;
 
@@ -190,6 +195,106 @@ pub struct Shape {
     /// The train legs as the plan sweep's usual itinerary; none when the
     /// journey has only rides.
     pub usual: UsualItinerary,
+}
+
+impl Shape {
+    /// Puts the codes in a kept walk between two platforms of a station (St
+    /// Pancras's `SPL` and `STP`) that was saved before DS-1267 with one name
+    /// at both ends, or a bare code at the end no train called at. Such a walk
+    /// is next to a train, which has the code of one end.
+    pub async fn name_platforms(&mut self, pool: &PgPool) {
+        let groups = crate::data::crs_groups::current();
+        let mut codes: Vec<String> = [
+            (&self.origin, self.leading.last()),
+            (&self.destination, self.trailing.first()),
+        ]
+        .into_iter()
+        .filter(|(near, leg)| regular_plan::is_crs(near) && leg.is_some_and(is_plain_walk))
+        .flat_map(|(near, leg)| {
+            let places = leg.map(|leg| [leg.origin_place.clone(), leg.destination_place.clone()]);
+            platforms_of(&groups, near)
+                .into_iter()
+                .chain(places.into_iter().flatten().flatten())
+        })
+        .filter(|code| regular_plan::is_crs(code))
+        .collect();
+        codes.sort_unstable();
+        codes.dedup();
+        if codes.is_empty() {
+            return;
+        }
+        let names = crate::data::journey_alternatives::station_names(pool, &codes).await;
+        self.name_platforms_in(&groups, &names);
+    }
+
+    fn name_platforms_in(&mut self, groups: &StationGroups, names: &HashMap<String, String>) {
+        if let Some(leg) = self.leading.last_mut().filter(|leg| is_plain_walk(leg))
+            && let Some((near, far)) = platform_ends(
+                &self.origin,
+                leg.destination_place.as_deref(),
+                leg.origin_place.as_deref(),
+                groups,
+                names,
+            )
+        {
+            (leg.origin_place, leg.destination_place) = (Some(far), Some(near));
+        }
+        if let Some(leg) = self.trailing.first_mut().filter(|leg| is_plain_walk(leg))
+            && let Some((near, far)) = platform_ends(
+                &self.destination,
+                leg.origin_place.as_deref(),
+                leg.destination_place.as_deref(),
+                groups,
+                names,
+            )
+        {
+            (leg.origin_place, leg.destination_place) = (Some(near), Some(far));
+        }
+    }
+}
+
+/// A walk between places, not stops.
+fn is_plain_walk(leg: &SourceLeg) -> bool {
+    matches!(
+        leg.transit_mode.as_deref(),
+        None | Some("walk" | "transfer")
+    ) && leg.origin_stop_id.is_none()
+        && leg.destination_stop_id.is_none()
+}
+
+/// The codes of the station `code` is one of, itself included.
+fn platforms_of(groups: &StationGroups, code: &str) -> Vec<String> {
+    groups.expand(groups.group_of(code).unwrap_or(code))
+}
+
+/// The two ends, with their codes, of a walk between platforms of one station:
+/// `near`, the place next to the train that called at `code`, and `far`. `None`
+/// for any other walk, and for one whose far end could be more than one of the
+/// station's codes.
+fn platform_ends(
+    code: &str,
+    near: Option<&str>,
+    far: Option<&str>,
+    groups: &StationGroups,
+    names: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    let (near, far) = (near?, far?);
+    let name = names.get(code)?;
+    let is_other = |other: &str| other != code && names.get(other) == Some(name);
+    if !near.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let other = if far.eq_ignore_ascii_case(name) {
+        let mut others = platforms_of(groups, code)
+            .into_iter()
+            .filter(|other| is_other(other));
+        others.next().filter(|_| others.next().is_none())?
+    } else if is_other(far) {
+        far.to_owned()
+    } else {
+        return None;
+    };
+    Some((format!("{name} ({code})"), format!("{name} ({other})")))
 }
 
 fn crs(code: Option<&String>) -> Option<String> {
@@ -1019,6 +1124,85 @@ mod tests {
         assert_eq!(default_date(time, at(7, 0)), date());
         assert_eq!(default_date(time, at(7, 50)), date().succ_opt().unwrap());
         assert_eq!(default_date(time, at(21, 0)), date().succ_opt().unwrap());
+    }
+
+    #[test]
+    fn an_old_platform_walk_gets_the_codes_its_train_tells() {
+        let groups = StationGroups::from_rows([
+            ("STP", "STP", "public"),
+            ("STP", "SPL", "member"),
+            ("STP", "SPX", "member"),
+            ("WIJ", "WIJ", "public"),
+            ("WIJ", "WJL", "member"),
+            ("WIJ", "WJH", "member"),
+        ])
+        .unwrap();
+        let names: HashMap<String, String> = [
+            ("STP", "St Pancras"),
+            ("SPL", "St Pancras"),
+            ("SPX", "St Pancras (Eurostar)"),
+            ("WIJ", "Willesden Junction"),
+            ("WJL", "Willesden Junction"),
+            ("WJH", "Willesden Junction"),
+            ("KGX", "Kings Cross"),
+        ]
+        .map(|(code, name)| (code.to_string(), name.to_string()))
+        .into();
+        // The ends of a walk before the train from `code`, and after one to it.
+        let ends = |mode: &str, code: &str, from: &str, to: &str| {
+            let on_foot = |from: &str, to: &str, dep, arr| SourceLeg {
+                transit_mode: Some(mode.to_string()),
+                ..walk(from, to, dep, arr)
+            };
+            let mut shape = shape(&[
+                on_foot(to, from, (7, 0), (7, 10)),
+                train("W00001", "SW", code, "CLJ", (7, 50), (8, 15)),
+                train("S00001", "SN", "CLJ", code, (8, 22), (8, 30)),
+                on_foot(from, to, (8, 35), (8, 45)),
+            ])
+            .unwrap();
+            shape.name_platforms_in(&groups, &names);
+            let places = |leg: &SourceLeg| {
+                (
+                    leg.origin_place.clone().unwrap(),
+                    leg.destination_place.clone().unwrap(),
+                )
+            };
+            let (before, after) = (places(&shape.leading[0]), places(&shape.trailing[0]));
+            assert_eq!((&before.1, &before.0), (&after.0, &after.1));
+            after
+        };
+        let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
+        let old = "St Pancras";
+        for mode in ["walk", "transfer"] {
+            for to in [old, "STP"] {
+                assert_eq!(
+                    ends(mode, "SPL", old, to),
+                    pair("St Pancras (SPL)", "St Pancras (STP)")
+                );
+            }
+            assert_eq!(
+                ends(mode, "STP", old, old),
+                pair("St Pancras (STP)", "St Pancras (SPL)")
+            );
+        }
+        // A bare code says which of several; one name for three doesn't.
+        let junction = "Willesden Junction";
+        assert_eq!(
+            ends("walk", "WIJ", junction, "WJH"),
+            pair("Willesden Junction (WIJ)", "Willesden Junction (WJH)")
+        );
+        for (mode, code, from, to) in [
+            ("walk", "WIJ", junction, junction),
+            ("walk", "KGX", "Kings Cross", "Kings Cross"),
+            ("walk", "SPL", old, "Kings Cross"),
+            ("walk", "SPL", old, "KGX"),
+            ("walk", "SPL", "Office", "Office"),
+            ("bus", "SPL", old, old),
+            ("walk", "SPL", "St Pancras (SPL)", "St Pancras (STP)"),
+        ] {
+            assert_eq!(ends(mode, code, from, to), pair(from, to), "{mode} {code}");
+        }
     }
 
     #[test]

@@ -821,11 +821,11 @@ async fn plan_occurrence(
     // Chosen as the day's whole way, then without what the owner deleted.
     let auto = candidate.default_match_mode == "auto";
     let day = regular_plan::read_day(&app.database, candidate.journey_id).await?;
-    let named = edits.with_names(&app.database).await;
+    let names = edits.names(&app.database).await;
     let mut options: Vec<(PlanOption, PlanOption)> = planned
         .into_iter()
         .filter_map(|option| {
-            let fitted = option.fit(&named, &day)?;
+            let fitted = option.fit(&edits, &names, &day)?;
             Some((option, fitted))
         })
         .collect();

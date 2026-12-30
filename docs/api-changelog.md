@@ -3,6 +3,18 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: old platform walks say which platforms when a journey is repeated or moved (DS-1290)
+
+`GET /Journeys/{id}/repeat` keeps a journey's own walk before its first train and
+after its last. One between two platforms of a station that was saved with the same
+name at both ends (or a bare code at one) now has each end's code, as new ones do:
+"London St Pancras International (SPL)" to "London St Pancras International (STP)".
+No fields change.
+
+- The train beside the walk tells one code, and the other is the station's only other
+  one of that name. Where it has several, the walk is as it was saved.
+- Walks already saved are not changed. A moved journey has the new names.
+
 ## 2026-12-30: "Track this journey again" keeps to the limit on changes (DS-1315)
 
 `GET /Journeys/{id}/repeat` on a regular journey's day keeps to `maxChanges` in that
