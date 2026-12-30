@@ -355,6 +355,7 @@ mod db_tests {
             tfl_arrivals: std::sync::Arc::default(),
             personal_tokens: std::sync::Arc::default(),
             logout_everywhere: crate::auth::logout_everywhere::LogoutEverywhere::default(),
+            confirm_lasting_access: false,
             no_trains: std::sync::Arc::default(),
             schedule_crs_line_index: HashMap::new(),
         })

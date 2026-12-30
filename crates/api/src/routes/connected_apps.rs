@@ -21,7 +21,9 @@
 //!   creates the grant, replacing an active one. The scopes come from this
 //!   body only and must be a subset of the client's `maxScopes`. Strict
 //!   same-origin check; 403 `confirmation_required` without a matching,
-//!   unexpired, unused token. The notifier then sends the `grant_created`
+//!   unexpired, unused token, and with `CONFIRM_LASTING_ACCESS_ENABLED` 403
+//!   `recent_login_required` without a recent login. The notifier then sends
+//!   the `grant_created`
 //!   web push.
 //! * `DELETE /account/connected-apps/{client}`: Disconnect. Idempotent
 //!   204, strict same-origin.
@@ -37,7 +39,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Router};
 use crate::auth::delegated::{ClientConfig, Scope, error_response, log_hash, valid_client_name};
-use crate::auth::{self, AuthenticatedUser, SESSION_COOKIE_NAME, hash_session_token, parse_cookie};
+use crate::auth::{
+    self, AuthenticatedUser, SESSION_COOKIE_NAME, hash_session_token, parse_cookie, recent_login,
+};
 use crate::data::delegated::{self as data, CreateGrantOutcome, RevokeReason};
 
 pub fn router() -> Router {
@@ -340,6 +344,13 @@ async fn create_grant(
         .iter()
         .map(|scope| scope.as_str().to_string())
         .collect();
+    // Before the confirmation token is used up. A new login starts a new
+    // session, so the page has to ask for a new one afterwards.
+    if let Some(refusal) =
+        recent_login::lasting_access_refusal(&app, &user, "confirm it's you to connect an app")
+    {
+        return refusal;
+    }
     let Some(session_id) = session_id(&headers) else {
         return error_response(StatusCode::UNAUTHORIZED, "no_session", "no session");
     };

@@ -599,6 +599,11 @@ pub async fn insert_session(
 /// what `invalidate_all_sessions_and_reissue` ("log out other sessions")
 /// is for.
 ///
+/// `authenticated_at` is when the user last authenticated at the login
+/// service (the ID token's `auth_time`), if it says. One a little ahead of
+/// this clock is kept as now; one further ahead than
+/// [`crate::auth::oidc::AUTH_TIME_MAX_AHEAD`] is not kept.
+///
 /// Returns the owner of the session it deleted, when there was one (for the
 /// session-lifecycle log, `crate::session_events`).
 pub async fn replace_session(
@@ -607,6 +612,7 @@ pub async fn replace_session(
     hashed_token: &str,
     user_id: &str,
     ttl_days: i64,
+    authenticated_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Option<String>> {
     let mut tx = pool.begin().await?;
     let mut replaced = None;
@@ -617,12 +623,14 @@ pub async fn replace_session(
             .await?;
     }
     sqlx::query(
-        "INSERT INTO sessions (id, user_id, refresh_token, created_at, expires_at) \
-         VALUES ($1, $2, NULL, NOW(), NOW() + make_interval(days => $3))",
+        "INSERT INTO sessions \
+             (id, user_id, refresh_token, created_at, expires_at, authenticated_at) \
+         VALUES ($1, $2, NULL, NOW(), NOW() + make_interval(days => $3), $4)",
     )
     .bind(hashed_token)
     .bind(user_id)
     .bind(session_ttl_days_i32(ttl_days))
+    .bind(believable(authenticated_at, chrono::Utc::now()))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -659,6 +667,16 @@ fn session_ttl_days_i32(ttl_days: i64) -> i32 {
     })
 }
 
+/// The time [`replace_session`] keeps for this `authenticated_at`.
+fn believable(
+    authenticated_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    authenticated_at
+        .filter(|at| *at - now <= crate::auth::oidc::AUTH_TIME_MAX_AHEAD)
+        .map(|at| at.min(now))
+}
+
 #[cfg(test)]
 mod login_is_recent_tests {
     use super::*;
@@ -667,20 +685,35 @@ mod login_is_recent_tests {
     #[test]
     fn a_login_inside_the_window_is_recent_and_one_outside_is_not() {
         let now = Utc::now();
-        assert!(login_is_recent(now, now, 15));
-        assert!(login_is_recent(now - Duration::minutes(15), now, 15));
+        assert!(login_is_recent(Some(now), now, 15));
+        assert!(login_is_recent(Some(now - Duration::minutes(15)), now, 15));
         assert!(!login_is_recent(
-            now - Duration::minutes(15) - Duration::seconds(1),
+            Some(now - Duration::minutes(15) - Duration::seconds(1)),
             now,
             15
         ));
-        assert!(!login_is_recent(now - Duration::days(3), now, 15));
+        assert!(!login_is_recent(Some(now - Duration::days(3)), now, 15));
     }
 
     #[test]
     fn a_login_in_the_future_counts_as_recent() {
         let now = Utc::now();
-        assert!(login_is_recent(now + Duration::seconds(5), now, 15));
+        assert!(login_is_recent(Some(now + Duration::seconds(5)), now, 15));
+    }
+
+    #[test]
+    fn a_time_well_ahead_is_not_kept() {
+        let now = Utc::now();
+        let earlier = now - Duration::hours(1);
+        assert_eq!(believable(Some(earlier), now), Some(earlier));
+        assert_eq!(believable(Some(now + Duration::seconds(5)), now), Some(now));
+        assert_eq!(believable(Some(now + Duration::hours(1)), now), None);
+        assert_eq!(believable(None, now), None);
+    }
+
+    #[test]
+    fn a_login_at_an_unknown_time_is_not_recent() {
+        assert!(!login_is_recent(None, Utc::now(), 15));
     }
 }
 
@@ -723,6 +756,8 @@ pub struct SessionUser {
     /// decide whether this request should slide the expiry.
     pub session_created_at: chrono::DateTime<chrono::Utc>,
     pub session_expires_at: chrono::DateTime<chrono::Utc>,
+    /// `sessions.authenticated_at`: see [`login_is_recent`].
+    pub session_authenticated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub checked_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -751,7 +786,7 @@ pub async fn get_session_with_user(
     let row = sqlx::query_as::<_, SessionUser>(
         "SELECT u.id, u.name, u.username, u.groups, u.analytics_opt_in, \
                 s.created_at AS session_created_at, s.expires_at AS session_expires_at, \
-                NOW() AS checked_at \
+                s.authenticated_at AS session_authenticated_at, NOW() AS checked_at \
          FROM sessions s JOIN users u ON u.id = s.user_id \
          WHERE s.id = $1 AND s.expires_at > NOW() \
            AND (u.sessions_invalidated_at IS NULL OR s.created_at >= u.sessions_invalidated_at)",
@@ -1035,6 +1070,7 @@ pub async fn invalidate_all_sessions_and_reissue(
     user_id: &str,
     lifetime: SessionLifetime,
     login_at: chrono::DateTime<chrono::Utc>,
+    authenticated_at: Option<chrono::DateTime<chrono::Utc>>,
     options: RevokeOthersOptions,
 ) -> Result<ReissuedSession> {
     let mut tx = pool.begin().await?;
@@ -1107,21 +1143,23 @@ pub async fn invalidate_all_sessions_and_reissue(
         .await?;
     }
     let token = crate::auth::generate_session_token();
-    // `created_at` is the login the caller made, not now: it is the clock
-    // `DELETE /public/account`'s recent-login check reads, so reissuing must
-    // not make an old session look freshly authenticated. The expiry stays
-    // inside the absolute cap counted from that login.
+    // `created_at` and `authenticated_at` are the caller's own, not now:
+    // reissuing must not make an old session look fresh, or pass for a recent
+    // login ([`login_is_recent`]). The expiry stays inside the absolute cap
+    // counted from that login.
     sqlx::query(
-        "INSERT INTO sessions (id, user_id, refresh_token, created_at, expires_at) \
+        "INSERT INTO sessions \
+             (id, user_id, refresh_token, created_at, expires_at, authenticated_at) \
          VALUES ($1, $2, NULL, LEAST(NOW(), $3), \
                  LEAST(NOW() + make_interval(days => $4), \
-                       LEAST(NOW(), $3) + make_interval(days => $5)))",
+                       LEAST(NOW(), $3) + make_interval(days => $5)), $6)",
     )
     .bind(crate::auth::hash_session_token(&token))
     .bind(user_id)
     .bind(login_at)
     .bind(lifetime.idle_days)
     .bind(lifetime.max_age_days)
+    .bind(authenticated_at)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1161,16 +1199,17 @@ pub struct RevokeOthersOptions {
     pub invite_links: bool,
 }
 
-/// Whether a session created at `login_at` counts as a recent login at
-/// `now`, given the window in minutes (`SESSION_RECENT_LOGIN_MINUTES`).
-/// A `login_at` in the future (clock skew) counts as recent.
+/// Whether a session counts as a recent login at `now`: its user last
+/// authenticated at the login service (`sessions.authenticated_at`) inside
+/// the window, in minutes (`SESSION_RECENT_LOGIN_MINUTES`). `None`, not
+/// known, never does. A time in the future (clock skew) does.
 #[must_use]
 pub fn login_is_recent(
-    login_at: chrono::DateTime<chrono::Utc>,
+    authenticated_at: Option<chrono::DateTime<chrono::Utc>>,
     now: chrono::DateTime<chrono::Utc>,
     window_minutes: i64,
 ) -> bool {
-    now - login_at <= chrono::Duration::minutes(window_minutes)
+    authenticated_at.is_some_and(|at| now - at <= chrono::Duration::minutes(window_minutes))
 }
 
 /// Ends every session `user_id` holds, with no replacement: the server-side
@@ -1250,7 +1289,14 @@ pub async fn revoke_all_sessions(
 /// ([`revoke_all_sessions`], reason `backchannel`), and until then a
 /// connected app only needs to be refused its older tokens. The grant's
 /// `revoked_reason` stays a value the schema already knows.
-pub async fn end_all_sessions(pool: &PgPool, user_id: &str) -> Result<u64> {
+///
+/// `revoke_personal_tokens` also revokes every personal API token, in the
+/// same transaction; without it they keep working.
+pub async fn end_all_sessions(
+    pool: &PgPool,
+    user_id: &str,
+    revoke_personal_tokens: bool,
+) -> Result<SessionRevocation> {
     let mut tx = pool.begin().await?;
     sqlx::query("UPDATE users SET sessions_invalidated_at = NOW() WHERE id = $1")
         .bind(user_id)
@@ -1268,16 +1314,31 @@ pub async fn end_all_sessions(pool: &PgPool, user_id: &str) -> Result<u64> {
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
+    let tokens_revoked = if revoke_personal_tokens {
+        crate::data::personal_tokens::revoke_all_for_user(
+            &mut *tx,
+            user_id,
+            crate::data::personal_tokens::RevokeReason::User,
+        )
+        .await?
+    } else {
+        0
+    };
     tx.commit().await?;
-    Ok(sessions_deleted)
+    Ok(SessionRevocation {
+        sessions_deleted,
+        grants_revoked: 0,
+        tokens_revoked,
+    })
 }
 
-/// What [`revoke_all_sessions`] ended.
+/// What [`revoke_all_sessions`] or [`end_all_sessions`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionRevocation {
     pub sessions_deleted: u64,
     pub grants_revoked: u64,
-    /// Personal API tokens revoked (an admin revocation only).
+    /// Personal API tokens revoked: by an admin's revocation, or by "log out
+    /// everywhere" when the user asked for it.
     pub tokens_revoked: u64,
 }
 
@@ -1921,6 +1982,7 @@ mod db_tests {
             "test-l6-this-browser-new",
             &user.id,
             14,
+            None,
         )
         .await
         .expect("replace session");
@@ -1948,7 +2010,7 @@ mod db_tests {
         );
 
         // No prior cookie at all (first login in this browser) just inserts.
-        replace_session(&pool, None, "test-l6-first-login", &user.id, 14)
+        replace_session(&pool, None, "test-l6-first-login", &user.id, 14, None)
             .await
             .expect("replace with no prior session");
         assert!(
@@ -2278,6 +2340,7 @@ mod db_tests {
             &user.id,
             SessionLifetime::try_new(14, 24, 90).unwrap(),
             chrono::Utc::now(),
+            None,
             RevokeOthersOptions::default(),
         )
         .await
@@ -2350,6 +2413,7 @@ mod db_tests {
         let user = upsert_user(&pool, &identity).await.expect("upsert user");
         let lifetime = SessionLifetime::try_new(14, 24, 90).unwrap();
         let login_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        let authenticated_at = Some(login_at - chrono::Duration::hours(1));
         sqlx::query(
             "INSERT INTO unlisted_links (token_hash, resource_type, resource_id, created_by) \
              VALUES ('reissue-feed', 'calendar_feed', $1, $1)",
@@ -2384,6 +2448,7 @@ mod db_tests {
             &user.id,
             lifetime,
             login_at,
+            authenticated_at,
             RevokeOthersOptions::default(),
         )
         .await
@@ -2399,6 +2464,13 @@ mod db_tests {
                 .abs()
                 < 5,
             "the reissued session keeps the caller's login time"
+        );
+        assert_eq!(
+            session
+                .session_authenticated_at
+                .map(|at| at.timestamp_millis()),
+            authenticated_at.map(|at| at.timestamp_millis()),
+            "and when the user last authenticated"
         );
         let live_links: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM unlisted_links WHERE token_hash = 'reissue-feed' AND revoked_at IS NULL",
@@ -2434,6 +2506,7 @@ mod db_tests {
             &user.id,
             lifetime,
             login_at,
+            authenticated_at,
             RevokeOthersOptions {
                 calendar_feed: true,
                 personal_tokens: true,
@@ -2542,6 +2615,7 @@ mod db_tests {
         let (a, b) = (ids[0].clone(), ids[1].clone());
         let lifetime = SessionLifetime::try_new(14, 24, 90).unwrap();
         let login_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        let authenticated_at = None;
         for (hash, kind, resource, owner) in [
             ("links-a-feed", "calendar_feed", a.as_str(), a.as_str()),
             ("links-a-share", "journey", "TEST-LINKS-J1", a.as_str()),
@@ -2579,6 +2653,7 @@ mod db_tests {
             &a,
             lifetime,
             login_at,
+            authenticated_at,
             RevokeOthersOptions::default(),
         )
         .await
@@ -2594,6 +2669,7 @@ mod db_tests {
             &a,
             lifetime,
             login_at,
+            authenticated_at,
             RevokeOthersOptions {
                 share_links: true,
                 ..RevokeOthersOptions::default()
@@ -2615,6 +2691,7 @@ mod db_tests {
             &a,
             lifetime,
             login_at,
+            authenticated_at,
             RevokeOthersOptions {
                 invite_links: true,
                 ..RevokeOthersOptions::default()

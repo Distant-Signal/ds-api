@@ -14,6 +14,7 @@ pub mod delegated;
 pub mod internal_oauth;
 pub mod logout_everywhere;
 pub mod oidc;
+pub mod recent_login;
 pub mod test_auth;
 
 use axum::extract::{FromRequestParts, Request, State};
@@ -302,9 +303,13 @@ pub struct AuthenticatedUser {
     pub analytics_opt_in: bool,
     /// When the session was created: the login that started it
     /// (`sessions.created_at`), which nothing but a login sets and
-    /// "log out other sessions" carries over. `DELETE /public/account`
-    /// requires it to be recent.
+    /// "log out other sessions" carries over.
     pub login_at: chrono::DateTime<chrono::Utc>,
+    /// When the user last authenticated at the login service
+    /// (`sessions.authenticated_at`), set and carried over with `login_at`.
+    /// `None` when it isn't known. `DELETE /public/account` requires it to
+    /// be recent (`data::users::login_is_recent`).
+    pub authenticated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Why [`resolve_session`] did not produce a user.
@@ -369,6 +374,7 @@ async fn resolve_session_headers(
                 groups: session.groups,
                 analytics_opt_in: session.analytics_opt_in,
                 login_at: session.session_created_at,
+                authenticated_at: session.session_authenticated_at,
             })
         }
     }

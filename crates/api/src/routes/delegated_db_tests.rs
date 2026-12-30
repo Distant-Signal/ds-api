@@ -49,10 +49,16 @@ pub(super) struct Harness {
 }
 
 pub(super) async fn harness(pool: PgPool) -> Harness {
+    harness_with(pool, false).await
+}
+
+/// [`harness`], with `CONFIRM_LASTING_ACCESS_ENABLED` as given.
+async fn harness_with(pool: PgPool, confirm_lasting_access: bool) -> Harness {
     let (delegated_server, _) = mock_authentik().await;
     let (internal_server, internal_verifier) = mock_authentik().await;
     let mut state = Arc::try_unwrap(crate::test_support::inert_app(pool)).expect("a fresh app");
     state.internal_oauth_verifier = internal_verifier;
+    state.confirm_lasting_access = confirm_lasting_access;
     let settings = DelegatedSettings {
         clients: String::new(),
         listen_addr: "127.0.0.1:0".to_string(),
@@ -263,6 +269,101 @@ fn itinerary(uids: &[&str]) -> Value {
             .map(|uid| json!({ "trainUid": uid, "serviceDate": service_date() }))
             .collect::<Vec<_>>(),
     })
+}
+
+/// Makes the session's login `minutes` old; `None` forgets when it was.
+async fn set_login_age(pool: &PgPool, cookie: &str, minutes: Option<i32>) {
+    sqlx::query(
+        "UPDATE sessions SET authenticated_at = now() - make_interval(mins => $2) WHERE id = $1",
+    )
+    .bind(hash_session_token(cookie))
+    .bind(minutes)
+    .execute(pool)
+    .await
+    .expect("set the login's age");
+}
+
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api -- --ignored --test-threads=1`"]
+async fn connecting_needs_a_recent_login_with_the_switch_on() {
+    let pool = connect().await;
+    let prefix = "TEST-DLG-CONFIRM-";
+    cleanup(&pool, prefix).await;
+    let h = harness_with(pool.clone(), true).await;
+    let user = format!("{prefix}user");
+    let cookie = seed_user(&pool, &user, &format!("{prefix}s1")).await;
+    let uri = "/public/account/connected-apps/ds-mcp";
+    let grants = async || -> Vec<(i64, bool)> {
+        sqlx::query_as(
+            "SELECT id, revoked_at IS NULL FROM delegated_grants WHERE user_id = $1 ORDER BY id",
+        )
+        .bind(&user)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Connected just after logging in.
+    set_login_age(&pool, &cookie, Some(0)).await;
+    grant(&h, &cookie, &["journeys:read"]).await;
+    let connected = grants().await;
+    assert_eq!(connected.len(), 1);
+
+    let consent = send(
+        &h,
+        "GET",
+        &format!("{uri}/consent"),
+        &Auth::Cookie(&cookie),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(consent.status, StatusCode::OK, "{}", consent.text);
+    let confirmation = consent.json()["confirmationToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let body = json!({ "scopes": ["journeys:read"], "confirmationToken": confirmation });
+
+    // The login has aged, or its time isn't known.
+    for age in [Some(16), None] {
+        set_login_age(&pool, &cookie, age).await;
+        let reply = send(
+            &h,
+            "POST",
+            uri,
+            &Auth::Cookie(&cookie),
+            Some(body.clone()),
+            &[],
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text);
+        assert_eq!(reply.error(), "recent_login_required", "{age:?}");
+        assert_eq!(grants().await, connected, "the app stays connected");
+    }
+
+    // The app itself keeps working, however old the login.
+    let read = send(
+        &h,
+        "GET",
+        "/Journeys/mine",
+        &Auth::Bearer(&token(&h, &user, "journeys:read", 2)),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+
+    // The refusal didn't use up the page's confirmation token.
+    set_login_age(&pool, &cookie, Some(1)).await;
+    let reply = send(&h, "POST", uri, &Auth::Cookie(&cookie), Some(body), &[]).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    // Disconnecting never asks.
+    set_login_age(&pool, &cookie, None).await;
+    let reply = send(&h, "DELETE", uri, &Auth::Cookie(&cookie), None, &[]).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text);
+    cleanup(&pool, prefix).await;
 }
 
 #[tokio::test]

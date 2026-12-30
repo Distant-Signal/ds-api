@@ -177,11 +177,11 @@ pub struct ServiceArguments {
     /// How recently, in minutes, the user must have authenticated at the
     /// identity provider for an account deletion to go through
     /// (`DELETE /public/account` answers `403 recent_login_required`
-    /// otherwise). Measured from the session's creation, which a login
-    /// sets and nothing else moves (`data::users::invalidate_all_sessions_and_reissue`
-    /// carries it over). The frontend satisfies it with
-    /// `GET /public/auth/login?reauth=1`, which asks the provider for a new
-    /// login. Must be between 2 and 1440.
+    /// otherwise). Measured from `sessions.authenticated_at`, the time the
+    /// provider gives, which a login sets and nothing else moves
+    /// (`data::users::invalidate_all_sessions_and_reissue` carries it over).
+    /// The frontend satisfies it with `GET /public/auth/login?reauth=1`, which
+    /// asks the provider for a new login. Must be between 2 and 1440.
     #[arg(long, env, default_value_t = 15)]
     pub session_recent_login_minutes: i64,
 

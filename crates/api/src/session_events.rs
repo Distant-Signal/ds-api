@@ -1123,6 +1123,7 @@ mod db_tests {
             &hash_session_token("new-browser"),
             "SE-USER-E",
             14,
+            None,
         )
         .await
         .expect("replace");
@@ -1133,6 +1134,7 @@ mod db_tests {
             &hash_session_token("another"),
             "SE-USER-E",
             14,
+            None,
         )
         .await
         .expect("replace without a prior row");

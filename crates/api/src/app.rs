@@ -48,6 +48,10 @@ pub struct AppState {
     /// "Log out everywhere", and the identity provider's page "Log out" goes
     /// on to (`crate::auth::logout_everywhere`). `Default` is off.
     pub logout_everywhere: crate::auth::logout_everywhere::LogoutEverywhere,
+    /// Making a personal API token and connecting an app need a recent
+    /// login (`crate::auth::recent_login`). Off unless
+    /// `CONFIRM_LASTING_ACCESS_ENABLED`.
+    pub confirm_lasting_access: bool,
     /// The lines with no trains today, read at most once a minute
     /// (`crate::data::no_trains`).
     pub no_trains: Arc<crate::data::no_trains::NoTrainsCache>,
@@ -185,6 +189,7 @@ impl std::fmt::Debug for AppState {
             .field("tfl_arrivals", &self.tfl_arrivals)
             .field("personal_tokens", &self.personal_tokens)
             .field("logout_everywhere", &self.logout_everywhere)
+            .field("confirm_lasting_access", &self.confirm_lasting_access)
             .finish()
     }
 }
@@ -370,6 +375,7 @@ impl AppState {
         let personal_tokens = build_personal_tokens(&config, &delegated)?;
 
         let logout_everywhere = build_logout_everywhere()?;
+        let confirm_lasting_access = crate::auth::recent_login::lasting_access_from_env();
 
         Ok(Arc::new(Self {
             config,
@@ -382,6 +388,7 @@ impl AppState {
             tfl_arrivals,
             personal_tokens,
             logout_everywhere,
+            confirm_lasting_access,
             no_trains: Arc::default(),
         }))
     }

@@ -89,7 +89,9 @@ keeps their audience and issuer apart from every delegated client's.
   needs a DS login (which creates the DS account on a first visit), shows
   who is logged in and what the app may do, and issues a single-use
   confirmation token bound to the session (10 minutes). Allow creates the
-  grant with the ticked scopes only. The page cannot be framed.
+  grant with the ticked scopes only. The page cannot be framed. With
+  `CONFIRM_LASTING_ACCESS_ENABLED` (off by default) Allow needs a recent login:
+  [session-revocation.md](session-revocation.md#recent-login).
 - After a grant is created the notifier pushes "<app> connected" to each of
   the user's devices, and every page shows a banner for 7 days.
 - `/account/connected-apps` (and the account page's link) lists grants,
