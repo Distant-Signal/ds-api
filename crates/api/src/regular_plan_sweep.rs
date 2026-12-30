@@ -221,6 +221,8 @@ struct Candidate {
     /// It is no longer the sweep's to plan (a break, a later revision, a target
     /// that has passed): only a withdrawn train is dealt with.
     only_withdrawn: bool,
+    /// One of its trains no longer runs.
+    has_withdrawn: bool,
 }
 
 /// SQL: whether the journey `j` has had a break or a revision after the booked
@@ -242,7 +244,10 @@ fn candidates_sql() -> String {
     let started = regular_journeys::occurrence_started_sql("j", "$1", "$2");
     let picked = regular_plan::owner_picked_sql("j.id");
     let added = regular_plan::owner_added_sql("j", "l.id");
-    let withdrawn = regular_plan::withdrawn_leg_sql("j", "w");
+    let withdrawn = format!(
+        "EXISTS (SELECT 1 FROM journey_legs w WHERE w.journey_id = j.id AND {})",
+        regular_plan::withdrawn_leg_sql("j", "w")
+    );
     let kept = regular_plan::sweep_trains_kept_sql("j");
     let settled = format!(
         "({PLAN_CHANGED_SQL} \
@@ -262,7 +267,7 @@ fn candidates_sql() -> String {
                 CASE WHEN o.template_id IS NOT NULL THEN o.usual_itinerary \
                      ELSE jt.usual_itinerary END AS usual_itinerary, \
                 j.regular_plan_status, j.regular_planned_at, \
-                {settled} AS only_withdrawn \
+                {settled} AS only_withdrawn, {withdrawn} AS has_withdrawn \
          FROM journey_templates jt \
          JOIN journeys j ON j.source_template_id = jt.id AND j.user_id = jt.user_id \
          CROSS JOIN LATERAL (SELECT MIN(l.service_date) AS service_date \
@@ -274,9 +279,11 @@ fn candidates_sql() -> String {
          WHERE jt.target_kind IS NOT NULL \
            AND d.service_date BETWEEN $2 AND $2 + 1 \
            AND (NOT {settled} \
-                OR (j.regular_plan_status = 'committed' AND {kept} \
-                    AND EXISTS (SELECT 1 FROM journey_legs w \
-                                 WHERE w.journey_id = j.id AND {withdrawn}) \
+                OR ((j.regular_plan_status = 'committed' \
+                     OR (j.regular_plan_status = 'no_service' \
+                         AND COALESCE(j.regular_plan -> 'sweepLegIds', '[]') <> '[]')) \
+                    AND {kept} \
+                    AND {withdrawn} \
                     AND EXISTS (SELECT 1 FROM schedule_destination_departures p \
                                  WHERE p.service_date = d.service_date))) \
            AND NOT {picked} \
@@ -686,10 +693,18 @@ async fn give_up(
         tx.rollback().await?;
         return Ok(Outcome::Skipped);
     }
+    // Kept to tell the day's own legs from its owner's, for another train of
+    // it withdrawn later.
+    let own: Option<Json<Vec<i64>>> =
+        sqlx::query_scalar("SELECT regular_plan -> 'sweepLegIds' FROM journeys WHERE id = $1")
+            .bind(journey_id)
+            .fetch_one(&mut *tx)
+            .await?;
     regular_plan::write(
         &mut tx,
         journey_id,
         &StoredPlan {
+            sweep_leg_ids: own.map(|Json(ids)| ids).unwrap_or_default(),
             loose_tickets,
             no_trains,
             ..StoredPlan::default()
@@ -736,7 +751,10 @@ async fn plan_occurrence(
     } else {
         None
     };
-    let withdrawn = running == Some(false);
+    // A day with no way there can still have another of its trains.
+    let withdrawn = running == Some(false)
+        || (candidate.regular_plan_status.as_deref() == Some("no_service")
+            && candidate.has_withdrawn);
     let Some(target_at) = target_instant(date, candidate.target_time, candidate.target_day_offset)
     else {
         return mark_pending(app, candidate, marker, now).await;

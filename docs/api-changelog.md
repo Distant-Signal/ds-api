@@ -51,6 +51,13 @@ them have no trains. Without it the answer is as before.
 `GET /public/lines/{id}/timetable` has the same field for its `date`, whatever the
 filters, on a page without trains. `nextDate` is only there for today.
 
+## 2026-12-30: a second withdrawn train on a regular journey's day (DS-1291)
+
+A day whose `regularPlan.status` is already `no_service` can still have a train of ours
+on another leg. When that one is withdrawn from the timetable too, it now comes off its
+leg as the first did, also after a break, past the target time, or when every other way
+there has left. It stayed on. Its ticket details wait for the leg's next train.
+
 ## 2026-12-29: past incidents on a saved line (DS-1257)
 
 Additive, on `GET /public/incidents`. `line` also takes the id of a line the caller
