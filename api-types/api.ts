@@ -2218,7 +2218,37 @@ via: Array<string>,
  * the trains' first, then each network's. Empty otherwise, or when they
  * couldn't be told.
  */
-missing: Array<MissingTimetable>, };
+missing: Array<MissingTimetable>, 
+/**
+ * The most changes a way there may have, when that left out a faster one
+ * than `choice`, or than the first of the `alternatives` without one:
+ * `maxChanges` in the regular journey's `planOptions`, or more when this
+ * journey or a usual itinerary for the day has. With `no_service` and no
+ * `alternatives`, every way that can still be caught has more. `null` when
+ * it left out none.
+ */
+changeLimit: number | null, 
+/**
+ * `null` when `unsupported`.
+ */
+search: JourneyRepeatSearch | null, };
+
+/**
+ * What was searched, for a search of one's own (`GET /Trips/plan`) without the
+ * limit on changes.
+ */
+export type JourneyRepeatSearch = { 
+/**
+ * Where the plan read starts and ends, as `origin` and `destination` take
+ * it: a CRS, or a Tube, DLR or tram station's code.
+ */
+origin: string, destination: string, 
+/**
+ * The regular journey's `planOptions`, without `maxChanges` and `transit`.
+ * Only for the journey's owner in the web app: a connected app gets `null`,
+ * as when there are none.
+ */
+planOptions: PlanOptions | null, };
 
 /**
  * What `GET /Journeys/{id}/repeat` found.

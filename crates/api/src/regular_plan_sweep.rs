@@ -35,7 +35,7 @@
 //!    `data::day_overrides`, that day's target, and later that day's usual
 //!    train) through its own planning slot (`ReplanSlot::Regular`,
 //!    one permit, never a user's or the break sweep's), with the template's
-//!    vias, avoids, `maxChanges` ([`change_limit`]) and operator filter, with
+//!    vias, avoids, `maxChanges` ([`PlanOptions::change_limit`]) and operator filter, with
 //!    live data, so a train known to be cancelled is never picked;
 //! 3. chooses (`regular_plan::choose`): the usual trains, else the usual
 //!    operator within 5 minutes, else the target's best;
@@ -73,7 +73,8 @@ use crate::data::journey_templates;
 use crate::data::journeys;
 use crate::data::regular_journeys::{self, PlanOptions, UsualItinerary};
 use crate::data::regular_plan::{self, LooseTickets, NoTrains, OwnerEdits, PlanOption, StoredPlan};
-use crate::data::trip_planning_itinerary::{MAX_CHANGES_LIMIT, PlannedItinerary, TimeBound};
+use crate::data::trip_planning_itinerary::{PlannedItinerary, TimeBound};
+use crate::routes::regular_plan::Ways;
 use crate::routes::trips::{ReplanQuery, ReplanSlot};
 
 /// The sweep's tunables, from the environment (chart
@@ -602,9 +603,10 @@ async fn timetabled(
         live: false,
         ..query
     };
-    crate::routes::regular_plan::best_ways(app, &mut query, ReplanSlot::Regular)
+    let ways = crate::routes::regular_plan::best_ways(app, &mut query, ReplanSlot::Regular)
         .await
-        .map_err(|(status, message)| anyhow::anyhow!("plan failed ({status}): {message}"))
+        .map_err(|(status, message)| anyhow::anyhow!("plan failed ({status}): {message}"))?;
+    Ok(ways.map(|ways| ways.itineraries))
 }
 
 /// The reason for a day whose search, `query`, found nothing: that the
@@ -651,24 +653,6 @@ async fn no_trains(
         target_time: candidate.target_time,
         limited: query.limited(),
     }))
-}
-
-/// The most changes a plan may have, `None` without a limit. A usual itinerary
-/// with more raises it: its owner chose that way with the limit set, as a
-/// `/Trips/plan` search for the fastest only warns of it.
-fn change_limit(
-    options: &PlanOptions,
-    usual: Option<&UsualItinerary>,
-    template: Option<&UsualItinerary>,
-) -> Option<u32> {
-    let limit = u32::try_from(options.max_changes?).ok()?;
-    let usual = usual.into_iter().chain(template);
-    Some(
-        usual
-            .map(UsualItinerary::change_count)
-            .fold(limit, u32::max)
-            .min(MAX_CHANGES_LIMIT),
-    )
 }
 
 /// There is no way to plan the day: `no_service`, and a train that no longer
@@ -822,8 +806,9 @@ async fn plan_occurrence(
     };
     let template: Option<UsualItinerary> =
         regular_journeys::decode_stored(candidate.template_itinerary.clone());
-    query.change_limit = change_limit(&options, usual.as_ref(), template.as_ref());
-    let Some(itineraries) =
+    let taken = usual.iter().chain(&template);
+    query.change_limit = options.change_limit(taken.map(UsualItinerary::change_count));
+    let Some(Ways { itineraries, .. }) =
         crate::routes::regular_plan::departures(app, query.clone(), ReplanSlot::Regular)
             .await
             .map_err(|(status, message)| anyhow::anyhow!("plan failed ({status}): {message}"))?

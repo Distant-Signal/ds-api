@@ -31,14 +31,14 @@ use crate::auth::delegated::{DelegatedOrSessionUser, ReadScope};
 use crate::data::journey_repeat::{self, Attempt, Basis, MissingReason, Unsupported};
 use crate::data::journey_replace::{self, Replacement};
 use crate::data::journey_revisions::{Reason, RevisionMeta};
-use crate::data::regular_journeys::{self, PlanOptions};
+use crate::data::regular_journeys::{self, PlanOptions, UsualItinerary};
 use crate::data::regular_plan::{self, ChoiceReason, PlanOption};
-use crate::data::trip_planning_itinerary::{PlannedItinerary, TimeBound};
+use crate::data::trip_planning_itinerary::TimeBound;
 use crate::data::{journey_breaks, journeys, transit_planning};
 use crate::routes::journey_itinerary::RouteError;
 use crate::routes::journey_ref::JourneyId;
 use crate::routes::journey_replan::{internal, now_utc, replaced_response, require_owner};
-use crate::routes::regular_plan as regular_plan_routes;
+use crate::routes::regular_plan::{self as regular_plan_routes, Ways};
 use crate::routes::trips::{MAX_VIAS, ReplanQuery, ReplanSlot};
 
 pub fn router() -> Router {
@@ -114,6 +114,22 @@ pub(crate) struct MissingTimetable {
     reason: MissingReason,
 }
 
+/// What was searched, for a search of one's own (`GET /Trips/plan`) without the
+/// limit on changes.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "JourneyRepeatSearch")]
+pub(crate) struct RepeatSearch {
+    /// Where the plan read starts and ends, as `origin` and `destination` take
+    /// it: a CRS, or a Tube, DLR or tram station's code.
+    origin: String,
+    destination: String,
+    /// The regular journey's `planOptions`, without `maxChanges` and `transit`.
+    /// Only for the journey's owner in the web app: a connected app gets `null`,
+    /// as when there are none.
+    plan_options: Option<PlanOptions>,
+}
+
 /// `GET /Journeys/{id}/repeat`'s body.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -150,15 +166,26 @@ pub(crate) struct RepeatResponse {
     /// the trains' first, then each network's. Empty otherwise, or when they
     /// couldn't be told.
     missing: Vec<MissingTimetable>,
+    /// The most changes a way there may have, when that left out a faster one
+    /// than `choice`, or than the first of the `alternatives` without one:
+    /// `maxChanges` in the regular journey's `planOptions`, or more when this
+    /// journey or a usual itinerary for the day has. With `no_service` and no
+    /// `alternatives`, every way that can still be caught has more. `null` when
+    /// it left out none.
+    change_limit: Option<u32>,
+    /// `null` when `unsupported`.
+    search: Option<RepeatSearch>,
 }
 
 fn hh_mm(time: NaiveTime) -> String {
     format!("{:02}:{:02}", time.hour(), time.minute())
 }
 
+type StoredJson = Option<sqlx::types::Json<serde_json::Value>>;
+
 /// The plan options of the regular journey a journey was made from.
 async fn template_options(app: &App, journey_id: i64) -> Result<PlanOptions, RouteError> {
-    let row: Option<(Option<sqlx::types::Json<serde_json::Value>>,)> = sqlx::query_as(
+    let row: Option<(StoredJson,)> = sqlx::query_as(
         "SELECT jt.plan_options FROM journeys j \
          JOIN journey_templates jt ON jt.id = j.source_template_id AND jt.user_id = j.user_id \
          WHERE j.id = $1",
@@ -170,6 +197,34 @@ async fn template_options(app: &App, journey_id: i64) -> Result<PlanOptions, Rou
     Ok(row
         .and_then(|(options,)| regular_journeys::decode_stored(options))
         .unwrap_or_default())
+}
+
+/// The changes of the usual itineraries the plan sweep has for `date` of the
+/// regular journey a journey was made from: that weekday's own and the regular
+/// journey's.
+async fn usual_changes(
+    app: &App,
+    journey_id: i64,
+    date: NaiveDate,
+) -> Result<Vec<u32>, RouteError> {
+    let row: Option<(StoredJson, StoredJson)> = sqlx::query_as(
+        "SELECT o.usual_itinerary, jt.usual_itinerary FROM journeys j \
+         JOIN journey_templates jt ON jt.id = j.source_template_id AND jt.user_id = j.user_id \
+         LEFT JOIN journey_template_day_overrides o \
+                ON o.template_id = jt.id AND o.weekday = EXTRACT(ISODOW FROM $2::date)::smallint \
+         WHERE j.id = $1",
+    )
+    .bind(journey_id)
+    .bind(date)
+    .fetch_optional(&app.database)
+    .await
+    .map_err(|err| internal("read usual itineraries")(err.into()))?;
+    let (day, template) = row.unwrap_or_default();
+    Ok([day, template]
+        .into_iter()
+        .filter_map(regular_journeys::decode_stored::<UsualItinerary>)
+        .map(|usual| usual.change_count())
+        .collect())
 }
 
 fn unsupported(
@@ -190,6 +245,8 @@ fn unsupported(
         alternatives: Vec::new(),
         via: Vec::new(),
         missing: Vec::new(),
+        change_limit: None,
+        search: None,
     }
 }
 
@@ -274,7 +331,7 @@ async fn ways_there(
     app: &App,
     query: ReplanQuery,
     near: Option<ReplanQuery>,
-) -> Result<Option<(NaiveDate, Vec<PlannedItinerary>)>, (StatusCode, String)> {
+) -> Result<Option<(NaiveDate, Ways)>, (StatusCode, String)> {
     let slot = ReplanSlot::Request;
     let date = query.date;
     if !query.transit {
@@ -408,6 +465,16 @@ async fn repeat(
         alternatives: Vec::new(),
         via: Vec::new(),
         missing: Vec::new(),
+        change_limit: None,
+        search: Some(RepeatSearch {
+            origin: origin.clone(),
+            destination: destination.clone(),
+            plan_options: Some(PlanOptions {
+                max_changes: None,
+                ..options.clone()
+            })
+            .filter(|theirs| is_owner && !user.is_bearer() && *theirs != PlanOptions::default()),
+        }),
     };
     if !crate::data::queries::schedule_destination_departures_published_for(&app.database, date)
         .await
@@ -417,6 +484,13 @@ async fn repeat(
         return Ok(response);
     }
 
+    let change_limit = if options.max_changes.is_some() {
+        let mut taken = usual_changes(app, journey_id, date).await?;
+        taken.push(shape.change_count);
+        options.change_limit(taken)
+    } else {
+        None
+    };
     let target = journey_repeat::london_instant(date, time);
     let usual = journey_repeat::usual_at(&shape.usual, time, original, shape.first_train_after);
     let has_train = !shape.usual.legs.is_empty();
@@ -457,6 +531,7 @@ async fn repeat(
             .await
             .ok()
             .map(|mut query| {
+                query.change_limit = change_limit;
                 query.transit = shape.transit;
                 query.transit_ends.clone_from(&transit_ends);
                 query
@@ -466,6 +541,8 @@ async fn repeat(
     let mut best: Option<Attempt> = None;
     // The ways found by attempts that had no choice among them.
     let mut unsuitable: Vec<PlanOption> = Vec::new();
+    let mut left_out: Vec<PlanOption> = Vec::new();
+    let mut any_within = false;
     for (via, options) in attempts {
         let Some(query) = planned_query(TimeBound::DepartAfter(minutes), &options).await else {
             continue;
@@ -474,7 +551,7 @@ async fn repeat(
             Some((by, options)) => planned_query(by, &options).await,
             None => None,
         };
-        let (searched, itineraries) = match ways_there(app, query, near).await {
+        let (searched, ways) = match ways_there(app, query, near).await {
             Ok(Some(found)) => found,
             // What the first attempt found still stands.
             Ok(None) if best.is_some() => break,
@@ -488,7 +565,18 @@ async fn repeat(
             }
             Err(err) => return Err(err.into()),
         };
-        let planned = regular_plan_routes::plan_options(app, &itineraries, searched, now).await;
+        if !ways.left_out.is_empty() {
+            // One that has left counts: the searches after it had the limit.
+            let ever = DateTime::<Utc>::MIN_UTC;
+            let ways = regular_plan_routes::plan_options(app, &ways.left_out, searched, ever).await;
+            left_out.extend(
+                ways.into_iter()
+                    .map(|way| journey_repeat::with_untracked(&shape, way)),
+            );
+        }
+        let planned =
+            regular_plan_routes::plan_options(app, &ways.itineraries, searched, now).await;
+        any_within |= !planned.is_empty();
         let Some((choice, reason, alternatives)) =
             journey_repeat::pick(&usual, date, target, shape.transit, &planned)
         else {
@@ -518,6 +606,9 @@ async fn repeat(
             .into_iter()
             .map(|index| journey_repeat::with_untracked(&shape, unsuitable[index].clone()))
             .collect();
+        let shown = response.alternatives.first();
+        response.change_limit =
+            change_limit.filter(|_| journey_repeat::limit_matters(&left_out, shown, any_within));
         // A ride between two trains, on a day its network has no timetable
         // for yet. (One at either end was seen by the search.)
         let enabled = transit_planning::enabled_networks();
@@ -543,6 +634,8 @@ async fn repeat(
     .increment(1);
     response.status = RepeatStatus::Planned;
     response.reason = Some(best.reason);
+    response.change_limit = change_limit
+        .filter(|_| journey_repeat::limit_matters(&left_out, Some(&best.choice), any_within));
     response.choice = Some(best.choice);
     response.alternatives = best.alternatives;
     response.via = best.via;

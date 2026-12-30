@@ -29,6 +29,7 @@ use sqlx::types::Json;
 
 use crate::data::journey_templates::{self, TemplateLegInput};
 use crate::data::journeys;
+use crate::data::trip_planning_itinerary::MAX_CHANGES_LIMIT;
 
 /// `journey_templates.target_kind` (its CHECK constraint).
 pub const TARGET_KINDS: [&str; 2] = ["depart_after", "arrive_by"];
@@ -76,6 +77,22 @@ pub struct PlanOptions {
     pub avoid_operator: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefer_operator: Option<String>,
+}
+
+impl PlanOptions {
+    /// The most changes a plan may have, `None` without a limit. A way its owner
+    /// already takes, with one of these numbers of changes, raises it: they
+    /// chose that with the limit set, as a `/Trips/plan` search for the fastest
+    /// only warns of it.
+    pub fn change_limit(&self, taken: impl IntoIterator<Item = u32>) -> Option<u32> {
+        let limit = u32::try_from(self.max_changes?).ok()?;
+        Some(
+            taken
+                .into_iter()
+                .fold(limit, u32::max)
+                .min(MAX_CHANGES_LIMIT),
+        )
+    }
 }
 
 /// The longest value one plan option may have.
@@ -1361,6 +1378,22 @@ mod tests {
             self.destination_crs = None;
             self
         }
+    }
+
+    #[test]
+    fn a_way_already_taken_raises_the_limit_on_changes() {
+        let limit = |max_changes, taken: &[u32]| {
+            let options = PlanOptions {
+                max_changes,
+                ..PlanOptions::default()
+            };
+            options.change_limit(taken.iter().copied())
+        };
+        assert_eq!(limit(None, &[3]), None);
+        assert_eq!(limit(Some(1), &[]), Some(1));
+        assert_eq!(limit(Some(1), &[0, 2]), Some(2));
+        assert_eq!(limit(Some(3), &[0, 2]), Some(3));
+        assert_eq!(limit(Some(0), &[13]), Some(12));
     }
 
     #[test]
