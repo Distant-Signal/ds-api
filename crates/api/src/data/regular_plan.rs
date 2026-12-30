@@ -17,6 +17,15 @@
 //! - `regular_plan_marker`: the schedule publish it was planned against;
 //! - `regular_planned_at`: when, which the accept route checks.
 //!
+//! `regular_plan` also has `ownerEdits` ([`OwnerEdits`]) once the owner added,
+//! edited or deleted a leg of the day. A pause and time away keep that day.
+//! Every option stored is one that goes with those edits ([`PlanOption::fit`]),
+//! without the legs they deleted, so that what the page shows, what the
+//! notifier times and what an accept saves are the same.
+//!
+//! It has `looseTickets` ([`LooseTickets`]) while a withdrawn train's tickets
+//! wait for the leg's next train.
+//!
 //! The choice ([`choose`]), in order: the itinerary whose trains are the
 //! usual itinerary's; else one whose first train leaves within
 //! [`SAME_OPERATOR_WINDOW_MINUTES`] of the usual first departure with the
@@ -31,7 +40,7 @@ use sqlx::PgPool;
 use sqlx::types::Json;
 
 use crate::data::journey_alternatives::{self, Planned, SuggestionLeg};
-use crate::data::journeys::{ItineraryLeg, UntrackedLeg};
+use crate::data::journeys::{ItineraryLeg, LEG_KIND_TRAIN, LEG_KIND_UNTRACKED, UntrackedLeg};
 use crate::data::regular_journeys::UsualItinerary;
 use crate::data::trip_planning_itinerary::PlannedItinerary;
 
@@ -96,6 +105,21 @@ pub enum PlanLeg {
     },
 }
 
+impl PlanLeg {
+    /// A train, or a ride on a transit network's timetable: what a change is
+    /// counted between.
+    fn is_ride(&self) -> bool {
+        matches!(
+            self,
+            PlanLeg::Train { .. }
+                | PlanLeg::Untracked {
+                    transit_network: Some(_),
+                    ..
+                }
+        )
+    }
+}
+
 /// One way to make the day's journey.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -133,6 +157,85 @@ impl PlanOption {
             } => Some((*departure, operator.as_deref())),
             PlanLeg::Untracked { .. } => None,
         })
+    }
+
+    /// This option on a day its owner edited: without the legs they deleted,
+    /// and with a place for each leg they added. `None` when it goes another
+    /// way than what they left of the day: a train they deleted isn't in it,
+    /// or no train of it calls where they change.
+    pub(crate) fn fit(&self, edits: &OwnerEdits, day: &[DayLeg]) -> Option<Self> {
+        if *edits == OwnerEdits::default() {
+            return Some(self.clone());
+        }
+        self.without(&edits.removed)?.placed(day, &edits.added)
+    }
+
+    /// `None` when the added legs have no place in it.
+    fn placed(self, day: &[DayLeg], added: &[i64]) -> Option<Self> {
+        place(day, added, &self.new_legs())
+            .is_some()
+            .then_some(self)
+    }
+
+    fn without(&self, removed: &[RemovedLeg]) -> Option<Self> {
+        let mut left = self.clone();
+        let mut no_train_is_theirs = false;
+        for gone in removed {
+            if let Some(index) = left.legs.iter().position(|leg| gone.is(leg)) {
+                let leg = left.legs.remove(index);
+                if leg.is_ride() {
+                    left.change_count = left.change_count.saturating_sub(1);
+                }
+            } else if gone.kind == LEG_KIND_TRAIN {
+                return None;
+            }
+            no_train_is_theirs |= gone.kind == LEG_KIND_TRAIN;
+        }
+        if no_train_is_theirs && left.train_key().is_empty() {
+            return None;
+        }
+        left.departure = leg_departure(left.legs.first()?);
+        left.arrival = leg_arrival(left.legs.last()?);
+        Some(left)
+    }
+
+    fn new_legs(&self) -> Vec<NewLeg<'_>> {
+        self.legs.iter().map(NewLeg::from).collect()
+    }
+
+    /// Whether, with the legs the owner added, every train leaves after what
+    /// comes before it arrives. By the times saved alone, and an added leg
+    /// starts when its owner gets there.
+    pub(crate) fn connects(&self, day: &[DayLeg], added: &[i64]) -> bool {
+        let new = self.new_legs();
+        let Some((from, through, order)) = place(day, added, &new) else {
+            return false;
+        };
+        let kept = |leg: &DayLeg| (leg.train, leg.departure, leg.arrival);
+        let middle = order.iter().filter_map(|placed| match placed {
+            Placed::New(index) => new
+                .get(*index)
+                .map(|leg| (leg.train, leg.departure, leg.arrival)),
+            Placed::Kept(id) => day.iter().find(|leg| leg.id == *id).map(kept),
+        });
+        let legs = day[..from]
+            .iter()
+            .map(kept)
+            .chain(middle)
+            .chain(day[through + 1..].iter().map(kept));
+        let mut there: Option<DateTime<Utc>> = None;
+        for (train, departure, arrival) in legs {
+            let Some(departure) = departure else {
+                continue;
+            };
+            let arrival = arrival.unwrap_or(departure);
+            let leaves = there.map_or(departure, |there| there.max(departure));
+            if train && leaves > departure {
+                return false;
+            }
+            there = Some(leaves + (arrival - departure));
+        }
+        true
     }
 
     /// The legs to save, with each train resolved (train UID and date to
@@ -221,12 +324,56 @@ pub struct StoredPlan {
     /// alternatives), once they have.
     #[serde(default)]
     pub accepted_index: Option<u8>,
+    /// The tickets of the day's withdrawn trains. `None` leaves those stored
+    /// as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loose_tickets: Option<Vec<LooseTickets>>,
 }
 
 impl StoredPlan {
     /// The choice, then the alternatives: what an accept's `index` counts.
     pub fn option(&self, index: usize) -> Option<&PlanOption> {
         self.choice.iter().chain(&self.alternatives).nth(index)
+    }
+
+    /// The options after another edit: without the legs in `gone`, and only
+    /// those with a place for every added leg of `day`. With the choice no
+    /// longer one of them there are none, until the sweep plans the day again.
+    /// As they were on a day with no train left but those its owner added:
+    /// accepting one puts it back.
+    fn after_edit(&self, gone: &[RemovedLeg], day: &[DayLeg], added: &[i64]) -> Self {
+        if !day.iter().any(|leg| leg.train && !added.contains(&leg.id)) {
+            return self.clone();
+        }
+        let options: Vec<(usize, PlanOption)> = self
+            .choice
+            .iter()
+            .chain(&self.alternatives)
+            .enumerate()
+            .filter_map(|(index, option)| Some((index, option.without(gone)?.placed(day, added)?)))
+            .collect();
+        let accepted_index = self.accepted_index.and_then(|accepted| {
+            let kept = options
+                .iter()
+                .position(|(index, _)| *index == usize::from(accepted))?;
+            u8::try_from(kept).ok()
+        });
+        let mut options = options.into_iter();
+        match options.next() {
+            Some((0, choice)) => Self {
+                reason: self.reason,
+                choice: Some(choice),
+                alternatives: options.map(|(_, option)| option).collect(),
+                sweep_leg_ids: self.sweep_leg_ids.clone(),
+                accepted_index,
+                loose_tickets: self.loose_tickets.clone(),
+            },
+            _ => Self {
+                sweep_leg_ids: self.sweep_leg_ids.clone(),
+                loose_tickets: self.loose_tickets.clone(),
+                ..Self::default()
+            },
+        }
     }
 }
 
@@ -243,7 +390,8 @@ pub struct RegularPlanResponse {
     /// When it was planned: what `POST .../regular-plan/accept` echoes
     /// back.
     pub planned_at: Option<DateTime<Utc>>,
-    /// `null` while `pending` or `no_service`.
+    /// `null` while `pending` or `no_service`, and while `committed` when no
+    /// option goes with the legs the owner added or deleted.
     pub reason: Option<ChoiceReason>,
     pub choice: Option<PlanOption>,
     pub alternatives: Vec<PlanOption>,
@@ -437,7 +585,7 @@ pub fn choose(
             usual
                 .legs
                 .iter()
-                .filter(|leg| leg.kind == crate::data::journeys::LEG_KIND_TRAIN)
+                .filter(|leg| leg.kind == LEG_KIND_TRAIN)
                 .collect()
         })
         .unwrap_or_default();
@@ -507,8 +655,564 @@ pub(crate) fn owner_picked_sql(journey_id: &str) -> String {
     )
 }
 
+/// What the owner changed of a regular journey's day, leg by leg
+/// (`regular_plan.ownerEdits`). Written under the journey's row lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerEdits {
+    /// The legs they added, or edited to their own.
+    #[serde(default)]
+    pub added: Vec<i64>,
+    /// The other legs they deleted, or edited.
+    #[serde(default)]
+    pub removed: Vec<RemovedLeg>,
+}
+
+/// A leg of the day's that its owner took out: between stations (a CRS each)
+/// for a train, between places for any other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedLeg {
+    pub kind: String,
+    pub origin: Option<String>,
+    pub destination: Option<String>,
+}
+
+impl RemovedLeg {
+    /// Whether saving `leg` would bring this one back.
+    fn is(&self, leg: &PlanLeg) -> bool {
+        let (kind, origin, destination) = match leg {
+            PlanLeg::Train {
+                origin_crs,
+                destination_crs,
+                ..
+            } => (LEG_KIND_TRAIN, origin_crs, destination_crs),
+            PlanLeg::Untracked {
+                origin_name,
+                destination_name,
+                ..
+            } => (LEG_KIND_UNTRACKED, origin_name, destination_name),
+        };
+        self.kind == kind
+            && (origin.is_some() || destination.is_some())
+            && same_place(self.origin.as_deref(), origin.as_deref())
+            && same_place(self.destination.as_deref(), destination.as_deref())
+    }
+}
+
+fn same_place(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// One of a day's legs as it stands, in order, for [`place`]. Its times are
+/// those saved, `None` for a train leg with no train yet.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct DayLeg {
+    pub id: i64,
+    pub train: bool,
+    pub destination_crs: Option<String>,
+    pub departure: Option<DateTime<Utc>>,
+    pub arrival: Option<DateTime<Utc>>,
+}
+
+/// A journey's legs, for [`place`].
+pub(crate) async fn read_day<'c, E>(executor: E, journey_id: i64) -> anyhow::Result<Vec<DayLeg>>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+{
+    Ok(sqlx::query_as(
+        "SELECT id, kind = 'train' AS train, destination_crs, \
+                COALESCE(booked_departure, planned_departure) AS departure, \
+                COALESCE(booked_arrival, planned_arrival) AS arrival \
+         FROM journey_legs WHERE journey_id = $1 ORDER BY leg_order",
+    )
+    .bind(journey_id)
+    .fetch_all(executor)
+    .await?)
+}
+
+/// One of the legs that take the place of the day's own, for [`place`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NewLeg<'a> {
+    train: bool,
+    destination_crs: Option<&'a str>,
+    departure: Option<DateTime<Utc>>,
+    arrival: Option<DateTime<Utc>>,
+}
+
+impl<'a> From<&'a PlanLeg> for NewLeg<'a> {
+    fn from(leg: &'a PlanLeg) -> Self {
+        let destination_crs = match leg {
+            PlanLeg::Train {
+                destination_crs, ..
+            } => destination_crs.as_deref(),
+            PlanLeg::Untracked { .. } => None,
+        };
+        Self {
+            train: matches!(leg, PlanLeg::Train { .. }),
+            destination_crs,
+            departure: Some(leg_departure(leg)),
+            arrival: Some(leg_arrival(leg)),
+        }
+    }
+}
+
+impl<'a> From<&'a ItineraryLeg> for NewLeg<'a> {
+    fn from(leg: &'a ItineraryLeg) -> Self {
+        match leg {
+            ItineraryLeg::Train {
+                destination_crs,
+                booked,
+                ..
+            } => Self {
+                train: true,
+                destination_crs: destination_crs.as_deref(),
+                departure: booked.departure,
+                arrival: booked.arrival,
+            },
+            ItineraryLeg::Unmatched {
+                destination_crs, ..
+            } => Self {
+                train: true,
+                destination_crs: destination_crs.as_deref(),
+                departure: None,
+                arrival: None,
+            },
+            ItineraryLeg::Untracked(leg) => Self {
+                train: false,
+                destination_crs: None,
+                departure: Some(leg.planned_departure),
+                arrival: Some(leg.planned_arrival),
+            },
+        }
+    }
+}
+
+/// Where a leg of the new plan comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placed {
+    /// The new legs' own, by position.
+    New(usize),
+    /// One the owner added, with its id.
+    Kept(i64),
+}
+
+/// Puts `legs` in the place of the day's own, around those the owner `added`:
+/// the first and last of the legs replaced (positions in `day`), and what goes
+/// there in order. A leg added after one of the day's trains stays after the
+/// train to the same station, and is then how the owner makes that change: the
+/// plan's own walk or ride there is left out. `None` when no train goes to
+/// that station. When every leg is one they added, `legs` go among them by
+/// time.
+pub(crate) fn place(
+    day: &[DayLeg],
+    added: &[i64],
+    legs: &[NewLeg<'_>],
+) -> Option<(usize, usize, Vec<Placed>)> {
+    let is_added = |leg: &DayLeg| added.contains(&leg.id);
+    let Some(from) = day.iter().position(|leg| !is_added(leg)) else {
+        return Some((0, day.len().checked_sub(1)?, by_time(day, legs)));
+    };
+    let through = day.iter().rposition(|leg| !is_added(leg))?;
+    let trains: Vec<(usize, Option<&str>)> = legs
+        .iter()
+        .enumerate()
+        .filter(|(_, leg)| leg.train)
+        .map(|(index, leg)| (index, leg.destination_crs))
+        .collect();
+    let last_train = trains.last().map(|(index, _)| *index);
+
+    // Each leg kept, and how many of `legs` come before it.
+    let mut kept: Vec<(usize, i64)> = Vec::new();
+    let mut trains_before = 0;
+    let mut station: Option<&str> = None;
+    for leg in &day[from..=through] {
+        if is_added(leg) {
+            let after = if trains_before == 0 {
+                0
+            } else if station.is_some() {
+                let (index, _) = trains.iter().find(|(_, to)| same_place(*to, station))?;
+                index + 1
+            } else {
+                // The day's leg doesn't say where to: after as many trains.
+                trains
+                    .get(trains_before.min(trains.len()).checked_sub(1)?)
+                    .map_or(0, |(index, _)| index + 1)
+            };
+            let after = kept.last().map_or(after, |(before, _)| after.max(*before));
+            kept.push((after, leg.id));
+        } else if leg.train {
+            trains_before += 1;
+            station = leg.destination_crs.as_deref();
+        }
+    }
+
+    let mut order = Vec::with_capacity(legs.len() + kept.len());
+    let mut kept = kept.into_iter().peekable();
+    let mut theirs = false;
+    for (index, leg) in legs.iter().enumerate() {
+        while let Some((_, id)) = kept.next_if(|(after, _)| *after == index) {
+            order.push(Placed::Kept(id));
+            theirs = true;
+        }
+        if leg.train {
+            theirs = false;
+        } else if theirs && last_train.is_some_and(|last| last > index) {
+            continue;
+        }
+        order.push(Placed::New(index));
+    }
+    order.extend(kept.map(|(_, id)| Placed::Kept(id)));
+    Some((from, through, order))
+}
+
+/// `legs` among those of `day`, each before the first that leaves later.
+fn by_time(day: &[DayLeg], legs: &[NewLeg<'_>]) -> Vec<Placed> {
+    let mut order = Vec::with_capacity(day.len() + legs.len());
+    let mut next = 0;
+    for kept in day {
+        while let Some(leg) = legs.get(next)
+            && leg
+                .departure
+                .zip(kept.departure)
+                .is_some_and(|(new, kept)| new <= kept)
+        {
+            order.push(Placed::New(next));
+            next += 1;
+        }
+        order.push(Placed::Kept(kept.id));
+    }
+    order.extend((next..legs.len()).map(Placed::New));
+    order
+}
+
+/// SQL: whether the owner changed a leg of the day `{journey}` (an alias of
+/// `journeys`).
+pub(crate) fn owner_edited_sql(journey: &str) -> String {
+    format!("COALESCE({journey}.regular_plan ? 'ownerEdits', FALSE)")
+}
+
+/// SQL: whether the owner added the leg with the id `{leg_id}` to the day
+/// `{journey}` (an alias of `journeys`).
+pub(crate) fn owner_added_sql(journey: &str, leg_id: &str) -> String {
+    format!(
+        "COALESCE({journey}.regular_plan -> 'ownerEdits' -> 'added' @> to_jsonb({leg_id}), FALSE)"
+    )
+}
+
+/// SQL: the plan bound as `$2`, to be `regular_plan` of the `journeys` row
+/// updated, with the owner's edits there now, and the loose tickets unless the
+/// plan bound has its own.
+pub(crate) const PLAN_WITH_EDITS_SQL: &str = "\
+COALESCE((SELECT jsonb_object_agg(kept.key, kept.value) FROM jsonb_each(regular_plan) kept \
+           WHERE kept.key IN ('ownerEdits', 'looseTickets')), '{}'::jsonb) || $2::jsonb";
+
+/// SQL: whether every train leg the sweep committed for the day `{journey}` (an
+/// alias of `journeys`) is still there, but for those its owner deleted: a
+/// replacement puts other legs in their place.
+pub(crate) fn sweep_trains_kept_sql(journey: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM jsonb_array_elements( \
+                         COALESCE({journey}.regular_plan -> 'sweepLegIds', '[]'::jsonb)) own(id) \
+                      WHERE NOT EXISTS (SELECT 1 FROM journey_legs own_l \
+                                         WHERE own_l.journey_id = {journey}.id \
+                                           AND to_jsonb(own_l.id) = own.id))"
+    )
+}
+
+/// SQL: whether a withdrawn train of the day `{journey}` (an alias of
+/// `journeys`) left tickets that wait for the next one.
+pub(crate) fn has_loose_tickets_sql(journey: &str) -> String {
+    format!("COALESCE({journey}.regular_plan -> 'looseTickets', '[]'::jsonb) <> '[]'::jsonb")
+}
+
+/// The tickets of a train withdrawn from a leg, kept without a train until the
+/// leg has another ([`put_back`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LooseTickets {
+    pub leg_id: i64,
+    pub trains_id: Option<i64>,
+    /// The train's operator, as the plan recorded it.
+    pub operator: Option<String>,
+    pub ticket_ids: Vec<i64>,
+}
+
+impl LooseTickets {
+    /// Those of the leg `leg_id`, on its subscription `subscription`, before
+    /// that is released. `None` with none, or when another journey has the
+    /// train too, which keeps them on it.
+    pub(crate) async fn of_leg(
+        conn: &mut sqlx::PgConnection,
+        journey_id: i64,
+        leg_id: i64,
+        subscription: i64,
+    ) -> anyhow::Result<Option<Self>> {
+        let (trains_id, operator, ticket_ids): (Option<i64>, Option<String>, Vec<i64>) =
+            sqlx::query_as(
+                "SELECT ts.trains_id, \
+                        (SELECT rl.atoc_code FROM journey_revision_legs rl \
+                           JOIN journey_revisions r ON r.id = rl.revision_id \
+                          WHERE r.journey_id = $1 AND rl.source_leg_id = $2 \
+                            AND rl.trains_id = ts.trains_id AND rl.atoc_code IS NOT NULL \
+                          ORDER BY r.revision_no DESC LIMIT 1), \
+                        ARRAY(SELECT t.id FROM tracked_train_tickets t \
+                               WHERE t.tracked_train_id = ts.id AND t.user_id = ts.user_id \
+                                 AND NOT EXISTS (SELECT 1 FROM journey_legs o \
+                                                  WHERE o.train_subscription_id = ts.id \
+                                                    AND o.id <> $2) \
+                               ORDER BY t.id) \
+                 FROM train_subscriptions ts WHERE ts.id = $3",
+            )
+            .bind(journey_id)
+            .bind(leg_id)
+            .bind(subscription)
+            .fetch_one(conn)
+            .await?;
+        Ok((!ticket_ids.is_empty()).then_some(Self {
+            leg_id,
+            trains_id,
+            operator,
+            ticket_ids,
+        }))
+    }
+}
+
+/// The loose tickets of a journey (none for any but a regular journey's day):
+/// those of the legs `leg_ids`, and the others.
+pub(crate) async fn loose_tickets_of(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    leg_ids: &[i64],
+) -> anyhow::Result<(Vec<LooseTickets>, Vec<LooseTickets>)> {
+    let stored: Option<Json<serde_json::Value>> =
+        sqlx::query_scalar("SELECT regular_plan -> 'looseTickets' FROM journeys WHERE id = $1")
+            .bind(journey_id)
+            .fetch_one(conn)
+            .await?;
+    let loose: Vec<LooseTickets> =
+        crate::data::regular_journeys::decode_stored(stored).unwrap_or_default();
+    Ok(loose
+        .into_iter()
+        .partition(|tickets| leg_ids.contains(&tickets.leg_id)))
+}
+
+/// Puts `loose` on one of the new `subscriptions` of `user_id`, as a
+/// replacement moves a train's tickets: the same train, else the first of the
+/// same operator, else the first. Not a ticket deleted or on a train since.
+pub(crate) async fn put_back(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+    loose: &[LooseTickets],
+    subscriptions: &[i64],
+) -> anyhow::Result<()> {
+    if loose.is_empty() || subscriptions.is_empty() {
+        return Ok(());
+    }
+    let trains: Vec<(i64, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT ts.id, ts.trains_id, \
+                (SELECT MIN(sdd.operator_atoc) FROM schedule_destination_departures sdd \
+                  WHERE sdd.service_date = tr.service_date AND sdd.train_uid = tr.train_uid) \
+         FROM train_subscriptions ts JOIN trains tr ON tr.id = ts.trains_id \
+         WHERE ts.id = ANY($1) ORDER BY array_position($1, ts.id)",
+    )
+    .bind(subscriptions)
+    .fetch_all(&mut *conn)
+    .await?;
+    for tickets in loose {
+        let to = trains
+            .iter()
+            .find(|(_, train, _)| train.is_some() && *train == tickets.trains_id)
+            .or_else(|| {
+                trains
+                    .iter()
+                    .find(|(_, _, operator)| operator.is_some() && *operator == tickets.operator)
+            })
+            .or_else(|| trains.first());
+        let Some((to, ..)) = to else { continue };
+        sqlx::query(
+            "UPDATE tracked_train_tickets SET tracked_train_id = $1 \
+             WHERE id = ANY($2) AND user_id = $3 AND tracked_train_id IS NULL",
+        )
+        .bind(to)
+        .bind(&tickets.ticket_ids)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// [`put_back`] for the leg `leg_id`, whose owner picked a train
+/// (`subscription`). The caller holds the journey row lock and hasn't written
+/// the row.
+pub(crate) async fn put_back_on_pick(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    user_id: &str,
+    leg_id: i64,
+    subscription: i64,
+) -> anyhow::Result<()> {
+    let (loose, others) = loose_tickets_of(&mut *conn, journey_id, &[leg_id]).await?;
+    if loose.is_empty() {
+        return Ok(());
+    }
+    put_back(&mut *conn, user_id, &loose, &[subscription]).await?;
+    sqlx::query(
+        "UPDATE journeys SET regular_plan = jsonb_set(regular_plan, '{looseTickets}', $2) \
+         WHERE id = $1",
+    )
+    .bind(journey_id)
+    .bind(Json(others))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// What the owner changed of a day (nothing for any other journey).
+pub(crate) async fn read_edits<'c, E>(executor: E, journey_id: i64) -> anyhow::Result<OwnerEdits>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+{
+    let edits: Option<(Option<Json<serde_json::Value>>,)> =
+        sqlx::query_as("SELECT regular_plan -> 'ownerEdits' FROM journeys WHERE id = $1")
+            .bind(journey_id)
+            .fetch_optional(executor)
+            .await?;
+    Ok(
+        crate::data::regular_journeys::decode_stored(edits.and_then(|(edits,)| edits))
+            .unwrap_or_default(),
+    )
+}
+
+/// Records that the owner added the leg `leg_id`. As the other two, only for
+/// a regular journey's day, and the caller holds the journey row lock.
+pub(crate) async fn note_leg_added(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    leg_id: i64,
+) -> anyhow::Result<()> {
+    let mut edits = read_edits(&mut *conn, journey_id).await?;
+    edits.added.push(leg_id);
+    let day = read_day(&mut *conn, journey_id).await?;
+    note(conn, journey_id, &edits, &[], &day, None).await
+}
+
+/// Records that the owner deletes the leg `leg_id`, before it goes.
+pub(crate) async fn note_leg_removed(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    leg_id: i64,
+) -> anyhow::Result<()> {
+    let mut edits = read_edits(&mut *conn, journey_id).await?;
+    let mut gone = Vec::new();
+    if edits.added.contains(&leg_id) {
+        edits.added.retain(|id| *id != leg_id);
+    } else {
+        gone.extend(removed_leg(&mut *conn, leg_id).await?);
+    }
+    edits.removed.extend(gone.iter().cloned());
+    let mut day = read_day(&mut *conn, journey_id).await?;
+    day.retain(|leg| leg.id != leg_id);
+    note(conn, journey_id, &edits, &gone, &day, Some(leg_id)).await
+}
+
+/// Records that the owner edits the leg `leg_id`, before it changes: it is
+/// theirs from now on.
+pub(crate) async fn note_leg_edited(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    leg_id: i64,
+) -> anyhow::Result<()> {
+    let mut edits = read_edits(&mut *conn, journey_id).await?;
+    let mut gone = Vec::new();
+    if !edits.added.contains(&leg_id) {
+        edits.added.push(leg_id);
+        gone.extend(removed_leg(&mut *conn, leg_id).await?);
+    }
+    edits.removed.extend(gone.iter().cloned());
+    let day = read_day(&mut *conn, journey_id).await?;
+    note(conn, journey_id, &edits, &gone, &day, None).await
+}
+
+async fn removed_leg(
+    conn: &mut sqlx::PgConnection,
+    leg_id: i64,
+) -> anyhow::Result<Option<RemovedLeg>> {
+    Ok(sqlx::query_as(
+        "SELECT jl.kind, \
+                COALESCE(jl.origin_place, jl.origin_crs, ts.pin_origin_crs, tr.origin_crs) \
+                    AS origin, \
+                COALESCE(jl.destination_place, jl.destination_crs, ts.pin_destination_crs, \
+                         tr.destination_crs) AS destination \
+         FROM journey_legs jl \
+         LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
+         LEFT JOIN trains tr ON tr.id = ts.trains_id \
+         WHERE jl.id = $1",
+    )
+    .bind(leg_id)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Stores `edits`, and the day's plan without the legs in `gone` and with a
+/// place for those added to `day`, for the sweep to plan again on its next
+/// tick. A plan that changed is a new one for an accept: its options are
+/// counted anew. `deleted` is no longer one of the legs the sweep committed.
+async fn note(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    edits: &OwnerEdits,
+    gone: &[RemovedLeg],
+    day: &[DayLeg],
+    deleted: Option<i64>,
+) -> anyhow::Result<()> {
+    type Row = (Option<Json<serde_json::Value>>, Option<String>);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT regular_plan, regular_plan_status FROM journeys \
+         WHERE id = $1 AND source_template_id IS NOT NULL",
+    )
+    .bind(journey_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((stored, mut status)) = row else {
+        return Ok(());
+    };
+    let stored: StoredPlan =
+        crate::data::regular_journeys::decode_stored(stored).unwrap_or_default();
+    let mut plan = stored.after_edit(gone, day, &edits.added);
+    if plan.choice.is_none() && status.as_deref() == Some("suggested") {
+        status = Some("pending".to_string());
+    }
+    let changed = plan != stored;
+    plan.sweep_leg_ids.retain(|id| Some(*id) != deleted);
+    let written = plan != stored;
+    sqlx::query(
+        "UPDATE journeys SET regular_plan = COALESCE(regular_plan, '{}'::jsonb) \
+                || CASE WHEN $6 THEN $2::jsonb ELSE '{}'::jsonb END \
+                || jsonb_build_object('ownerEdits', $3::jsonb), \
+                regular_plan_status = $5, regular_plan_marker = NULL, \
+                regular_planned_at = CASE WHEN $4 THEN now() ELSE regular_planned_at END \
+         WHERE id = $1",
+    )
+    .bind(journey_id)
+    .bind(Json(plan))
+    .bind(Json(edits))
+    .bind(changed)
+    .bind(status)
+    .bind(written)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Writes an occurrence's plan, status, marker (`None` keeps it) and
-/// `regular_planned_at = now`, and that the journey was updated.
+/// `regular_planned_at = now`, and that the journey was updated. The owner's
+/// edits stay, and the loose tickets unless `plan` has its own.
 pub async fn write(
     conn: &mut sqlx::PgConnection,
     journey_id: i64,
@@ -518,12 +1222,12 @@ pub async fn write(
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
     debug_assert!(STATUSES.contains(&status));
-    sqlx::query(
-        "UPDATE journeys SET regular_plan = $2, regular_plan_status = $3, \
+    sqlx::query(&format!(
+        "UPDATE journeys SET regular_plan = {PLAN_WITH_EDITS_SQL}, regular_plan_status = $3, \
                 regular_plan_marker = COALESCE($4, regular_plan_marker), regular_planned_at = $5, \
                 updated_at = now() \
-         WHERE id = $1",
-    )
+         WHERE id = $1"
+    ))
     .bind(journey_id)
     .bind(Json(plan))
     .bind(status)
@@ -606,18 +1310,57 @@ pub async fn trains_run(pool: &PgPool, trains: &[(String, NaiveDate)]) -> anyhow
     Ok(missing == 0)
 }
 
+/// Whether the timetable of `date` has its calling points, which are published
+/// after its departures: until then every train looks withdrawn.
+pub(crate) async fn calls_published(pool: &PgPool, date: NaiveDate) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM schedule_calling_points_full WHERE service_date = $1)",
+    )
+    .bind(date)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// SQL: whether the leg `{leg}` (an alias of `journey_legs`) of the day
+/// `{journey}` (an alias of `journeys`) has a train that no longer runs in the
+/// published timetable, one its owner didn't add. Never on a date with no
+/// calling points. Not one they already know about and left as it is: a break says
+/// that it is cancelled, or they answered a break that they aren't travelling.
+pub(crate) fn withdrawn_leg_sql(journey: &str, leg: &str) -> String {
+    format!(
+        "({leg}.kind = 'train' AND NOT {} \
+           AND NOT EXISTS (SELECT 1 FROM journey_breaks wd_b \
+                 WHERE wd_b.journey_id = {leg}.journey_id \
+                   AND ((wd_b.status = 'dismissed' AND wd_b.dismiss_reason = 'notTravelling') \
+                        OR (wd_b.cause = 'cancelled' AND wd_b.trigger_leg_id = {leg}.id \
+                            AND (wd_b.status = 'open' \
+                                 OR (wd_b.status = 'dismissed' AND wd_b.cleared_at IS NULL))))) \
+           AND EXISTS ( \
+             SELECT 1 FROM train_subscriptions wd_s JOIN trains wd_t ON wd_t.id = wd_s.trains_id \
+              WHERE wd_s.id = {leg}.train_subscription_id \
+                AND NOT EXISTS (SELECT 1 FROM schedule_calling_points_full wd_c \
+                                 WHERE wd_c.service_date = wd_t.service_date \
+                                   AND wd_c.uid = wd_t.train_uid) \
+                AND EXISTS (SELECT 1 FROM schedule_calling_points_full wd_p \
+                             WHERE wd_p.service_date = wd_t.service_date)))",
+        owner_added_sql(journey, &format!("{leg}.id"))
+    )
+}
+
 /// The trains of an occurrence's train legs, in order, `None` when one has
-/// no train yet.
+/// no train yet. Not those of legs its owner added.
 pub async fn committed_trains(
     pool: &PgPool,
     journey_id: i64,
 ) -> anyhow::Result<Option<Vec<(String, NaiveDate)>>> {
-    let rows: Vec<(Option<String>, Option<NaiveDate>)> = sqlx::query_as(
+    let rows: Vec<(Option<String>, Option<NaiveDate>)> = sqlx::query_as(&format!(
         "SELECT tr.train_uid, tr.service_date FROM journey_legs jl \
+         JOIN journeys j ON j.id = jl.journey_id \
          LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
          LEFT JOIN trains tr ON tr.id = ts.trains_id \
-         WHERE jl.journey_id = $1 AND jl.kind = 'train' ORDER BY jl.leg_order",
-    )
+         WHERE jl.journey_id = $1 AND jl.kind = 'train' AND NOT {} ORDER BY jl.leg_order",
+        owner_added_sql("j", "jl.id")
+    ))
     .bind(journey_id)
     .fetch_all(pool)
     .await?;
@@ -769,6 +1512,7 @@ mod tests {
             alternatives: vec![options()[0].clone()],
             sweep_leg_ids: vec![7],
             accepted_index: None,
+            loose_tickets: None,
         };
         let value = serde_json::to_value(&plan).unwrap();
         assert_eq!(value["reason"], "same_operator");
@@ -781,6 +1525,251 @@ mod tests {
         // An empty object (a later version's, or no_service) reads too.
         let empty: StoredPlan = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, StoredPlan::default());
+    }
+
+    /// A train between two stations, or a walk between two places.
+    fn leg(kind: &str, from: &str, to: &str, dep: (u32, u32), arr: (u32, u32)) -> PlanLeg {
+        let (origin, destination) = (Some(from.to_string()), Some(to.to_string()));
+        if kind == "train" {
+            return PlanLeg::Train {
+                train_uid: format!("{from}{to}"),
+                service_date: date(),
+                origin_crs: origin,
+                origin_name: None,
+                destination_crs: destination,
+                destination_name: None,
+                departure: at(dep.0, dep.1),
+                arrival: at(arr.0, arr.1),
+                operator: None,
+                operator_name: None,
+            };
+        }
+        PlanLeg::Untracked {
+            transit_mode: "walk".to_string(),
+            origin_name: origin,
+            destination_name: destination,
+            line_name: None,
+            origin_stop_id: None,
+            destination_stop_id: None,
+            planned_departure: at(dep.0, dep.1),
+            planned_arrival: at(arr.0, arr.1),
+            transit_network: None,
+            transit_line_id: None,
+            headsign: None,
+        }
+    }
+
+    fn way(legs: Vec<PlanLeg>) -> PlanOption {
+        let trains = legs.iter().filter(|leg| leg.is_ride()).count();
+        PlanOption {
+            departure: leg_departure(&legs[0]),
+            arrival: leg_arrival(legs.last().unwrap()),
+            change_count: u32::try_from(trains - 1).unwrap(),
+            legs,
+        }
+    }
+
+    fn direct() -> PlanOption {
+        way(vec![leg("train", "WOK", "LBG", (8, 0), (8, 50))])
+    }
+
+    fn change() -> PlanOption {
+        way(vec![
+            leg("train", "WOK", "WAT", (8, 0), (8, 30)),
+            leg("walk", "Waterloo", "Waterloo East", (8, 30), (8, 35)),
+            leg("train", "WAE", "LBG", (8, 40), (8, 45)),
+        ])
+    }
+
+    fn ends(leg: &PlanLeg) -> String {
+        let (from, to) = match leg {
+            PlanLeg::Train {
+                origin_crs,
+                destination_crs,
+                ..
+            } => (origin_crs, destination_crs),
+            PlanLeg::Untracked {
+                origin_name,
+                destination_name,
+                ..
+            } => (origin_name, destination_name),
+        };
+        format!("{} {}", from.as_deref().unwrap(), to.as_deref().unwrap())
+    }
+
+    fn removed(kind: &str, from: &str, to: &str) -> RemovedLeg {
+        RemovedLeg {
+            kind: kind.to_string(),
+            origin: Some(from.to_string()),
+            destination: Some(to.to_string()),
+        }
+    }
+
+    /// A leg of the day: a train to a station, or, to none, a bus.
+    fn day_leg(id: i64, to: Option<&str>, dep: (u32, u32), arr: (u32, u32)) -> DayLeg {
+        DayLeg {
+            id,
+            train: to.is_some(),
+            destination_crs: to.map(str::to_string),
+            departure: Some(at(dep.0, dep.1)),
+            arrival: Some(at(arr.0, arr.1)),
+        }
+    }
+
+    #[test]
+    fn a_deleted_leg_is_left_out_of_an_option_or_the_option_out_of_the_plan() {
+        let left = |gone: &[RemovedLeg]| {
+            change()
+                .without(gone)
+                .map(|option| option.legs.iter().map(ends).collect::<Vec<_>>())
+        };
+        assert_eq!(left(&[]).unwrap().len(), 3);
+        assert_eq!(
+            left(&[removed("train", "wok", "WAT")]).unwrap(),
+            ["Waterloo Waterloo East", "WAE LBG"]
+        );
+        assert_eq!(
+            left(&[removed("untracked", "Waterloo", "Waterloo East")]).unwrap(),
+            ["WOK WAT", "WAE LBG"]
+        );
+        // A walk this plan doesn't have isn't brought back; a train it goes
+        // another way round is.
+        assert_eq!(
+            left(&[removed("untracked", "Euston", "Kings Cross")])
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(left(&[removed("train", "WOK", "CLJ")]), None);
+        assert_eq!(
+            left(&[
+                removed("train", "WOK", "WAT"),
+                removed("train", "WAE", "LBG")
+            ]),
+            None
+        );
+
+        // Its times and changes are those of what is left.
+        let second = change()
+            .without(&[
+                removed("train", "WOK", "WAT"),
+                removed("untracked", "Waterloo", "Waterloo East"),
+            ])
+            .unwrap();
+        assert_eq!(
+            (second.departure, second.arrival, second.change_count),
+            (at(8, 40), at(8, 45), 0)
+        );
+    }
+
+    #[test]
+    fn an_edit_takes_the_options_that_no_longer_fit_out_of_the_plan() {
+        let plan = |choice: PlanOption, alternatives: Vec<PlanOption>| StoredPlan {
+            reason: Some(ChoiceReason::Usual),
+            choice: Some(choice),
+            alternatives,
+            sweep_leg_ids: vec![7],
+            accepted_index: None,
+            loose_tickets: None,
+        };
+        let gone = [removed("train", "WOK", "WAT")];
+        let day = [day_leg(2, Some("LBG"), (8, 40), (8, 45))];
+        let trimmed = change().without(&gone).unwrap();
+
+        let after = StoredPlan {
+            accepted_index: Some(2),
+            ..plan(change(), vec![direct(), change()])
+        }
+        .after_edit(&gone, &day, &[]);
+        let expected = StoredPlan {
+            accepted_index: Some(1),
+            ..plan(trimmed.clone(), vec![trimmed.clone()])
+        };
+        assert_eq!(after, expected);
+        // The next edit starts from there.
+        assert_eq!(expected.after_edit(&[], &day, &[]), expected);
+
+        // The choice is gone: nothing until the sweep plans again.
+        let after = plan(direct(), vec![change()]).after_edit(&gone, &day, &[]);
+        assert_eq!((after.choice, after.reason), (None, None));
+        assert_eq!((after.alternatives, after.sweep_leg_ids), (vec![], vec![7]));
+
+        // With no train of the day's own left, accepting puts one back.
+        let bus = [day_leg(1, None, (7, 20), (7, 30))];
+        let whole = plan(direct(), vec![]);
+        let gone = [removed("train", "WOK", "LBG")];
+        assert_eq!(whole.after_edit(&gone, &bus, &[1]), whole);
+    }
+
+    #[test]
+    fn added_legs_keep_their_place_around_a_new_plan() {
+        let placed = |day: &[DayLeg], added: &[i64], new: &PlanOption| {
+            place(day, added, &new.new_legs()).map(|(from, through, order)| {
+                let order: Vec<String> = order
+                    .iter()
+                    .map(|placed| match placed {
+                        Placed::New(index) => ends(&new.legs[*index]),
+                        Placed::Kept(id) => id.to_string(),
+                    })
+                    .collect();
+                (from, through, order.join(", "))
+            })
+        };
+        let bus = |id| day_leg(id, None, (8, 16), (8, 26));
+        let train = |id, to| day_leg(id, Some(to), (8, 0), (8, 30));
+        // Before and after: outside what is replaced.
+        assert_eq!(
+            placed(&[bus(1), train(2, "LBG"), bus(3)], &[1, 3], &change()).unwrap(),
+            (1, 1, "WOK WAT, Waterloo Waterloo East, WAE LBG".to_string())
+        );
+        // Between two trains: at the same change, in the place of its walk.
+        let between = [train(1, "WAT"), bus(2), bus(3), train(4, "LBG")];
+        assert_eq!(
+            placed(&between, &[2, 3], &change()).unwrap(),
+            (0, 3, "WOK WAT, 2, 3, WAE LBG".to_string())
+        );
+        // A walk of the plan's own there is replaced, as any of its legs.
+        assert_eq!(
+            placed(&between, &[2], &change()).unwrap(),
+            (0, 3, "WOK WAT, 2, WAE LBG".to_string())
+        );
+        // No train calls where they change: nowhere.
+        assert_eq!(placed(&between, &[2], &direct()), None);
+        let elsewhere = way(vec![
+            leg("train", "WOK", "CLJ", (8, 0), (8, 20)),
+            leg("train", "CLJ", "LBG", (8, 25), (8, 45)),
+        ]);
+        assert_eq!(placed(&between, &[2], &elsewhere), None);
+
+        // Every leg is theirs: by time.
+        let around = [
+            day_leg(1, None, (7, 20), (7, 30)),
+            day_leg(2, None, (9, 0), (9, 10)),
+        ];
+        assert_eq!(
+            placed(&around, &[1, 2], &direct()).unwrap(),
+            (0, 1, "1, WOK LBG, 2".to_string())
+        );
+        assert_eq!(placed(&[], &[], &direct()), None);
+    }
+
+    #[test]
+    fn a_way_connects_when_the_added_legs_reach_its_trains() {
+        let bus = |dep, arr| day_leg(1, None, dep, arr);
+        let train = |id, to| day_leg(id, Some(to), (8, 0), (8, 30));
+        for (arrives, connects) in [((8, 0), true), ((8, 1), false)] {
+            let day = [bus((7, 40), arrives), train(2, "LBG")];
+            assert_eq!(direct().connects(&day, &[1]), connects, "{arrives:?}");
+        }
+        // One at a change starts when they get there, so it takes until 08:40
+        // or 08:41.
+        for (arrives, connects) in [((8, 26), true), ((8, 27), false)] {
+            let day = [train(2, "WAT"), bus((8, 16), arrives), train(3, "LBG")];
+            assert_eq!(change().connects(&day, &[1]), connects, "{arrives:?}");
+        }
+        // After the last train there is nothing to miss.
+        let day = [train(2, "LBG"), bus((8, 10), (8, 20))];
+        assert!(direct().connects(&day, &[1]));
     }
 
     #[test]

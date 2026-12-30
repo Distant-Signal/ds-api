@@ -1261,6 +1261,7 @@ pub async fn add_known_train_leg_to_journey_at(
     )
     .await?;
     set_booked_call(&mut *tx, leg_id, booked).await?;
+    crate::data::regular_plan::note_leg_added(&mut *tx, journey_id, leg_id).await?;
     crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok(AddLegOutcome::Added((leg_id, tracking_id)))
 }
@@ -1635,6 +1636,7 @@ pub async fn add_window_leg_to_journey_at(
             .execute(&mut *tx)
             .await?;
     }
+    crate::data::regular_plan::note_leg_added(&mut *tx, journey_id, leg_id).await?;
     crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok(AddLegOutcome::Added(leg_id))
 }
@@ -2505,6 +2507,7 @@ pub async fn add_untracked_leg_to_journey_at(
             AddLegOutcome::NoSuchLeg => return Ok(AddLegOutcome::NoSuchLeg),
         };
     let leg_id = insert_untracked_leg(&mut *tx, journey_id, next_leg_order, leg).await?;
+    crate::data::regular_plan::note_leg_added(&mut *tx, journey_id, leg_id).await?;
     crate::data::journey_revisions::record_plan_change(&mut *tx, journey_id, Utc::now()).await?;
     Ok(AddLegOutcome::Added(leg_id))
 }
@@ -2558,6 +2561,7 @@ pub async fn update_untracked_leg(
                 && destination == leg.destination_stop_id
         }
     };
+    crate::data::regular_plan::note_leg_edited(&mut tx, journey_id, leg_id).await?;
     // A timetabled leg (DS-237) stays one through an edit that keeps its
     // stops and a timetabled mode and names no network of its own (the
     // edit form doesn't); its new times are matched on the next read.
@@ -2772,6 +2776,15 @@ async fn set_leg_train_subscription_locked(
         )
         .await?;
     }
+
+    crate::data::regular_plan::put_back_on_pick(
+        &mut *tx,
+        journey_id,
+        user_id,
+        leg_id,
+        train_subscription_id,
+    )
+    .await?;
 
     Ok(Some(TrainBound {
         repick: (before != booked).then_some(Repick { leg_id, before }),
@@ -3133,6 +3146,7 @@ pub async fn delete_leg(
         .await?;
     } else {
         crate::data::journey_revisions::ensure_booked(&mut tx, journey_id).await?;
+        crate::data::regular_plan::note_leg_removed(&mut tx, journey_id, leg_id).await?;
         sqlx::query("DELETE FROM journey_legs WHERE id = $1")
             .bind(leg_id)
             .execute(&mut *tx)

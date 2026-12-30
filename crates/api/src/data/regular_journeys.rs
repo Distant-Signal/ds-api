@@ -634,7 +634,8 @@ pub(crate) fn occurrence_started_sql(journey: &str, now: &str, today: &str) -> S
 
 /// SQL: whether occurrence `{journey}` is untouched by its owner: every
 /// train leg is still unmatched or was committed by the sweep (`auto`), no
-/// leg's train has a ticket, and the plan isn't one the owner chose.
+/// leg's train has a ticket, nor had one before it was withdrawn, the plan isn't one the owner chose, and they
+/// added, edited and deleted no leg.
 fn occurrence_untouched_sql(journey: &str) -> String {
     format!(
         "(NOT EXISTS (SELECT 1 FROM journey_legs ut_l \
@@ -644,8 +645,10 @@ fn occurrence_untouched_sql(journey: &str) -> String {
                           JOIN tracked_train_tickets ut_k \
                             ON ut_k.tracked_train_id = ut_t.train_subscription_id \
                           WHERE ut_t.journey_id = {journey}.id) \
-          AND NOT {})",
-        crate::data::journey_revisions::owner_planned_sql(&format!("{journey}.id"))
+          AND NOT {} AND NOT {} AND NOT ({}))",
+        crate::data::journey_revisions::owner_planned_sql(&format!("{journey}.id")),
+        crate::data::regular_plan::owner_edited_sql(journey),
+        crate::data::regular_plan::has_loose_tickets_sql(journey)
     )
 }
 

@@ -3730,7 +3730,7 @@
                 "type": "null"
               }
             ],
-            "description": "`null` while `pending` or `no_service`."
+            "description": "`null` while `pending` or `no_service`, and while `committed` when no\noption goes with the legs the owner added or deleted."
           },
           "status": {
             "$ref": "#/components/schemas/RegularPlanStatus",

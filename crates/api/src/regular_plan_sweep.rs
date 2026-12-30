@@ -9,7 +9,9 @@
 //! target and that
 //!
 //! - hasn't started, has never had a break and has only its booked plan
-//!   (`journey_revisions::still_planning`'s rule);
+//!   (`journey_revisions::still_planning`'s rule), and its target is still to
+//!   come. Any other day is only looked at when a train the sweep committed is
+//!   withdrawn (6), and never once its owner replaced one of those trains;
 //! - has no train its owner picked (a `manual` train leg), and wasn't moved
 //!   or replaced by them, to a way with a train or without: the owner's
 //!   choice (`regular_plan::owner_picked_sql`) is never replaced, nor
@@ -18,6 +20,11 @@
 //!   (`regular_plan_marker`), or the morning check (the first tick after
 //!   `REGULAR_PLAN_SWEEP_MORNING_CHECK_HOUR`, 05:00, London time on the
 //!   service date, when it was planned before then).
+//!
+//! The legs the owner added to the day stay where they are, and those they
+//! deleted stay out (`regular_plan::OwnerEdits`): only the itineraries that go
+//! with what is left count (`PlanOption::fit`), and in auto mode those whose
+//! trains the added legs reach come first.
 //!
 //! For each it
 //!
@@ -41,8 +48,12 @@
 //!    or a CIF change caught by the morning check or a new publish); a
 //!    train late or cancelled in live data is a break's concern (phase 4),
 //!    never this sweep's;
-//! 5. with no itinerary on a published day, stores `no_service` (the
-//!    notifier's "needs attention" push reads it).
+//! 5. with no itinerary on a published day, or none that goes with the
+//!    owner's edits, stores `no_service` (the notifier's "needs attention" push
+//!    reads it);
+//! 6. takes a train that no longer runs off a leg the sweep committed when
+//!    there is nothing to put in its place ([`give_up`]), so that the push has a
+//!    leg to be about.
 //!
 //! The api never pushes. Off unless `REGULAR_PLAN_SWEEP_ENABLED` (the
 //! chart's `api.regularJourneys.planSweep.enabled`, default false).
@@ -53,10 +64,13 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use sqlx::types::Json;
 
 use crate::app::App;
+use crate::data::journey_breaks;
 use crate::data::journey_replace::{self, Freeze, RegularWrite, Replaced, Replacement};
-use crate::data::journey_revisions::{Reason, RevisionMeta};
+use crate::data::journey_revisions::{self, Reason, RevisionMeta};
+use crate::data::journey_templates;
+use crate::data::journeys;
 use crate::data::regular_journeys::{self, PlanOptions, UsualItinerary};
-use crate::data::regular_plan::{self, PlanOption, StoredPlan};
+use crate::data::regular_plan::{self, LooseTickets, OwnerEdits, PlanOption, StoredPlan};
 use crate::data::trip_planning_itinerary::TimeBound;
 use crate::routes::trips::ReplanSlot;
 
@@ -202,18 +216,40 @@ struct Candidate {
     usual_itinerary: Option<Json<serde_json::Value>>,
     regular_plan_status: Option<String>,
     regular_planned_at: Option<DateTime<Utc>>,
+    /// It is no longer the sweep's to plan (a break, a later revision, a target
+    /// that has passed): only a withdrawn train is dealt with.
+    only_withdrawn: bool,
 }
+
+/// SQL: whether the journey `j` has had a break or a revision after the booked
+/// plan.
+const PLAN_CHANGED_SQL: &str = "\
+(EXISTS (SELECT 1 FROM journey_breaks b WHERE b.journey_id = j.id) \
+  OR EXISTS (SELECT 1 FROM journey_revisions r \
+              WHERE r.journey_id = j.id AND r.revision_no > 1))";
 
 /// The candidates: due occurrences of target templates dated today or
 /// tomorrow (London), oldest service date first. On a weekday with a
 /// different time (R3, `data::day_overrides`) the target and usual
 /// itinerary are that day's; the stations and plan options are the
-/// template's. `$1` now, `$2` London's
+/// template's. The date is that of the day's own legs, so a day left with none
+/// is its owner's. `$1` now, `$2` London's
 /// today, `$3` the schedule marker, `$4` the morning check hour, `$5` the
 /// limit.
 fn candidates_sql() -> String {
     let started = regular_journeys::occurrence_started_sql("j", "$1", "$2");
     let picked = regular_plan::owner_picked_sql("j.id");
+    let added = regular_plan::owner_added_sql("j", "l.id");
+    let withdrawn = regular_plan::withdrawn_leg_sql("j", "w");
+    let kept = regular_plan::sweep_trains_kept_sql("j");
+    let settled = format!(
+        "({PLAN_CHANGED_SQL} \
+          OR (COALESCE(j.regular_plan_status, 'pending') <> 'pending' \
+              AND (d.service_date \
+                   + COALESCE(o.target_day_offset, jt.target_day_offset)::int \
+                   + COALESCE(o.target_time, jt.target_time)) AT TIME ZONE 'Europe/London' \
+                  <= $1))"
+    );
     format!(
         "SELECT j.id AS journey_id, j.user_id, d.service_date, jt.default_match_mode, \
                 jt.origin_crs, jt.destination_crs, \
@@ -223,19 +259,24 @@ fn candidates_sql() -> String {
                 jt.plan_options, \
                 CASE WHEN o.template_id IS NOT NULL THEN o.usual_itinerary \
                      ELSE jt.usual_itinerary END AS usual_itinerary, \
-                j.regular_plan_status, j.regular_planned_at \
+                j.regular_plan_status, j.regular_planned_at, \
+                {settled} AS only_withdrawn \
          FROM journey_templates jt \
          JOIN journeys j ON j.source_template_id = jt.id AND j.user_id = jt.user_id \
          CROSS JOIN LATERAL (SELECT MIN(l.service_date) AS service_date \
-                             FROM journey_legs l WHERE l.journey_id = j.id) d \
+                             FROM journey_legs l WHERE l.journey_id = j.id \
+                               AND NOT {added}) d \
          LEFT JOIN journey_template_day_overrides o \
                 ON o.template_id = jt.id \
                AND o.weekday = EXTRACT(ISODOW FROM d.service_date)::smallint \
          WHERE jt.target_kind IS NOT NULL \
            AND d.service_date BETWEEN $2 AND $2 + 1 \
-           AND NOT EXISTS (SELECT 1 FROM journey_breaks b WHERE b.journey_id = j.id) \
-           AND NOT EXISTS (SELECT 1 FROM journey_revisions r \
-                           WHERE r.journey_id = j.id AND r.revision_no > 1) \
+           AND (NOT {settled} \
+                OR (j.regular_plan_status = 'committed' AND {kept} \
+                    AND EXISTS (SELECT 1 FROM journey_legs w \
+                                 WHERE w.journey_id = j.id AND {withdrawn}) \
+                    AND EXISTS (SELECT 1 FROM schedule_destination_departures p \
+                                 WHERE p.service_date = d.service_date))) \
            AND NOT {picked} \
            AND NOT {started} \
            AND (j.regular_plan_status IS NULL \
@@ -345,11 +386,17 @@ async fn mark_pending(
     Ok(Outcome::Pending)
 }
 
-/// Writes a plan that commits nothing, if the occurrence's plan is still
-/// the one read (`regular_planned_at`). `Skipped` when it isn't.
+/// Writes a plan that commits nothing, if the occurrence's plan and the
+/// owner's edits are still those read (`regular_planned_at`, `edits`).
+/// `Skipped` when they aren't.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what is written and what it is written over, each its own"
+)]
 async fn store(
     app: &App,
     candidate: &Candidate,
+    edits: &OwnerEdits,
     plan: &StoredPlan,
     status: &str,
     marker: &str,
@@ -357,11 +404,16 @@ async fn store(
     outcome: Outcome,
 ) -> anyhow::Result<Outcome> {
     let mut tx = lock_journey(app, candidate.journey_id).await?;
+    if regular_plan::read_edits(&mut *tx, candidate.journey_id).await? != *edits {
+        tx.rollback().await?;
+        return Ok(Outcome::Skipped);
+    }
     let written = sqlx::query(&format!(
-        "UPDATE journeys SET regular_plan = $2, regular_plan_status = $3, \
+        "UPDATE journeys SET regular_plan = {}, regular_plan_status = $3, \
                 regular_plan_marker = $4, regular_planned_at = $5 \
          WHERE id = $1 AND regular_planned_at IS NOT DISTINCT FROM $6 \
            AND NOT {}",
+        regular_plan::PLAN_WITH_EDITS_SQL,
         regular_plan::owner_picked_sql("$1")
     ))
     .bind(candidate.journey_id)
@@ -380,6 +432,199 @@ async fn store(
     })
 }
 
+/// Stores a new `plan` for a committed day whose legs stay as they are.
+async fn keep(
+    app: &App,
+    candidate: &Candidate,
+    edits: &OwnerEdits,
+    plan: StoredPlan,
+    marker: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Outcome> {
+    let (stored, ..) = regular_plan::read_stored(&app.database, candidate.journey_id).await?;
+    let kept = StoredPlan {
+        sweep_leg_ids: stored.map(|s| s.sweep_leg_ids).unwrap_or_default(),
+        ..plan
+    };
+    store(
+        app,
+        candidate,
+        edits,
+        &kept,
+        "committed",
+        marker,
+        now,
+        Outcome::Kept,
+    )
+    .await
+}
+
+/// A train of the day's that no longer runs, for [`give_up`].
+#[derive(Debug, sqlx::FromRow)]
+struct WithdrawnLeg {
+    id: i64,
+    train_subscription_id: i64,
+    trains_id: i64,
+    departure: Option<DateTime<Utc>>,
+}
+
+/// Takes the train off each leg whose train no longer runs, for the leg to be
+/// matched again around the time it left: the notifier's "needs attention" push
+/// is about a leg with no train. An open break was about a plan that is gone,
+/// so it ends, unless it is about a cancelled train still on its leg. All the
+/// day's tickets left without a train, `None` when every train runs. The caller holds the account and the journey; the
+/// trains come before the legs.
+async fn unmatch_withdrawn(
+    tx: &mut sqlx::PgConnection,
+    candidate: &Candidate,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<Vec<LooseTickets>>> {
+    let journey_id = candidate.journey_id;
+    let withdrawn: Vec<WithdrawnLeg> = sqlx::query_as(&format!(
+        "SELECT l.id, l.train_subscription_id, ts.trains_id, \
+                COALESCE(l.booked_departure, ts.pin_scheduled_departure) AS departure \
+         FROM journeys j JOIN journey_legs l ON l.journey_id = j.id \
+         JOIN train_subscriptions ts ON ts.id = l.train_subscription_id \
+         WHERE j.id = $1 AND {} ORDER BY ts.trains_id",
+        regular_plan::withdrawn_leg_sql("j", "l")
+    ))
+    .bind(journey_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if withdrawn.is_empty() {
+        return Ok(None);
+    }
+    // With those still waiting from a train withdrawn before.
+    let (_, mut loose) = regular_plan::loose_tickets_of(&mut *tx, journey_id, &[]).await?;
+    journey_revisions::ensure_booked(&mut *tx, journey_id).await?;
+    let planning = journey_revisions::still_planning(&mut *tx, journey_id, now).await?;
+    for leg in &withdrawn {
+        ds_runtime::pg::lock_user_train_subscription(&mut *tx, &candidate.user_id, leg.trains_id)
+            .await?;
+    }
+    for leg in &withdrawn {
+        let (after, before, arrive_before) = match leg.departure {
+            Some(departure) => {
+                let departs = common::zone::london_local(departure).time();
+                let (after, before) = journey_templates::window_around_departure(departs);
+                (Some(after), Some(before), None)
+            }
+            None if candidate.target_kind == "arrive_by" => {
+                (None, None, Some(candidate.target_time))
+            }
+            None => (Some(candidate.target_time), None, None),
+        };
+        sqlx::query(
+            "UPDATE journey_legs l \
+             SET match_mode = 'unmatched', train_subscription_id = NULL, \
+                 origin_crs = COALESCE(l.origin_crs, ts.pin_origin_crs), \
+                 destination_crs = COALESCE(l.destination_crs, ts.pin_destination_crs), \
+                 booked_departure = NULL, booked_arrival = NULL, \
+                 depart_after = $2, depart_before = $3, arrive_after = NULL, \
+                 arrive_before = $4, window_searched = TRUE \
+             FROM train_subscriptions ts \
+             WHERE l.id = $1 AND ts.id = l.train_subscription_id",
+        )
+        .bind(leg.id)
+        .bind(after)
+        .bind(before)
+        .bind(arrive_before)
+        .execute(&mut *tx)
+        .await?;
+        let tickets =
+            LooseTickets::of_leg(&mut *tx, journey_id, leg.id, leg.train_subscription_id).await?;
+        journeys::release_leg_subscription(
+            &mut *tx,
+            &candidate.user_id,
+            leg.train_subscription_id,
+            None,
+            true,
+        )
+        .await?;
+        loose.extend(tickets);
+    }
+    // After a break the booked plan stays as it was; the change isn't the
+    // owner's, for a revision to say so.
+    if planning {
+        journey_revisions::record_plan_change(&mut *tx, journey_id, now).await?;
+    }
+    let open: Option<i64> = sqlx::query_scalar(
+        "SELECT b.id FROM journey_breaks b WHERE b.journey_id = $1 AND b.status = 'open' \
+            AND NOT (b.cause = 'cancelled' AND EXISTS ( \
+                SELECT 1 FROM journey_legs l \
+                 WHERE l.id = b.trigger_leg_id AND l.train_subscription_id IS NOT NULL))",
+    )
+    .bind(journey_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(open) = open {
+        journey_breaks::resolve(&mut *tx, open, "recovered", None, None).await?;
+    }
+    Ok(Some(loose))
+}
+
+/// There is no way to plan the day: `no_service`, and a train that no longer
+/// runs comes off it ([`unmatch_withdrawn`]).
+async fn give_up(
+    app: &App,
+    candidate: &Candidate,
+    edits: &OwnerEdits,
+    marker: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Outcome> {
+    let journey_id = candidate.journey_id;
+    let mut tx = app.database.begin().await?;
+    // Before the journey, as account deletion takes them.
+    let mut as_read = crate::data::account::hold_account(&mut tx, &candidate.user_id).await?;
+    if as_read {
+        sqlx::query("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
+            .bind(journey_id)
+            .execute(&mut *tx)
+            .await?;
+        as_read = sqlx::query_scalar(&format!(
+            "SELECT j.regular_planned_at IS NOT DISTINCT FROM $4 \
+                AND NOT {} AND NOT {} \
+                AND CASE WHEN $5 THEN {} ELSE NOT {PLAN_CHANGED_SQL} END \
+             FROM journeys j WHERE j.id = $3",
+            regular_plan::owner_picked_sql("j.id"),
+            regular_journeys::occurrence_started_sql("j", "$1", "$2"),
+            regular_plan::sweep_trains_kept_sql("j"),
+        ))
+        .bind(now)
+        .bind(regular_journeys::london_date(now))
+        .bind(journey_id)
+        .bind(candidate.regular_planned_at)
+        .bind(candidate.only_withdrawn)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+    }
+    if !as_read || regular_plan::read_edits(&mut *tx, journey_id).await? != *edits {
+        tx.rollback().await?;
+        return Ok(Outcome::Skipped);
+    }
+
+    let loose_tickets = unmatch_withdrawn(&mut tx, candidate, now).await?;
+    if candidate.only_withdrawn && loose_tickets.is_none() {
+        tx.rollback().await?;
+        return Ok(Outcome::Skipped);
+    }
+    regular_plan::write(
+        &mut tx,
+        journey_id,
+        &StoredPlan {
+            loose_tickets,
+            ..StoredPlan::default()
+        },
+        "no_service",
+        Some(marker),
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Outcome::NoService)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "linear: the steps of the module doc, in order"
@@ -391,6 +636,29 @@ async fn plan_occurrence(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Outcome> {
     let date = candidate.service_date;
+    let published =
+        crate::data::queries::schedule_destination_departures_published_for(&app.database, date)
+            .await?
+            && regular_plan::calls_published(&app.database, date).await?;
+    if !published {
+        return mark_pending(app, candidate, marker, now).await;
+    }
+    let edits = regular_plan::read_edits(&app.database, candidate.journey_id).await?;
+    if candidate.only_withdrawn {
+        return give_up(app, candidate, &edits, marker, now).await;
+    }
+    // Whether the trains the sweep committed all still run: `None` with none.
+    let running = if candidate.regular_plan_status.as_deref() == Some("committed") {
+        match regular_plan::committed_trains(&app.database, candidate.journey_id).await? {
+            Some(trains) if !trains.is_empty() => {
+                Some(regular_plan::trains_run(&app.database, &trains).await?)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let withdrawn = running == Some(false);
     let Some(target_at) = target_instant(date, candidate.target_time, candidate.target_day_offset)
     else {
         return mark_pending(app, candidate, marker, now).await;
@@ -398,11 +666,6 @@ async fn plan_occurrence(
     // A target already behind us: nothing to plan for (an arrive-by can
     // still be planned until then).
     if target_at <= now {
-        return mark_pending(app, candidate, marker, now).await;
-    }
-    if !crate::data::queries::schedule_destination_departures_published_for(&app.database, date)
-        .await?
-    {
         return mark_pending(app, candidate, marker, now).await;
     }
     let options: PlanOptions =
@@ -445,37 +708,64 @@ async fn plan_occurrence(
         return mark_pending(app, candidate, marker, now).await;
     };
     let planned = crate::routes::regular_plan::plan_options(app, &itineraries, date, now).await;
+    let nothing_to_decide = planned.is_empty() && !itineraries.is_empty();
+    // Chosen as the day's whole way, then without what the owner deleted.
+    let auto = candidate.default_match_mode == "auto";
+    let day = regular_plan::read_day(&app.database, candidate.journey_id).await?;
+    let mut options: Vec<(PlanOption, PlanOption)> = planned
+        .into_iter()
+        .filter_map(|option| {
+            let fitted = option.fit(&edits, &day)?;
+            Some((option, fitted))
+        })
+        .collect();
+    if auto
+        && !edits.added.is_empty()
+        && options
+            .iter()
+            .any(|(_, fitted)| fitted.connects(&day, &edits.added))
+    {
+        options.retain(|(_, fitted)| fitted.connects(&day, &edits.added));
+    }
+    let (options, fitted): (Vec<PlanOption>, Vec<PlanOption>) = options.into_iter().unzip();
     let Some((choice, reason, alternatives)) =
-        regular_plan::choose(usual.as_ref(), &candidate.target_kind, date, &planned)
+        regular_plan::choose(usual.as_ref(), &candidate.target_kind, date, &options)
     else {
-        if !itineraries.is_empty() {
+        if nothing_to_decide && !withdrawn {
             // Every way there leaves too soon, or is cancelled today:
             // nothing to decide (a cancellation is a break's concern).
             return mark_pending(app, candidate, marker, now).await;
         }
-        return store(
-            app,
-            candidate,
-            &StoredPlan::default(),
-            "no_service",
-            marker,
-            now,
-            Outcome::NoService,
-        )
-        .await;
+        let edited = edits != OwnerEdits::default();
+        let theirs = edited
+            && !day
+                .iter()
+                .any(|leg| leg.train && !edits.added.contains(&leg.id));
+        // The trains there still run, or there is no train left to plan.
+        return if running == Some(true) || (theirs && running.is_none()) {
+            if candidate.regular_plan_status.as_deref() == Some("committed") {
+                keep(app, candidate, &edits, StoredPlan::default(), marker, now).await
+            } else {
+                mark_pending(app, candidate, marker, now).await
+            }
+        } else {
+            give_up(app, candidate, &edits, marker, now).await
+        };
     };
-    let pick = |index: usize| -> PlanOption { planned[index].clone() };
+    let pick = |index: usize| -> PlanOption { fitted[index].clone() };
     let plan = StoredPlan {
         reason: Some(reason),
         choice: Some(pick(choice)),
         alternatives: alternatives.into_iter().map(pick).collect(),
         sweep_leg_ids: Vec::new(),
         accepted_index: None,
+        loose_tickets: None,
     };
-    if candidate.default_match_mode != "auto" {
+    if !auto {
         return store(
             app,
             candidate,
+            &edits,
             &plan,
             "suggested",
             marker,
@@ -487,27 +777,8 @@ async fn plan_occurrence(
 
     // Auto mode. Already committed by the sweep, and every train still
     // runs: keep the legs, refresh the plan.
-    if candidate.regular_plan_status.as_deref() == Some("committed")
-        && let Some(trains) =
-            regular_plan::committed_trains(&app.database, candidate.journey_id).await?
-        && !trains.is_empty()
-        && regular_plan::trains_run(&app.database, &trains).await?
-    {
-        let (stored, ..) = regular_plan::read_stored(&app.database, candidate.journey_id).await?;
-        let kept = StoredPlan {
-            sweep_leg_ids: stored.map(|s| s.sweep_leg_ids).unwrap_or_default(),
-            ..plan
-        };
-        return store(
-            app,
-            candidate,
-            &kept,
-            "committed",
-            marker,
-            now,
-            Outcome::Kept,
-        )
-        .await;
+    if running == Some(true) {
+        return keep(app, candidate, &edits, plan, marker, now).await;
     }
     let chosen = plan.choice.clone().unwrap_or_else(|| pick(choice));
     let mut trains = std::collections::HashMap::new();
@@ -550,6 +821,7 @@ async fn plan_occurrence(
                 status: "committed",
                 marker: Some(marker),
                 read_planned_at: candidate.regular_planned_at,
+                read_edits: &edits,
                 sweep: true,
             }),
             moved: None,
