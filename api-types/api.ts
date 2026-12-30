@@ -3133,6 +3133,14 @@ tflStatus?: Array<LineStatus>,
  */
 upcoming?: Array<UpcomingDisruption>, 
 /**
+ * The published timetable has no trains for the line today. Absent
+ * when it has some, and when that isn't known: no timetable for the
+ * day, one that couldn't be read, or a live train. Not part of
+ * `lineStatuses`, which can still have a disruption. Absent from the
+ * history routes.
+ */
+noTrains?: NoTrains, 
+/**
  * The credits the line's data needs ([`line_attribution`]), plus
  * `TfL`'s with a `tflStatus` overlay.
  */
@@ -3155,7 +3163,13 @@ counts: { [key in string]: { [key in string]: number } }, trains: Array<LineTime
 /**
  * Pass back as `after` for the next page; `null` on the last.
  */
-nextCursor: string | null, };
+nextCursor: string | null, 
+/**
+ * The published timetable has no trains for the line on `date`,
+ * whatever the filters. Absent when it has some or that isn't known,
+ * and on a page with trains.
+ */
+noTrains?: NoTrains, };
 
 export type LineTimetableTrain = { 
 /**
@@ -3471,6 +3485,23 @@ export type NoResultReason = { constraint: NoResultConstraint, values: Array<str
  * crossing London needs the Tube). Absent otherwise.
  */
 linkOperators?: Array<string>, };
+
+/**
+ * A day on which the published timetable has no trains for a line.
+ */
+export type NoTrains = { 
+/**
+ * The day, `YYYY-MM-DD` in London.
+ */
+date: string, 
+/**
+ * The next day with trains. Absent when it isn't known.
+ */
+nextDate?: string, 
+/**
+ * Buses run along at least part of the line that day.
+ */
+buses: boolean, };
 
 /**
  * `GET`/`PUT /public/preferences/notifications`: the user's push

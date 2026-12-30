@@ -50,6 +50,7 @@ pub mod leg_validation;
 pub mod leg_visit;
 pub mod line_train_summaries;
 pub mod live_stops;
+pub mod no_trains;
 pub mod notification_settings;
 pub mod notifications;
 pub mod operator_groups;

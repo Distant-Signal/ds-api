@@ -48,6 +48,9 @@ pub struct AppState {
     /// "Log out everywhere" (`crate::auth::logout_everywhere`). `Default`
     /// is off.
     pub logout_everywhere: crate::auth::logout_everywhere::LogoutEverywhere,
+    /// The lines with no trains today, read at most once a minute
+    /// (`crate::data::no_trains`).
+    pub no_trains: Arc<crate::data::no_trains::NoTrainsCache>,
 }
 
 /// Dead-client detection (`client_connection_check_interval` and TCP
@@ -375,6 +378,7 @@ impl AppState {
             tfl_arrivals,
             personal_tokens,
             logout_everywhere,
+            no_trains: Arc::default(),
         }))
     }
 }
