@@ -32,7 +32,7 @@
 use std::sync::LazyLock;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{NaiveDate, Utc};
 use common::TrackPinRequest;
@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Router};
 use crate::auth::{AuthenticatedUser, OptionalAuthenticatedUser};
+use crate::data::public_id::JourneyRef;
 use crate::data::{eta_blend, schedule_matching, train_tracking};
 use crate::routes::journey_ref::TrackingId;
 use crate::usage_events::FeatureEvent;
@@ -393,6 +394,44 @@ async fn get_by_tracking_id(
     }
 }
 
+/// The query of `DELETE /Train/{trackingId}`.
+#[derive(Debug, Deserialize)]
+struct StopTrackingQuery {
+    /// Comma-separated journey ids: which of the train's own journeys the
+    /// caller means.
+    journeys: Option<String>,
+}
+
+/// Far more one-leg journeys than one train has.
+const MAX_NAMED_JOURNEYS: usize = 20;
+
+/// The internal ids of a `journeys` list. One that names no journey matches
+/// none, as in a path.
+async fn named_journeys(app: &App, ids: &str) -> Result<Vec<i64>, (StatusCode, String)> {
+    let refs = ids
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .map(JourneyRef::parse)
+        .collect::<Option<Vec<_>>>()
+        .filter(|refs| refs.len() <= MAX_NAMED_JOURNEYS)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("journeys must be at most {MAX_NAMED_JOURNEYS} journey ids"),
+            )
+        })?;
+    let mut named = Vec::with_capacity(refs.len());
+    for reference in refs {
+        named.push(
+            reference
+                .resolve(&app.database)
+                .await
+                .map_err(|err| internal_error("resolve journeys")(err.into()))?,
+        );
+    }
+    Ok(named)
+}
+
 /// `DELETE /Train/{trackingId}` -- mirrors `lines.rs`'s `delete_line`
 /// (same `AuthenticatedUser` + 404-for-unknown-or-not-yours shape, same
 /// `204 No Content` on success), on the same path shape `GET
@@ -400,16 +439,26 @@ async fn get_by_tracking_id(
 ///
 /// "Stop tracking" (DS-124): deletes the train's own one-leg journeys,
 /// and with them the train unless a multi-leg journey still uses it
-/// (`journeys::stop_tracking_train`, whose `WHERE ... AND user_id = $2`
-/// is the ownership check).
+/// (`journeys::stop_tracking_train_in`, whose `WHERE ... AND user_id = $2`
+/// is the ownership check). With `journeys`, only those of its journeys.
 async fn delete_tracked_train(
     State(app): State<App>,
     user: AuthenticatedUser,
     TrackingId(tracking_id): TrackingId,
+    Query(query): Query<StopTrackingQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let deleted = crate::data::journeys::stop_tracking_train(&app.database, tracking_id, &user.id)
-        .await
-        .map_err(internal_error("delete tracked train"))?;
+    let named = match query.journeys {
+        Some(ids) => Some(named_journeys(&app, &ids).await?),
+        None => None,
+    };
+    let deleted = crate::data::journeys::stop_tracking_train_in(
+        &app.database,
+        tracking_id,
+        &user.id,
+        named.as_deref(),
+    )
+    .await
+    .map_err(internal_error("delete tracked train"))?;
     if !deleted {
         return Err((
             StatusCode::NOT_FOUND,
@@ -3156,6 +3205,81 @@ mod db_tests {
             .await
             .expect("cleanup fixture trains row orphaned by the delete route itself");
         cleanup_user(&pool, "TEST-DELETE-REAL-OWNER").await;
+    }
+
+    /// DS-1323: `journeys` limits which of the train's journeys go.
+    #[tokio::test]
+    #[ignore = "requires a live database; see the plan's Global Constraints for the \
+                DATABASE_URL incantation, then run with `cargo test -p api \
+                delete_tracked_train -- --ignored --test-threads=1`"]
+    async fn delete_tracked_train_takes_the_journeys_it_means() {
+        let pool = connect().await;
+        let _trains = crate::test_support::fixture_trains_cleanup(&pool).await;
+        let user_id = "TEST-DELETE-NAMED-JOURNEYS";
+        let token = seed_session(&pool, user_id).await;
+        let tracking_id = seed_tracked_train(
+            &pool,
+            user_id,
+            Some("D1323A"),
+            "2026-08-29".parse().unwrap(),
+        )
+        .await;
+        let (journey_id, public_id): (i64, String) =
+            sqlx::query_as("INSERT INTO journeys (user_id) VALUES ($1) RETURNING id, public_id")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("seed fixture journey");
+        sqlx::query(
+            "INSERT INTO journey_legs \
+                (journey_id, leg_order, service_date, train_subscription_id, match_mode) \
+             VALUES ($1, 1, '2026-08-29', $2, 'manual')",
+        )
+        .bind(journey_id)
+        .bind(tracking_id)
+        .execute(&pool)
+        .await
+        .expect("seed fixture leg");
+        let journey_left = || async {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM journeys WHERE id = $1)")
+                .bind(journey_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read journey")
+        };
+        let other = format!("j_{}", "0".repeat(32));
+        let too_many = vec![other.as_str(); super::MAX_NAMED_JOURNEYS + 1].join(",");
+        for (journeys, status, left) in [
+            ("t_x", StatusCode::BAD_REQUEST, true),
+            (too_many.as_str(), StatusCode::BAD_REQUEST, true),
+            ("", StatusCode::NO_CONTENT, true),
+            (other.as_str(), StatusCode::NO_CONTENT, true),
+            (
+                &format!("{other},{public_id}"),
+                StatusCode::NO_CONTENT,
+                false,
+            ),
+        ] {
+            let request = Request::builder()
+                .method("DELETE")
+                .uri(format!("/Train/{tracking_id}?journeys={journeys}"))
+                .header(header::COOKIE, format!("distant_signal_session={token}"))
+                .body(Body::empty())
+                .expect("build request");
+            let response = test_router(test_app(pool.clone()))
+                .oneshot(request)
+                .await
+                .expect("oneshot request");
+            assert_eq!(response.status(), status, "journeys={journeys}");
+            assert_eq!(journey_left().await, left, "journeys={journeys}");
+        }
+
+        // Out of `cleanup_user`'s reach once the subscription has gone.
+        sqlx::query("DELETE FROM trains WHERE train_uid = 'D1323A'")
+            .execute(&pool)
+            .await
+            .expect("cleanup fixture trains row");
+        cleanup_user(&pool, user_id).await;
     }
 
     /// DS-93, DS-124: stopping tracking a train a multi-leg journey's leg
