@@ -493,6 +493,7 @@ async fn callback(
         &auth::hash_session_token(&session_token),
         &user.id,
         app.config.session_ttl_days,
+        auth_time,
     )
     .await;
     match insert_result {
@@ -734,6 +735,7 @@ async fn revoke_other_sessions(
         &user.id,
         users::SessionLifetime::from_config(&app.config),
         user.login_at,
+        user.authenticated_at,
         users::RevokeOthersOptions {
             calendar_feed: body.revoke_calendar_feed,
             personal_tokens: body.revoke_personal_tokens,
@@ -1595,11 +1597,23 @@ mod login_db_tests {
         ] {
             session(&pool, "ada").await;
             let back = start(&pool, query, auth_time).await.come_back().await;
-            assert_eq!(
-                let_in(&pool, &back).await,
-                expected,
-                "{query} {auth_time:?}"
-            );
+            let let_in = let_in(&pool, &back).await;
+            assert_eq!(let_in, expected, "{query} {auth_time:?}");
+            if let_in {
+                let kept: Option<chrono::DateTime<chrono::Utc>> =
+                    sqlx::query_scalar("SELECT authenticated_at FROM sessions")
+                        .fetch_one(&pool)
+                        .await
+                        .expect("the new session");
+                let kept = kept.map(|at| at.timestamp());
+                if auth_time > Some(now) {
+                    // One a little ahead of our clock is kept as now.
+                    let now = chrono::Utc::now().timestamp();
+                    assert!(kept.is_some_and(|kept| kept <= now), "{query}");
+                } else {
+                    assert_eq!(kept, auth_time, "{query}");
+                }
+            }
         }
     }
 
