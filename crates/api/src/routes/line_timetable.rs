@@ -21,6 +21,7 @@ use super::line_trains_summary::{
 };
 use crate::app::App;
 use crate::data::line_train_summaries::{self as lts, ShipRule, TimetableFilter};
+use crate::render::NoTrainsJson;
 
 /// Trains per page by default.
 pub(crate) const DEFAULT_LIMIT: usize = 50;
@@ -121,6 +122,12 @@ pub(crate) struct TimetableJson {
     trains: Vec<TimetableTrainJson>,
     /// Pass back as `after` for the next page; `null` on the last.
     next_cursor: Option<String>,
+    /// The published timetable has no trains for the line on `date`,
+    /// whatever the filters. Absent when it has some or that isn't known,
+    /// and on a page with trains.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    no_trains: Option<NoTrainsJson>,
 }
 
 /// Validated timetable parameters.
@@ -230,6 +237,11 @@ pub(crate) async fn build(
             .or_default() += n;
     }
     let has_scope = page.has_scope;
+    let no_trains = if page.entries.is_empty() {
+        crate::data::no_trains::on_date(app, id, service_date).await
+    } else {
+        None
+    };
     let TimetableParams { scopes, filter } = params;
     let body = TimetableJson {
         line_id: id.to_string(),
@@ -252,6 +264,7 @@ pub(crate) async fn build(
             })
             .collect(),
         next_cursor: page.next.as_ref().map(format_cursor),
+        no_trains: no_trains.map(Into::into),
     };
     Ok(Some(super::lines::with_scope_applied(
         axum::Json(body),

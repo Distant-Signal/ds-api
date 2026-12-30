@@ -3,6 +3,39 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: a line with no trains today (DS-1299)
+
+A line's status has `noTrains` when the published timetable has no trains for it
+today: a once-a-week service, a closed Sunday, engineering work. Additive. It is on
+`GET /Line/Mode/{mode}/Status`, `GET /Line/{ids}/Status` and
+`GET /StopPoint/{crs}/Disruption`:
+`{"date": "2027-01-06", "nextDate": "2027-01-09", "buses": false}`.
+
+- `lineStatuses` is as before: "Good Service" when nothing is reported, else the
+  disruption. Say that there are no trains instead of "Good Service", and beside a
+  disruption.
+- `nextDate` is the next day with trains, up to two weeks ahead. It is absent when we
+  don't know it, and for the first moments after a new timetable.
+- `buses`: buses run along at least part of the line.
+- **Absent doesn't mean that trains run.** It is absent when the line has trains, when
+  there is no timetable for the day or it couldn't be read, when no line at all has
+  services that day (as 25 December can be), when live reports have seen a train, for
+  the first moments after the api starts, and after midnight until the evening's last
+  trains are off the line (until noon when we don't know them). It is absent all day
+  when one of last night's trains calls after midnight, and when more than half of the
+  lines look empty outside Christmas. TfL's own lines and custom lines never have it.
+- A day counts as one without trains when none is the line's own and no other train
+  or ferry calls at two of its stations.
+- It is about the line, not its stations: another line's trains may call at them. Don't
+  say that a station has no trains because none of its lines has any.
+
+`GET /StopPoint/{crs}/Disruption?allLines=true` also has the station's lines with
+nothing reported, with their "Good Service" status, so that a client can show which of
+them have no trains. Without it the answer is as before.
+
+`GET /public/lines/{id}/timetable` has the same field for its `date`, whatever the
+filters, on a page without trains. `nextDate` is only there for today.
+
 ## 2026-12-29: past incidents on a saved line (DS-1257)
 
 Additive, on `GET /public/incidents`. `line` also takes the id of a line the caller
@@ -1470,7 +1503,6 @@ unchanged.
 
 DS-MCP: no change needed. A client that lists departures can show a `mode`
 row as a bus or ferry.
-
 
 ## 2026-11-29: `API_REJECT_NUMERIC_IDS` refuses numeric ids in requests (stage 3 of the opaque ids, off by default)
 
@@ -4154,7 +4186,6 @@ ticket is a few optional details on a leg. distant-signal's
 
 DS-MCP: can add a reliability tool on `GET /Journeys/reliability`
 (`journeys:read`); nothing it calls was removed.
-
 
 ## 2026-11-06: Bank holidays
 

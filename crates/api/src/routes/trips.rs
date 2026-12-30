@@ -6595,6 +6595,7 @@ mod db_tests {
             tfl_arrivals: Arc::default(),
             personal_tokens: Arc::default(),
             logout_everywhere: crate::auth::logout_everywhere::LogoutEverywhere::default(),
+            no_trains: Arc::default(),
             schedule_crs_line_index: std::collections::HashMap::new(),
         })
     }

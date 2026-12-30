@@ -194,13 +194,22 @@ fn describe(generator: &mut Generator, path: &str) -> Option<(&'static str, Body
         "/v1/StopPoint/{crs}/Disruption" => (
             "Disruption affecting the lines that serve a station.",
             tfl_items("TfL-shaped Disruption objects"),
-            vec![param(
-                "crs",
-                "path",
-                true,
-                crs(),
-                "The station's three-letter code.",
-            )],
+            vec![
+                param(
+                    "crs",
+                    "path",
+                    true,
+                    crs(),
+                    "The station's three-letter code.",
+                ),
+                param(
+                    "allLines",
+                    "query",
+                    false,
+                    json!({ "type": "boolean", "default": false }),
+                    "Include the station's lines with nothing reported.",
+                ),
+            ],
         ),
         "/v1/Train/by-uid/{train_uid}/{date}" => (
             "A train by its timetable id and date, with its calls and live state.",

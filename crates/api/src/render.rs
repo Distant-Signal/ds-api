@@ -156,9 +156,42 @@ pub struct LineStatusReportJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub upcoming: Option<Vec<UpcomingDisruptionJson>>,
+    /// The published timetable has no trains for the line today. Absent
+    /// when it has some, and when that isn't known: no timetable for the
+    /// day, one that couldn't be read, or a live train. Not part of
+    /// `lineStatuses`, which can still have a disruption. Absent from the
+    /// history routes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub no_trains: Option<NoTrainsJson>,
     /// The credits the line's data needs ([`line_attribution`]), plus
     /// `TfL`'s with a `tflStatus` overlay.
     pub attribution: Vec<TransitAttribution>,
+}
+
+/// A day on which the published timetable has no trains for a line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "NoTrains")]
+pub struct NoTrainsJson {
+    /// The day, `YYYY-MM-DD` in London.
+    pub date: chrono::NaiveDate,
+    /// The next day with trains. Absent when it isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_date: Option<chrono::NaiveDate>,
+    /// Buses run along at least part of the line that day.
+    pub buses: bool,
+}
+
+impl From<crate::data::no_trains::NoTrains> for NoTrainsJson {
+    fn from(none: crate::data::no_trains::NoTrains) -> Self {
+        Self {
+            date: none.date,
+            next_date: none.next_date,
+            buses: none.buses,
+        }
+    }
 }
 
 /// One status of a [`LineStatusReportJson`].
@@ -282,6 +315,7 @@ pub fn to_tfl_shape(
             .collect(),
         tfl_status: None,
         upcoming: None,
+        no_trains: None,
         attribution: line_attribution(&report.id, AttributionScope::Status),
     }
 }

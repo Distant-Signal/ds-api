@@ -36,6 +36,13 @@ other method is answered `405`, and any path not listed below `404`.
   ISO 8601 instant with an offset (`2026-11-01T00:00:00Z`) for the rest.
 - `?detail=true` on the two status routes adds each status's
   `disruption`. No other query parameter is read.
+- `noTrains` on a line's current status: its published timetable has no
+  trains for it today, though `lineStatuses` may still say "Good Service".
+  `{"date": "2027-01-06", "nextDate": "2027-01-09", "buses": false}`:
+  `nextDate` is the next day with trains, when known, and `buses` whether
+  buses run along at least part of the line. Absent doesn't mean that trains
+  run: we may not have the timetable. It is about the line, not its
+  stations, where other lines' trains may call.
 
 The cache time is the `s-maxage` in `Cache-Control`; a cache may serve a
 stale copy while it refreshes for another 30 s (status) or 300 s

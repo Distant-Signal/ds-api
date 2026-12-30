@@ -5054,6 +5054,16 @@
               "pattern": "^[A-Za-z]{3}$",
               "type": "string"
             }
+          },
+          {
+            "description": "Include the station's lines with nothing reported.",
+            "in": "query",
+            "name": "allLines",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

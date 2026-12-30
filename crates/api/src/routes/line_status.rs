@@ -19,6 +19,8 @@
 //! and literal (`00:00:00Z`, what `curl` actually sends). No workaround
 //! needed — kept the brief's original code as-is.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Json, Router as AxumRouter};
@@ -29,8 +31,11 @@ use serde::{Deserialize, Serialize};
 use crate::app::{App, Router};
 use crate::auth::OptionalAuthenticatedUser;
 use crate::data::custom_lines;
+use crate::data::no_trains::{NoTrains, seen_live};
 use crate::data::queries;
-use crate::render::{HasAttribution, LineStatusReportJson, to_tfl_shape, with_stats_attribution};
+use crate::render::{
+    HasAttribution, LineStatusReportJson, NoTrainsJson, to_tfl_shape, with_stats_attribution,
+};
 
 pub fn router() -> Router {
     AxumRouter::new()
@@ -85,6 +90,16 @@ pub struct DetailQuery {
     pub detail: bool,
 }
 
+/// `GET /StopPoint/{crs}/Disruption`'s query.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopPointQuery {
+    /// Also the lines with nothing reported, with their "Good Service": some
+    /// of them may have no trains.
+    #[serde(default)]
+    pub all_lines: bool,
+}
+
 fn to_report(row: queries::LineStatusRow) -> LineStatusReport {
     LineStatusReport {
         id: row.id,
@@ -121,7 +136,20 @@ fn overlay_for(
         .map(|r| r.statuses.clone())
 }
 
-fn rows_to_json(rows: Vec<queries::LineStatusRow>, detail: bool) -> Vec<LineStatusReportJson> {
+/// `noTrains` for a report, unless the live figures have seen a train.
+fn no_trains_json(
+    report: &LineStatusReport,
+    today: &HashMap<String, NoTrains>,
+) -> Option<NoTrainsJson> {
+    let none = today.get(&report.id)?;
+    (!seen_live(&report.statuses)).then(|| (*none).into())
+}
+
+fn rows_to_json(
+    rows: Vec<queries::LineStatusRow>,
+    detail: bool,
+    no_trains: &HashMap<String, NoTrains>,
+) -> Vec<LineStatusReportJson> {
     rows.into_iter()
         .map(|row| {
             let computed_at = row.computed_at;
@@ -129,6 +157,7 @@ fn rows_to_json(rows: Vec<queries::LineStatusRow>, detail: bool) -> Vec<LineStat
             let report = to_report(row);
             let mut out = to_tfl_shape(&report, computed_at, detail);
             out.upcoming = Some(upcoming);
+            out.no_trains = no_trains_json(&report, no_trains);
             out
         })
         .collect()
@@ -231,7 +260,9 @@ pub(crate) async fn get_mode_status(
         .await
         .map_err(internal_error)?;
 
-    Ok(Json(rows_to_json(rows, query.detail)))
+    let no_trains =
+        crate::data::no_trains::today(&app, rows.iter().map(|row| row.id.as_str())).await;
+    Ok(Json(rows_to_json(rows, query.detail, &no_trains)))
 }
 
 /// Upper bound on how many comma-separated ids `GET /Line/{ids}/Status` may
@@ -314,6 +345,8 @@ pub(crate) async fn get_line_status(
             .map_err(internal_error)?
     };
 
+    let no_trains =
+        crate::data::no_trains::today(&app, rows.iter().map(|row| row.id.as_str())).await;
     Ok(Json(
         rows.into_iter()
             .map(|row| {
@@ -328,6 +361,7 @@ pub(crate) async fn get_line_status(
                     overlay.as_deref(),
                 );
                 out.upcoming = Some(upcoming);
+                out.no_trains = no_trains_json(&report, &no_trains);
                 out
             })
             .collect(),
@@ -356,6 +390,7 @@ pub(crate) async fn get_line_status(
 pub(crate) async fn get_stop_point_disruption(
     State(app): State<App>,
     Path(crs): Path<String>,
+    Query(query): Query<StopPointQuery>,
 ) -> Result<Json<Vec<LineStatusReportJson>>, (StatusCode, String)> {
     // The catalogue holds upper-case CRS codes; `/StopPoint/wat/Disruption`
     // must answer as `WAT` does, as the station routes do.
@@ -379,15 +414,19 @@ pub(crate) async fn get_stop_point_disruption(
         .await
         .map_err(internal_error)?;
 
+    let no_trains =
+        crate::data::no_trains::today(&app, rows.iter().map(|row| row.id.as_str())).await;
     let disruptions: Vec<LineStatusReportJson> = rows
         .into_iter()
         .filter_map(|row| {
             let computed_at = row.computed_at;
-            let statuses: Vec<LineStatus> = row
+            let (mut statuses, good): (Vec<LineStatus>, Vec<LineStatus>) = row
                 .statuses
                 .into_iter()
-                .filter(|s| s.severity != Severity::GoodService)
-                .collect();
+                .partition(|s| s.severity != Severity::GoodService);
+            if statuses.is_empty() && query.all_lines {
+                statuses = good;
+            }
             let report = LineStatusReport {
                 id: row.id,
                 name: row.name,
@@ -398,7 +437,9 @@ pub(crate) async fn get_stop_point_disruption(
             if report.statuses.is_empty() {
                 None
             } else {
-                Some(to_tfl_shape(&report, computed_at, true))
+                let mut out = to_tfl_shape(&report, computed_at, true);
+                out.no_trains = no_trains_json(&report, &no_trains);
+                Some(out)
             }
         })
         .collect();
@@ -1506,6 +1547,7 @@ mod tests {
         let json = v(rows_to_json(
             vec![with_note, row("tpe-south", vec![])],
             false,
+            &HashMap::new(),
         ));
         assert_eq!(
             json[0]["upcoming"],
@@ -2269,6 +2311,7 @@ mod db_tests {
             tfl_arrivals: std::sync::Arc::default(),
             personal_tokens: std::sync::Arc::default(),
             logout_everywhere: crate::auth::logout_everywhere::LogoutEverywhere::default(),
+            no_trains: std::sync::Arc::default(),
             schedule_crs_line_index: HashMap::new(),
         })
     }
