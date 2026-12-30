@@ -457,6 +457,13 @@ async fn server_main() -> anyhow::Result<()> {
         data::recently_deleted::ENABLED_ENV,
         data::recently_deleted::RETENTION_DAYS_ENV
     );
+    // JOURNEY_TRAIN_RECORDS_SINCE (default off); anything but a time fails
+    // startup. See `data::journey_train_records`.
+    tracing::info!(
+        since = ?data::journey_train_records::init_from_env()?,
+        "records of what a changed journey's trains did ({})",
+        data::journey_train_records::SINCE_ENV
+    );
 
     // Permissive ORIGIN, deliberately non-credentialed. The four
     // line-status endpoints and /public/health are intentionally public.

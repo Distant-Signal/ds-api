@@ -46,6 +46,7 @@ use crate::data::journey_breaks::{
 use crate::data::journey_feasibility::{self, JourneyTimings, LegTiming, TrainLegTiming};
 use crate::data::journey_replace::{self, Freeze, Replaced, Replacement};
 use crate::data::journey_revisions::{self, Reason, RevisionMeta};
+use crate::data::journey_train_records;
 use crate::data::{journeys, train_tracking};
 use crate::routes::journey_itinerary::RouteError;
 use crate::routes::journey_ref::{BreakId, JourneyId, LegId, LegParam, RevisionParam};
@@ -2531,7 +2532,8 @@ pub(crate) struct RevisionResponse {
 }
 
 /// `GET /Journeys/{id}/revisions`: every plan, newest first, each with its
-/// legs and their fates (§7, §8.2 "Earlier plans").
+/// legs, their fates (§7, §8.2 "Earlier plans") and what their trains did
+/// (docs/journey-history.md). The owner's only: no group or share link reads it.
 async fn get_revisions(
     State(app): State<App>,
     user: AuthenticatedUser,
@@ -2540,10 +2542,16 @@ async fn get_revisions(
     render(
         async {
             require_owner(&app, journey_id, &user.id).await?;
-            let revisions = journey_revisions::list_revisions(&app.database, journey_id)
+            let mut revisions = journey_revisions::list_revisions(&app.database, journey_id)
                 .await
                 .map_err(internal("list revisions"))?;
             let now = now_utc();
+            // The plans are still worth serving without what their trains did.
+            if let Err(err) =
+                journey_train_records::attach(&app.database, journey_id, &mut revisions, now).await
+            {
+                tracing::warn!(error = ?err, journey_id, "could not read the journey's train records");
+            }
             let latest = revisions.first();
             let can_revert: Vec<bool> = revisions
                 .iter()
@@ -3036,6 +3044,12 @@ mod wire_tests {
                 transit_network: Some("tfl".to_string()),
                 transit_line_id: Some("victoria".to_string()),
                 headsign: None,
+                depart_after: None,
+                depart_before: None,
+                arrive_after: None,
+                arrive_before: None,
+                record: None,
+                trains_id: None,
                 revision_id: 11,
             }],
         }

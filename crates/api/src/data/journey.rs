@@ -117,7 +117,7 @@ fn log_if_unresolved_booked_stop(
 /// unit test rather than only by the `#[ignore]`d, live-database tests at
 /// the bottom of this module -- the padding bug this guards against shipped
 /// precisely because no DB-free test could see it.
-fn stops_from_calling_points(
+pub(crate) fn stops_from_calling_points(
     raw: &[RawCallingPoint],
     tiploc_to_crs: &HashMap<String, String>,
     service_date: NaiveDate,
@@ -190,7 +190,7 @@ fn date_passes_in_order(stops: &mut [JourneyStop]) {
 /// client-side, rendering-time decision (`frontend/components/
 /// JourneyTimeline.tsx`'s `journeyStopLabel`), not something this
 /// server-side pass second-guesses.
-fn apply_station_names(stops: &mut [JourneyStop], names: &HashMap<String, String>) {
+pub(crate) fn apply_station_names(stops: &mut [JourneyStop], names: &HashMap<String, String>) {
     for stop in stops {
         if let Some(crs) = &stop.crs {
             stop.name = names.get(&crs.to_uppercase()).cloned();
@@ -674,7 +674,7 @@ fn with_sources(
 
 /// `queries::movement_events_for_train` for several trains in one query,
 /// grouped by `trains_id`, each group in the same `received_at, id` order.
-async fn movement_events_for_trains(
+pub(crate) async fn movement_events_for_trains(
     pool: &PgPool,
     trains_ids: &[i64],
 ) -> anyhow::Result<HashMap<i64, Vec<queries::MovementEventRow>>> {
@@ -1000,6 +1000,34 @@ pub(crate) async fn calls_for_trains(
         .collect())
 }
 
+/// The delay `event`, a report of `stop`'s own call, measures: TRUST's own times
+/// against each other. See [`overlay_movement_events`] for why.
+pub(crate) fn reported_stop_delay(
+    stop: &JourneyStop,
+    event: &queries::MovementEventRow,
+) -> Option<common::public_delay::MeasuredDelay> {
+    let public_gap = match event.event_type.as_deref() {
+        Some("ARRIVAL") => stop
+            .timetable
+            .public_arrival
+            .zip(stop.timetable.working_arrival),
+        Some("DEPARTURE") => stop
+            .timetable
+            .public_departure
+            .zip(stop.timetable.working_departure),
+        _ => None,
+    }
+    .map(|(public, working)| public - working);
+    common::public_delay::reported_delay_with_gap(
+        common::public_delay::Reported {
+            actual: event.actual_timestamp?,
+            planned: event.planned_timestamp,
+            gbtt: event.gbtt_timestamp,
+        },
+        public_gap,
+    )
+}
+
 /// Merges the train's reported movement events onto its ordered stop list
 /// (design doc §3.3) -- split out of [`build_journey_stops`] so the merge
 /// itself is a pure, directly-testable function of its two arguments, with
@@ -1010,7 +1038,10 @@ pub(crate) async fn calls_for_trains(
 /// at most one event per stop, exactly as the CRS-keyed version did. The
 /// stop's reported platform comes from its whole visit
 /// (`platform_confirmation::reported_platform`, DS-180).
-fn overlay_movement_events(stops: &mut [JourneyStop], events: &[queries::MovementEventRow]) {
+pub(crate) fn overlay_movement_events(
+    stops: &mut [JourneyStop],
+    events: &[queries::MovementEventRow],
+) {
     let assignment = assign_visits_to_stops(stops, events);
 
     for (index, stop) in stops.iter_mut().enumerate() {
@@ -1145,28 +1176,7 @@ fn overlay_movement_events(stops: &mut [JourneyStop], events: &[queries::Movemen
         // Guarded like every other TRUST delay (M11 sibling, 2026-10-01): a
         // corrupt timestamp more than a day out is "delay unknown", not a
         // delay of thousands of minutes shown to the user.
-        let public_gap = match event.event_type.as_deref() {
-            Some("ARRIVAL") => stop
-                .timetable
-                .public_arrival
-                .zip(stop.timetable.working_arrival),
-            Some("DEPARTURE") => stop
-                .timetable
-                .public_departure
-                .zip(stop.timetable.working_departure),
-            _ => None,
-        }
-        .map(|(public, working)| public - working);
-        let measured = event.actual_timestamp.and_then(|actual| {
-            common::public_delay::reported_delay_with_gap(
-                common::public_delay::Reported {
-                    actual,
-                    planned: event.planned_timestamp,
-                    gbtt: event.gbtt_timestamp,
-                },
-                public_gap,
-            )
-        });
+        let measured = reported_stop_delay(stop, event);
         stop.delay_minutes = measured.map(|d| d.minutes);
         stop.delay_basis = measured.map(|d| d.basis);
     }
@@ -1201,7 +1211,7 @@ fn overlay_movement_events(stops: &mut [JourneyStop], events: &[queries::Movemen
 /// `overlay_movement_events` never having run for this stop, so this is a
 /// no-op for that case -- stated explicitly here so it isn't mistaken for
 /// an oversight.
-fn apply_stop_status(stops: &mut [JourneyStop], skipped_stations: &[String]) {
+pub(crate) fn apply_stop_status(stops: &mut [JourneyStop], skipped_stations: &[String]) {
     for stop in stops.iter_mut() {
         stop.skip_source = None;
 

@@ -585,7 +585,7 @@ A third basis, the platform a service most often uses here, was considered and
 not shipped. The only history of real platforms is `train_movement_events.platform`
 (TRUST, since 2026-10-26), and DS writes movement events only for trains it
 tracks (`trains`/`tracked_trains`), so for most services there is nothing to
-count; Darwin's own calls are kept 14 days. A query would be cheap
+count; Darwin's own calls are kept only some days. A query would be cheap
 (`trains` by `(train_uid, service_date)`, then `train_movement_events_trains_id`)
 but would answer for almost no row, and a 3-observation majority from
 tracked trains only is not reliable. A real platform history table would be

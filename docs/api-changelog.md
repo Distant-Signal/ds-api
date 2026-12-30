@@ -3,6 +3,38 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: what a plan's trains really did (DS-1373)
+
+Additive. Each leg of each plan in `GET /Journeys/{id}/revisions` gains:
+
+- `record`: what the leg's train did, or `null`. It has:
+  - `state`: `following` until the train is over, which is a day or two after it ran;
+    `final` after that; `not_kept` when nothing of the train is held, and then `stops` is
+    empty. `following` doesn't mean that the train is still running: read `status`.
+  - `provenance`: `rebuilt` when the record was put together afterwards, for a change made
+    before records were kept. Say so when showing one. Otherwise it is `recorded`.
+  - `sources` and `missing`: what it was made from, and what wasn't kept. `missing` is
+    empty until the record is `final`.
+  - `status`, `cancellation` (`full`, `reasonCode`, `reasonText`, `at`) and `stops`, each
+    with its public, working, actual and forecast times, the delay in minutes, `platform`,
+    `bookedPlatform`, `skipped` and `cancelled`.
+  - `boardingIndex` and `alightingIndex`: the leg's own stops in `stops`, or `null` when
+    they can't be told. `arrivalDelayMinutes` is the delay at the second.
+  - `trainDate`: the day the train started, which can be the day before the leg's
+    `serviceDate`. `capturedAt` and `completedAt` say when the record was written and
+    closed.
+- `departAfter`, `departBefore`, `arriveAfter` and `arriveBefore`: the time window of a leg
+  to be matched to a train. All `null` on a plan from before this.
+
+`record` is `null` for a leg with no train (`trainUid` is `null`: which train it was isn't
+known), for a journey with one plan, and while records are switched off
+(`JOURNEY_TRAIN_RECORDS_SINCE`, off by default). It is not a sign that one is on its way.
+
+Changing the time window of a leg with no train is now a change of plan, as any other is.
+
+A plan saved before its leg was matched to a train gets that train's `trainUid` and booked
+times when the match comes.
+
 ## 2026-12-30: 16 more lines, and 79 stations that were on none (DS-1305)
 
 Data only; no field changes. The catalogue has 271 lines (was 255), so a client that
