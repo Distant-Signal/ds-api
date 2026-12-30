@@ -3,6 +3,46 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: moving a journey that went wrong (DS-1362)
+
+`POST /Journeys/{id}/move` with a break open:
+
+- To another day, the new plan becomes the `isCompensationBaseline`, and its `fault` is
+  `none`. Its `cause` still says what led to it. Delay Repay used to be worked out against
+  the first day, so a cancelled train moved to the next day looked a day late, and
+  one moved to the day before looked early even when its train was late. Another day is a
+  first departure on another date and more than four hours earlier or later, so the 00:10
+  taken for a cancelled 23:50 still counts as late.
+- In the plan before, the leg that broke gets its real `fate`, such as `cancelled`. It was
+  `not_used`, as the other legs are.
+
+Moves made before this keep what was stored.
+
+## 2026-12-30: a plan is kept once its trains have live data (DS-1362)
+
+Additive: no field changes. A change to a journey used to rewrite its first plan until
+the first departure, or until something went wrong. It now does so only while no train
+of the plan has live data. After that the change is stored as a new plan and the one
+before it is kept, so what happened to its trains can still support a claim.
+
+- Live data is a report that the train is running or cancelled, a forecast, a platform
+  or a station board. A cancellation days ahead counts. A change in the timetable
+  doesn't.
+- So `revisionNo` can be above 1, and `undoRevisionNo` set, before the first departure,
+  and `GET /Journeys/{id}/revisions` can list several plans by then.
+- A plan we change on a regular journey's day is kept in the same way. The new revision
+  has the reason `auto_shift`, no `cause` and the actor `system`.
+- Going back to an earlier plan (`POST .../revisions/{no}/revert`) moves
+  `isCompensationBaseline` back with it, unless the change undone was the railway's.
+- `canRevert` is `false`, and `undoRevisionNo` is `null`, for a plan with a leg that had
+  no train or no times: going back to it was always refused.
+- `POST /JourneyTemplates/{id}/skip` answers `409` for a day that has had a break or has
+  an earlier plan, as skipping it would delete them. The same days stay when a regular
+  journey is paused, changed or deleted.
+- `GET /Journeys/{id}/repeat` with `basis=booked` plans from the last plan chosen before
+  the journey started or went wrong. That is still what the person planned, but it is no
+  longer always revision 1.
+
 ## 2026-12-30: logging out can end the log-in service's session too (DS-1368)
 
 `POST /auth/logout` can answer `200` with a body, where it was always a `204`. Off by

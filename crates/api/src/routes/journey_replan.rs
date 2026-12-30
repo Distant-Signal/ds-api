@@ -2209,9 +2209,11 @@ async fn post_accept(
                 legs: &new_legs,
                 meta: RevisionMeta {
                     reason: Reason::Replace,
-                    cause: row.cause.clone(),
+                    cause: Some(row.cause.clone()),
                     fault: row.fault.clone(),
                     break_id: Some(row.id),
+                    reverts_to: None,
+                    moved: false,
                     actor: "owner",
                 },
                 trigger_fate: cause.trigger_fate(),
@@ -2331,8 +2333,8 @@ async fn replaced_by_this_key(
 /// (optional `Idempotency-Key`): replaces the leg (through `throughLegId`)
 /// with `legs`, each as `POST /Journeys/itinerary` takes them. With a break
 /// open on the leg, it is taken as that break's alternative; otherwise it
-/// is the traveller's own choice (§4.2's `user_choice`), which before the
-/// journey starts just updates the booked plan (§4.3).
+/// is the traveller's own choice (§4.2's `user_choice`), which just updates
+/// the booked plan while the journey is planned in advance (§4.3).
 #[expect(
     clippy::too_many_lines,
     reason = "long but linear: read, check, replace, answer"
@@ -2422,9 +2424,11 @@ async fn post_replace(
             (
                 RevisionMeta {
                     reason: Reason::Replace,
-                    cause: row.cause.clone(),
+                    cause: Some(row.cause.clone()),
                     fault: row.fault.clone(),
                     break_id: Some(row.id),
+                    reverts_to: None,
+                    moved: false,
                     actor: "owner",
                 },
                 Cause::parse(&row.cause).map_or("not_used", Cause::trigger_fate),
@@ -2458,15 +2462,17 @@ async fn post_replace(
             (
                 RevisionMeta {
                     reason: Reason::Replace,
-                    cause: if cause == "user_missed" || cause == "user_choice" {
+                    cause: Some(if cause == "user_missed" || cause == "user_choice" {
                         cause
                     } else {
                         // A cause with no break open is the
                         // traveller's own call.
                         "user_choice".to_string()
-                    },
+                    }),
                     fault,
                     break_id: None,
+                    reverts_to: None,
+                    moved: false,
                     actor: "owner",
                 },
                 fate,
@@ -2571,11 +2577,18 @@ async fn get_revisions(
 ///   [`MISSED_UNDO_CAP`] after the change (DS-534): the traveller notices
 ///   they did not miss it later than 2 minutes on;
 /// - any earlier one while its trains are all still to leave.
+///
+/// Never one with a leg to bring back that has no train or no times.
 fn revert_allowed(
     revision: &journey_revisions::Revision,
     latest: &journey_revisions::Revision,
     now: DateTime<Utc>,
 ) -> bool {
+    let current: Vec<Option<i64>> = latest.legs.iter().map(|leg| leg.source_leg_id).collect();
+    let from = first_to_restore(&current, revision);
+    if !revision.legs.iter().skip(from).all(restorable) {
+        return false;
+    }
     if latest.revision_no == revision.revision_no + 1 {
         if now - latest.created_at <= UNDO_WINDOW {
             return true;
@@ -2589,6 +2602,37 @@ fn revert_allowed(
     revision.legs.iter().all(|leg| {
         leg.kind != journeys::LEG_KIND_TRAIN || leg.booked_departure.is_some_and(|d| d > now)
     })
+}
+
+/// Whether going back to a plan can make its leg `leg` again.
+fn restorable(leg: &journey_revisions::RevisionLeg) -> bool {
+    if leg.kind == journeys::LEG_KIND_TRAIN {
+        leg.train_uid.is_some()
+    } else {
+        leg.planned_departure.is_some()
+            && leg.planned_arrival.is_some()
+            && leg.transit_mode.is_some()
+    }
+}
+
+/// The index of the first leg that going back to `target` makes again: where
+/// it differs from the journey's legs now (`current`, their ids); the legs
+/// before it stay.
+///
+/// When that plan is this one with more legs after it (one deleted since,
+/// say), the last leg is made again as that plan had it, followed by the rest,
+/// as a replacement needs a leg to replace (review J4: this was a 409).
+fn first_to_restore(current: &[Option<i64>], target: &journey_revisions::Revision) -> usize {
+    let differs = current
+        .iter()
+        .zip(&target.legs)
+        .position(|(id, old)| id.is_none() || old.source_leg_id != *id)
+        .unwrap_or(current.len().min(target.legs.len()));
+    if differs == current.len() && target.legs.len() > current.len() {
+        differs.saturating_sub(1)
+    } else {
+        differs
+    }
 }
 
 /// Whether two revisions' legs are the same ride: the same train on the
@@ -2664,21 +2708,8 @@ async fn post_revert(
         let current = journeys::list_legs_for_journey(&app.database, journey_id)
             .await
             .map_err(internal("list legs"))?;
-        // The first position where the plans differ; legs before it stay.
-        let first_diff = current
-            .iter()
-            .zip(&target.legs)
-            .position(|(leg, old)| old.source_leg_id != Some(leg.id))
-            .unwrap_or(current.len().min(target.legs.len()));
-        // That plan is this one with more legs after it (one deleted
-        // since, say): a replacement needs a leg to replace, so the
-        // last leg is rebuilt as that plan had it, followed by the rest
-        // (review J4: this was a 409).
-        let first_diff = if first_diff == current.len() && target.legs.len() > current.len() {
-            first_diff.saturating_sub(1)
-        } else {
-            first_diff
-        };
+        let ids: Vec<Option<i64>> = current.iter().map(|leg| Some(leg.id)).collect();
+        let first_diff = first_to_restore(&ids, target);
         let (Some(from), Some(through)) = (current.get(first_diff), current.last()) else {
             return Err(RouteError::coded(
                 StatusCode::CONFLICT,
@@ -2762,9 +2793,11 @@ async fn post_revert(
                 legs: &legs,
                 meta: RevisionMeta {
                     reason: Reason::Revert,
-                    cause: "user_choice".to_string(),
+                    cause: Some("user_choice".to_string()),
                     fault: "none".to_string(),
                     break_id: None,
+                    reverts_to: Some(revision_no),
+                    moved: false,
                     actor: "owner",
                 },
                 trigger_fate: "not_used",
@@ -3005,6 +3038,38 @@ mod wire_tests {
                 headsign: None,
                 revision_id: 11,
             }],
+        }
+    }
+
+    /// Within the two minutes too, a plan with a leg to bring back that had no
+    /// train can't be gone back to; one whose leg without a train is still the
+    /// journey's can.
+    #[test]
+    fn a_plan_with_a_leg_that_cannot_be_made_again_is_not_offered() {
+        let leg = |id: i64, uid: Option<&str>| journey_revisions::RevisionLeg {
+            source_leg_id: Some(id),
+            kind: "train".to_string(),
+            train_uid: uid.map(str::to_string),
+            ..revision().legs[0].clone()
+        };
+        let plan =
+            |no: i32, legs: Vec<journey_revisions::RevisionLeg>| journey_revisions::Revision {
+                revision_no: no,
+                legs,
+                ..revision()
+            };
+        let now = revision().created_at + Duration::minutes(1);
+        let latest = plan(2, vec![leg(1, None), leg(3, Some("B00001"))]);
+        for (legs, allowed) in [
+            (vec![leg(1, None), leg(2, Some("A00001"))], true),
+            (vec![leg(1, None), leg(2, None)], false),
+            (vec![leg(4, None), leg(2, Some("A00001"))], false),
+            (
+                vec![leg(1, None), leg(3, Some("B00001")), leg(5, None)],
+                false,
+            ),
+        ] {
+            assert_eq!(revert_allowed(&plan(1, legs), &latest, now), allowed);
         }
     }
 

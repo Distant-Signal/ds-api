@@ -14,8 +14,8 @@
 //!    train), or keeping them as standalone tickets when there is none:
 //!    a replacement never cascades a ticket away;
 //! 5. writes the next revision (or, while the journey is still being
-//!    planned, refreshes revision 1: §4.3) and resolves the break, or
-//!    opens one again for an Undo.
+//!    planned and no train of it has live data, refreshes revision 1: §4.3)
+//!    and resolves the break, or opens one again for an Undo.
 //!
 //! The new legs are built by `journeys::insert_itinerary_leg`, as
 //! `POST /Journeys/itinerary` builds them.
@@ -72,6 +72,9 @@ pub struct Move<'a> {
     /// For each of the new legs, why its ride's timetable link was left
     /// out, if it was ([`ReplaceResponse::timetable_not_saved`]).
     pub not_saved: &'a [Option<journeys::TimetableNotSaved>],
+    /// The leg the open break is about, whose fate is `trigger_fate`. When it
+    /// isn't in the plan before, every leg of that is `not_used`.
+    pub broken_leg_id: Option<i64>,
 }
 
 /// What a replacement may not touch (§11, amended DS-534).
@@ -96,7 +99,7 @@ pub enum Freeze {
 /// `read_planned_at` (the plan changed since it was read), when the owner's
 /// edits are no longer `read_edits` or the new legs have no place among those
 /// they added, when the journey is no longer still being planned (a break, a
-/// later revision, or it has started), or, for the sweep (`sweep`), when the
+/// missed train, or it has started), or, for the sweep (`sweep`), when the
 /// owner chose how to travel since (`regular_plan::owner_picked_sql`).
 #[derive(Debug, Clone)]
 pub struct RegularWrite<'a> {
@@ -361,18 +364,24 @@ async fn replace_on(
     // as revision 1 first, whose booked times also say whether it has started.
     journey_revisions::ensure_booked(&mut *tx, journey_id).await?;
 
-    // Still being planned (no break, not started, not a missed train): this
-    // is a planning edit and refreshes revision 1. Otherwise record the
-    // plan as it stands first, so the revision this writes supersedes it. A
-    // train the traveller says they missed is always its own revision, with
-    // the missed leg kept, even before the journey's first departure.
+    // Still being planned (no break, not started, not a missed train), and no
+    // train of the plan has live data: this is a planning edit and refreshes
+    // revision 1. Otherwise record the plan as it stands first, so the
+    // revision this writes supersedes it. A train the traveller says they
+    // missed is always its own revision, with the missed leg kept, even before
+    // the journey's first departure.
     let planning = meta.break_id.is_none()
-        && meta.cause != "user_missed"
+        && meta.cause.as_deref() != Some("user_missed")
         && journey_revisions::still_planning(&mut *tx, journey_id, now).await?;
     if regular.is_some() && !planning {
         return Ok(Replaced::Changed);
     }
-    let trigger_position = if planning {
+    let in_place =
+        planning && journey_revisions::rewrites_booked(&mut *tx, journey_id, now).await?;
+    // Whether the plan before this change can be gone back to.
+    let mut undoable = true;
+    let mut trigger_fate = trigger_fate;
+    let trigger_position = if in_place {
         None
     } else {
         let (previous_id, _) = journey_revisions::prepare_replacement(&mut *tx, journey_id).await?;
@@ -384,7 +393,32 @@ async fn replace_on(
         .bind(from_leg_id)
         .fetch_optional(&mut *tx)
         .await?;
-        Some(position.map_or(i32::try_from(from + 1)?, |(p,)| p))
+        let position = position.map_or(i32::try_from(from + 1)?, |(p,)| p);
+        undoable = sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM journey_revision_legs \
+                                WHERE revision_id = $1 AND position >= $2 \
+                                  AND kind = 'train' AND train_uid IS NULL)",
+        )
+        .bind(previous_id)
+        .bind(position)
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut trigger_position = position;
+        if let Some(broken) = moved.and_then(|moved| moved.broken_leg_id) {
+            let broken: Option<i32> = sqlx::query_scalar(
+                "SELECT position FROM journey_revision_legs \
+                 WHERE revision_id = $1 AND source_leg_id = $2",
+            )
+            .bind(previous_id)
+            .bind(broken)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match broken {
+                Some(position) => trigger_position = position,
+                None => trigger_fate = "not_used",
+            }
+        }
+        Some(trigger_position)
     };
 
     let from_order = current[from].leg_order;
@@ -548,12 +582,12 @@ async fn replace_on(
                 .await?;
         (Some(id), no)
     } else {
-        journey_revisions::record_plan_change(&mut *tx, journey_id, now).await?;
-        if meta.actor == "owner" {
-            journey_revisions::mark_owner_planned(&mut *tx, journey_id).await?;
-        }
+        journey_revisions::refresh_booked(&mut *tx, journey_id).await?;
         (None, 1)
     };
+    if planning && meta.actor == "owner" {
+        journey_revisions::mark_owner_planned(&mut *tx, journey_id).await?;
+    }
     if let Some(break_id) = meta.break_id {
         crate::data::journey_breaks::resolve(&mut *tx, break_id, "accepted", revision_id, None)
             .await?;
@@ -588,7 +622,7 @@ async fn replace_on(
         revision_no,
         new_leg_public_ids: crate::data::public_id::lookup_all(&leg_public_ids, &new_leg_ids),
         new_leg_ids,
-        undo_revision_no: revision_id.map(|_| previous_no),
+        undo_revision_no: revision_id.filter(|_| undoable).map(|_| previous_no),
         timetable_not_saved: (!not_saved.is_empty()).then_some(not_saved),
     };
     if let Some((key, _)) = idempotency {

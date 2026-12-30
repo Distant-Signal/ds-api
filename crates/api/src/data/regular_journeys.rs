@@ -17,8 +17,9 @@
 //! from phase 1). An occurrence has **started** once a leg is dated before
 //! London's today, an untracked leg's planned departure has passed, or a
 //! train leg's booked departure from its own origin has passed (the
-//! timetable's, else the pinned one; revision 1's booked departure counts
-//! too). A train leg with no train picked yet never makes it started.
+//! timetable's, else the pinned one; the booked departure of the plan it had
+//! at the time counts too, `journey_revisions::leg_left_sql`). A train leg with
+//! no train picked yet never makes it started.
 
 use std::collections::HashMap;
 
@@ -653,17 +654,16 @@ pub(crate) fn occurrence_started_sql(journey: &str, now: &str, today: &str) -> S
                                                THEN COALESCE(occ_ts.pin_scheduled_departure, \
                                                              occ_tr.scheduled_departure) END) \
                                  <= {now}))) \
-          OR EXISTS (SELECT 1 FROM journey_revisions occ_r \
-                     JOIN journey_revision_legs occ_rl ON occ_rl.revision_id = occ_r.id \
-                     WHERE occ_r.journey_id = {journey}.id AND occ_r.revision_no = 1 \
-                       AND COALESCE(occ_rl.booked_departure, occ_rl.planned_departure) <= {now}))"
+          OR {})",
+        crate::data::journey_revisions::leg_left_sql(&format!("{journey}.id"), now)
     )
 }
 
 /// SQL: whether occurrence `{journey}` is untouched by its owner: every
 /// train leg is still unmatched or was committed by the sweep (`auto`), no
-/// leg's train has a ticket, nor had one before it was withdrawn, the plan isn't one the owner chose, and they
-/// added, edited and deleted no leg.
+/// leg's train has a ticket, nor had one before it was withdrawn, the plan isn't
+/// one the owner chose, they added, edited and deleted no leg, and it has no
+/// break or earlier plan to lose.
 fn occurrence_untouched_sql(journey: &str) -> String {
     format!(
         "(NOT EXISTS (SELECT 1 FROM journey_legs ut_l \
@@ -673,8 +673,9 @@ fn occurrence_untouched_sql(journey: &str) -> String {
                           JOIN tracked_train_tickets ut_k \
                             ON ut_k.tracked_train_id = ut_t.train_subscription_id \
                           WHERE ut_t.journey_id = {journey}.id) \
-          AND NOT {} AND NOT {} AND NOT ({}))",
+          AND NOT {} AND NOT {} AND NOT {} AND NOT ({}))",
         crate::data::journey_revisions::owner_planned_sql(&format!("{journey}.id")),
+        crate::data::journey_revisions::has_history_sql(&format!("{journey}.id")),
         crate::data::regular_plan::owner_edited_sql(journey),
         crate::data::regular_plan::has_loose_tickets_sql(journey)
     )
@@ -934,6 +935,11 @@ pub enum SkipOutcome {
     /// A date's occurrence (this template's, or with `pair` its pair's)
     /// has already started.
     Started,
+    /// A date's occurrence has an earlier plan, which skipping would delete
+    /// (`journey_revisions::has_history_sql`).
+    HasEarlierPlan,
+    /// The same, but it has only had a break.
+    HadBreak,
 }
 
 /// Skips `dates` (none: the template's next date,
@@ -978,13 +984,28 @@ pub async fn skip(
         return Ok(SkipOutcome::InThePast);
     }
     let template_ids: Vec<i64> = if pair { locked } else { vec![template_id] };
-    let occurrences: Vec<(i64, bool)> = sqlx::query_as(&format!(
-        "SELECT j.id, {started} FROM journeys j \
+    // Locked first, as a change to one of them holds its row.
+    let minted: Vec<i64> = sqlx::query_scalar(
+        "SELECT j.id FROM journeys j \
+         WHERE j.source_template_id = ANY($1) AND j.user_id = $2 \
+           AND EXISTS (SELECT 1 FROM journey_legs l \
+                       WHERE l.journey_id = j.id AND l.service_date = ANY($3))",
+    )
+    .bind(&template_ids)
+    .bind(user_id)
+    .bind(&dates)
+    .fetch_all(&mut *tx)
+    .await?;
+    lock_occurrences(&mut tx, user_id, &minted).await?;
+    let occurrences: Vec<(i64, bool, bool, bool)> = sqlx::query_as(&format!(
+        "SELECT j.id, {started}, {history}, {earlier_plan} FROM journeys j \
          WHERE j.source_template_id = ANY($1) AND j.user_id = $2 \
            AND EXISTS (SELECT 1 FROM journey_legs l \
                        WHERE l.journey_id = j.id AND l.service_date = ANY($5)) \
          ORDER BY j.id",
         started = occurrence_started_sql("j", "$3", "$4"),
+        history = crate::data::journey_revisions::has_history_sql("j.id"),
+        earlier_plan = crate::data::journey_revisions::has_earlier_plan_sql("j.id"),
     ))
     .bind(&template_ids)
     .bind(user_id)
@@ -993,14 +1014,21 @@ pub async fn skip(
     .bind(&dates)
     .fetch_all(&mut *tx)
     .await?;
-    if occurrences.iter().any(|(_, started)| *started) {
+    if occurrences.iter().any(|(_, started, _, _)| *started) {
         tx.rollback().await?;
         return Ok(SkipOutcome::Started);
     }
-    let doomed: Vec<i64> = occurrences.iter().map(|(id, _)| *id).collect();
-    lock_occurrences(&mut tx, user_id, &doomed).await?;
+    if occurrences.iter().any(|(_, _, history, _)| *history) {
+        tx.rollback().await?;
+        let earlier_plan = occurrences.iter().any(|(_, _, _, earlier)| *earlier);
+        return Ok(if earlier_plan {
+            SkipOutcome::HasEarlierPlan
+        } else {
+            SkipOutcome::HadBreak
+        });
+    }
     let mut deleted = Vec::new();
-    for (journey_id, _) in occurrences {
+    for (journey_id, _, _, _) in occurrences {
         journeys::record_template_occurrence_skips(&mut tx, journey_id).await?;
         if journeys::delete_journey_row_releasing_trains(&mut tx, journey_id, user_id, false)
             .await?

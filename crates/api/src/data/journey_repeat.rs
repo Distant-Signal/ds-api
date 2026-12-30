@@ -2,9 +2,9 @@
 //! another day or at another time, preferring the same trains
 //! (`GET /Journeys/{id}/repeat`, `routes::journey_repeat`).
 //!
-//! The route is read from a revision of the journey: revision 1, the
-//! booked plan, to track a journey again (what the traveller planned, not
-//! what a break or a missed train made of it), or the latest revision, the
+//! The route is read from a revision of the journey: the last one made
+//! before it started or broke, to track a journey again (what the traveller
+//! planned, not what a break or a missed train made of it), or the latest revision, the
 //! plan as it stands, to move a journey that hasn't started. From its legs
 //! ([`shape`]):
 //!
@@ -69,7 +69,8 @@ pub const SECOND_ATTEMPT_WITHIN: std::time::Duration = std::time::Duration::from
 /// Which plan of the journey to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Basis {
-    /// Revision 1, the booked plan: tracking the journey again.
+    /// The plan as it was last chosen before the journey started or broke:
+    /// tracking the journey again.
     Booked,
     /// The latest revision, the plan as it stands: moving the journey.
     Current,
@@ -97,25 +98,27 @@ pub struct SourceLeg {
     pub transit_network: Option<String>,
 }
 
-/// The legs of the journey's revision 1 ([`Basis::Booked`]) or latest
-/// revision ([`Basis::Current`]), in order. Empty when it has none.
+/// The legs of the journey's last revision made while planning it
+/// ([`Basis::Booked`]) or its latest one ([`Basis::Current`]), in order. Empty
+/// when it has none.
 pub async fn source_legs(
     pool: &PgPool,
     journey_id: i64,
     basis: Basis,
 ) -> anyhow::Result<Vec<SourceLeg>> {
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(&format!(
         "SELECT l.kind, l.train_uid, l.service_date, l.atoc_code, l.origin_crs, \
                 l.destination_crs, l.booked_departure, l.booked_arrival, l.transit_mode, \
                 l.origin_place, l.destination_place, l.line_name, l.planned_departure, \
                 l.planned_arrival, l.origin_stop_id, l.destination_stop_id, l.transit_network \
          FROM journey_revision_legs l JOIN journey_revisions r ON r.id = l.revision_id \
          WHERE r.journey_id = $1 \
-           AND r.revision_no = CASE WHEN $2 THEN 1 \
+           AND r.revision_no = CASE WHEN $2 THEN {} \
                                     ELSE (SELECT MAX(revision_no) FROM journey_revisions \
                                           WHERE journey_id = $1) END \
          ORDER BY l.position",
-    )
+        crate::data::journey_revisions::last_planned_sql("$1")
+    ))
     .bind(journey_id)
     .bind(basis == Basis::Booked)
     .fetch_all(pool)

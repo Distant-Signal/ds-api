@@ -478,6 +478,52 @@ async fn a_cancelled_then_replaced_train_is_one_cancellation_plus_the_delay() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// A later day's train is already cancelled and the journey is moved to an
+/// earlier day: that day's train an hour late is an hour late, not days early.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_cancelled_journey_moved_to_an_earlier_day_counts_that_days_delay() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, DATE).await;
+    seed_timetable(&pool, SWEEP_DATE).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let _now = pin_at(7, 0);
+    let legs = |date: &str| {
+        serde_json::json!({"legs": [{
+            "trainUid": "RL0001", "serviceDate": date,
+            "originCrs": "ZLC", "destinationCrs": "ZLD"
+        }]})
+    };
+    let post = async |uri: &str, date: &str| {
+        let (status, body) = call(&router, "POST", uri, Some(&token), Some(legs(date))).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    };
+    let saved = post("/Journeys/itinerary", SWEEP_DATE).await;
+    let journey_id = saved["journeyId"].as_i64().expect("journeyId");
+    exec(
+        &pool,
+        &format!(
+            "INSERT INTO journey_breaks (journey_id, user_id, cause, fault, severity, \
+                 trigger_leg_id, break_position, fingerprint) \
+             SELECT journey_id, '{USER}', 'cancelled', 'operator', 3, id, 1, 'f' \
+             FROM journey_legs WHERE journey_id = {journey_id}"
+        ),
+    )
+    .await;
+    let moved = post(&format!("/Journeys/{journey_id}/move"), DATE).await;
+    assert_eq!(moved["revisionNo"], 2, "{moved}");
+    record(&pool, journey_id, Some(60), false).await;
+
+    let response = reliability_of(&pool).await;
+    let journey = &response.journeys[0];
+    assert!(!journey.against_booked_plan);
+    assert_eq!(journey.delay_repay.delay_minutes, Some(60));
+    assert!(journey.delay_repay.estimate.is_some());
+}
+
 /// A train the traveller missed through their own fault is not the
 /// railway's: only the train they took counts, with no cancellation.
 #[tokio::test]

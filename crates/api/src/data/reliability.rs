@@ -31,8 +31,9 @@
 //! part cancelled or missed), counted as a cancellation. A train the
 //! traveller chose to leave (`user_choice`), or missed through their own
 //! fault (`user_missed`), is not counted against the railway, and a train
-//! swapped while still planning was never travelled: revision 1 is simply
-//! rewritten, so it leaves no trace here. Subscriptions are never read as
+//! swapped while still planning was never travelled: revision 1 is rewritten,
+//! or, once a train had live data, kept with a `user_choice` revision after
+//! it, so it isn't counted here either way. Subscriptions are never read as
 //! the population: every switch deletes the old one, and one subscription
 //! can serve two journeys' legs.
 //!
