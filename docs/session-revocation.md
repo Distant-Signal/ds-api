@@ -19,12 +19,13 @@ logs that say why a session ended are in `crates/api/src/session_events.rs`
 
 | Who | How | Effect |
 | --- | --- | --- |
+| The user | Account menu, "log out" (`POST /api/auth/logout`) | Ends this browser's session, and with `SSO_BROWSER_LOGOUT_URL` set the identity provider's session in this browser too: see "Log out" below. Other devices and connected apps are left alone |
 | The user | Account menu, "log out other sessions" (`POST /api/auth/sessions/revoke-others`) | Ends all of their sessions and reissues one for the current browser. The optional body `{"revokeCalendarFeed": true, "revokePersonalTokens": true, "revokeShareLinks": true, "revokeInviteLinks": true}` (all default false) also revokes the calendar feed link, every personal API token, the journey share links the user created and the group invite links the user created |
 | The user | Account menu, "log out everywhere" (`POST /api/auth/logout-everywhere`, off by default: see "Log out everywhere" below) | Ends all of their sessions, this browser's included, then the site sends the browser to the identity provider's end-session URL |
 | An admin | `POST /api/admin/users/revoke-sessions` | Ends all of the target user's sessions |
 | Authentik | Back-channel logout to `POST /api/auth/backchannel-logout` | Ends all of that user's sessions |
 
-All four set `users.sessions_invalidated_at` and delete the user's `sessions`
+All but the first set `users.sessions_invalidated_at` and delete the user's `sessions`
 rows in one transaction. The next request from a revoked browser is anonymous.
 The user can log in again immediately unless they are also disabled in
 Authentik.
@@ -35,6 +36,61 @@ also revoke every delegated-access grant the user holds (reasons `admin` and
 Connected apps page stops working on its next request and the user must
 connect it again. "Log out other sessions" keeps the grants but refuses
 delegated tokens issued before it. See [connected-apps.md](connected-apps.md).
+
+## Log out
+
+The identity provider remembers a browser for much longer than the visit. If
+"Log out" ends only the Distant Signal session, the next person at a shared
+computer presses a log-in button and is in the account without a question. So
+"Log out" can also end the provider's session in that browser. Off by default:
+
+- `SSO_BROWSER_LOGOUT_URL` (default unset): the provider's page that ends its
+  session in this browser and returns to the site's `/logged-out`. An absolute
+  `https` URL with no user info, query or fragment. The api refuses to start on
+  anything else, and on the same value as `SSO_END_SESSION_URL`.
+
+  **That last check is only a help.** The api compares the two addresses; it
+  can't tell what a page does. Set this to another page that logs the person out
+  everywhere, and every ordinary "Log out" does that: all their devices, and
+  their connected apps. Nothing here fails or warns. When either setting
+  changes, look at both, and repeat the check in "What it must not do" below.
+
+`POST /api/auth/logout` deletes this browser's session row, always first. Only
+then, with the setting, it asks the page whether it answers (two seconds, no
+cookies or anything else of the visitor's) and replies `200
+{"loginServiceLogoutUrl": "...", "loginServiceReachable": true}` with the
+session cookie cleared and `Cache-Control: no-store`. The site sends the browser
+to the page. When `loginServiceReachable` is `false` it stays where it is and
+says that the provider may still know this browser. Asking again is safe and
+needs no session, so that is how the site's "Try again" works, and how a browser
+whose session has already ended gets the same answer. Without the setting the
+reply is a `204`, as it always was.
+
+**What it must not do.** Log the person out on their other devices, or
+disconnect their apps. The provider's end-session endpoint does both: it sends
+the back-channel logout below, which ends everything the person has here. So the
+page must end the provider's session without sending one. Check that before
+setting the URL: log in on two devices, connect an app, log out on one, and see
+that the other device and the app still work.
+
+**Nothing to steal or forge.** The URL is the same for everyone and never taken
+from the request, so there is no open redirect. No token is stored, sent or
+logged for this, so sessions from before the setting log out the same way. The
+strict Origin check keeps other sites from logging anyone out of Distant Signal.
+
+**What it does not end.** The person's session at Discord, Google or Microsoft.
+If that is still open in the browser, the log-in goes through the provider again
+but it may not ask for a password. The site says so after logging out.
+
+**"Log out everywhere" must still reach apps afterwards.** A provider usually tells
+an app through the session it was connected in. If the page takes the app out of
+that session, the provider must put it back when "Log out everywhere" ends the
+person's next one. Check that too: connect an app, log out, log in again, choose
+"Log out everywhere", and see that the app has to be connected again. If it
+doesn't, its access to the account has still ended, because the back-channel
+logout revokes the grant here.
+
+**Rollback:** unset it. "Log out" is a `204` again.
 
 ## Log out everywhere
 

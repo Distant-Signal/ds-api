@@ -45,8 +45,8 @@ pub struct AppState {
     /// Read-only personal API tokens (`crate::personal_tokens`). `Default`
     /// is off.
     pub personal_tokens: Arc<crate::personal_tokens::PersonalTokens>,
-    /// "Log out everywhere" (`crate::auth::logout_everywhere`). `Default`
-    /// is off.
+    /// "Log out everywhere", and the identity provider's page "Log out" goes
+    /// on to (`crate::auth::logout_everywhere`). `Default` is off.
     pub logout_everywhere: crate::auth::logout_everywhere::LogoutEverywhere,
     /// The lines with no trains today, read at most once a minute
     /// (`crate::data::no_trains`).
@@ -135,14 +135,17 @@ fn build_personal_tokens(
 }
 
 /// "Log out everywhere": off unless `LOGOUT_EVERYWHERE_ENABLED`, which also
-/// needs `SSO_END_SESSION_URL` (an invalid URL stops startup).
+/// needs `SSO_END_SESSION_URL`; and `SSO_BROWSER_LOGOUT_URL` for "Log out"
+/// (an invalid URL stops startup).
 fn build_logout_everywhere() -> Result<crate::auth::logout_everywhere::LogoutEverywhere> {
     let logout_everywhere = crate::auth::logout_everywhere::LogoutEverywhere::from_env()?;
     tracing::info!(
         enabled = logout_everywhere.enabled(),
-        "log out everywhere ({}, {})",
+        browser_logout = logout_everywhere.browser_logout().is_some(),
+        "log out everywhere ({}, {}) and log out ({})",
         crate::auth::logout_everywhere::ENABLED_ENV,
-        crate::auth::logout_everywhere::END_SESSION_URL_ENV
+        crate::auth::logout_everywhere::END_SESSION_URL_ENV,
+        crate::auth::logout_everywhere::BROWSER_LOGOUT_URL_ENV
     );
     Ok(logout_everywhere)
 }

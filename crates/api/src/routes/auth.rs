@@ -544,6 +544,27 @@ async fn callback(
     response
 }
 
+/// What `POST /auth/logout` answers when logging out also ends the identity
+/// provider's session in this browser. Without that, it is a `204`.
+#[derive(Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LogoutResponse {
+    /// The identity provider's page that ends its session in this browser
+    /// and returns to the site: an absolute `https` URL with no query, the
+    /// same for everyone.
+    login_service_logout_url: String,
+    /// Whether that page answered just now. If not, the person is logged out
+    /// of Distant Signal but may still be logged in to the provider here, so
+    /// say so instead of sending them there. Asking again is safe: logging
+    /// out without a session answers the same.
+    login_service_reachable: bool,
+}
+
+/// Ends the session this browser's cookie names, always first and whatever
+/// the identity provider does. Then says where the provider's own session in
+/// this browser is ended (`SSO_BROWSER_LOGOUT_URL`), so that the next person
+/// at a shared computer can't get in with one press. Other devices and
+/// connected apps are left alone (docs/session-revocation.md, "Log out").
 async fn logout(State(app): State<App>, headers: axum::http::HeaderMap) -> Response {
     // Belt-and-suspenders CSRF defense in depth (2026-09-25 Low-severity
     // auth-core review), on top of the existing `SameSite=Lax` posture
@@ -569,10 +590,8 @@ async fn logout(State(app): State<App>, headers: axum::http::HeaderMap) -> Respo
         return (StatusCode::FORBIDDEN, "cross-site request rejected").into_response();
     }
 
-    // Local-only logout -- this plan does not implement RP-Initiated
-    // Logout (see Global Constraints). If the session cookie is missing
-    // or already invalid, logout is still a no-op success (idempotent),
-    // not an error.
+    // If the session cookie is missing or already invalid, logout is still a
+    // no-op success (idempotent), not an error.
     let deleted = match auth::parse_cookie(&headers, auth::SESSION_COOKIE_NAME) {
         Some(token) => users::delete_session(&app.database, &auth::hash_session_token(&token))
             .await
@@ -585,7 +604,15 @@ async fn logout(State(app): State<App>, headers: axum::http::HeaderMap) -> Respo
             }),
         None => Ok(()),
     };
-    logout_response(deleted, cookie_secure(&app))
+    let next = match app.logout_everywhere.browser_logout() {
+        // Only once the session here is gone: nothing below can keep it alive.
+        Some(page) if deleted.is_ok() => Some(LogoutResponse {
+            login_service_logout_url: page.url().to_string(),
+            login_service_reachable: page.reachable().await,
+        }),
+        _ => None,
+    };
+    logout_response(deleted, next, cookie_secure(&app))
 }
 
 /// DB2-23: the cookie is cleared only once the server-side session row is
@@ -597,7 +624,11 @@ async fn logout(State(app): State<App>, headers: axum::http::HeaderMap) -> Respo
     clippy::expect_used,
     reason = "cookie and filename header values are built from header-safe ASCII"
 )]
-fn logout_response(deleted: anyhow::Result<()>, secure: bool) -> Response {
+fn logout_response(
+    deleted: anyhow::Result<()>,
+    next: Option<LogoutResponse>,
+    secure: bool,
+) -> Response {
     if let Err(err) = deleted {
         if let Some(unavailable) = crate::unavailable::response_for(&err) {
             return unavailable.into_response();
@@ -612,7 +643,13 @@ fn logout_response(deleted: anyhow::Result<()>, secure: bool) -> Response {
         )
             .into_response();
     }
-    let mut response = StatusCode::NO_CONTENT.into_response();
+    let mut response = match next {
+        Some(next) => Json(next).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::from_str(&auth::clear_cookie_header(
@@ -1130,14 +1167,14 @@ mod tests {
     /// DB2-23: a failed session delete keeps the cookie and says so.
     #[test]
     fn a_failed_session_delete_keeps_the_cookie() {
-        let response = logout_response(Err(anyhow::anyhow!("db down")), true);
+        let response = logout_response(Err(anyhow::anyhow!("db down")), None, true);
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(response.headers().get(header::SET_COOKIE).is_none());
     }
 
     #[test]
     fn a_successful_logout_clears_the_cookie() {
-        let response = logout_response(Ok(()), true);
+        let response = logout_response(Ok(()), None, true);
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let cookie = response
             .headers()
@@ -1790,5 +1827,216 @@ mod logout_everywhere_db_tests {
             .expect("unknown cookie logout-everywhere");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(users::count_sessions(&pool, "LE-C").await.unwrap(), 1);
+    }
+}
+
+/// `POST /auth/logout` with a page to end the identity provider's session,
+/// through the real router against real rows. Superuser pass only, as above.
+#[cfg(test)]
+mod logout_db_tests {
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use sqlx::PgPool;
+    use tower::ServiceExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::auth::logout_everywhere::LogoutEverywhere;
+    use crate::auth::{SESSION_COOKIE_NAME, hash_session_token};
+    use crate::data::users;
+
+    const ORIGIN: &str = "https://example.invalid";
+
+    async fn seed(pool: &PgPool, user_id: &str, tokens: &[&str]) {
+        sqlx::query("INSERT INTO users (id) VALUES ($1)")
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("insert user");
+        for token in tokens {
+            sqlx::query(
+                "INSERT INTO sessions (id, user_id, created_at, expires_at) \
+                 VALUES ($1, $2, NOW() - INTERVAL '1 hour', NOW() + INTERVAL '13 days')",
+            )
+            .bind(hash_session_token(token))
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("insert session");
+        }
+    }
+
+    fn router(pool: PgPool, page: Option<&str>) -> axum::Router {
+        let mut app = crate::test_support::inert_app(pool);
+        if let Some(page) = page {
+            std::sync::Arc::get_mut(&mut app)
+                .expect("the app is not shared yet")
+                .logout_everywhere =
+                LogoutEverywhere::browser_logout_for_tests(page, Duration::from_millis(300));
+        }
+        super::router().with_state(app)
+    }
+
+    fn post(origin: &str, token: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            // An address in the request must not end up in the answer.
+            .uri("/auth/logout?return_to=https://evil.invalid/&url=https://evil.invalid/")
+            .header(header::ORIGIN, origin);
+        if let Some(token) = token {
+            builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={token}"));
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    async fn json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    /// The provider's log-out page, answering with `template`.
+    async fn provider(template: ResponseTemplate) -> (MockServer, String) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/log-out/"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        let url = format!("{}/log-out/", server.uri());
+        (server, url)
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn it_ends_this_browsers_session_only_and_says_where_to_go_on(pool: PgPool) {
+        seed(&pool, "LO-A", &["lo-a-this", "lo-a-phone"]).await;
+        sqlx::query(
+            "INSERT INTO delegated_grants \
+                 (user_id, client, client_display_name, scopes, not_before) \
+             VALUES ('LO-A', 'lo-client', 'App', '{journeys:read}', NOW() - INTERVAL '1 day')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert grant");
+        let (server, url) = provider(ResponseTemplate::new(200)).await;
+        let router = router(pool.clone(), Some(&url));
+
+        let response = router
+            .clone()
+            .oneshot(post(ORIGIN, Some("lo-a-this")))
+            .await
+            .expect("logout");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.contains("Max-Age=0"), "{cookie}");
+        let expected = serde_json::json!({
+            "loginServiceLogoutUrl": url,
+            "loginServiceReachable": true,
+        });
+        assert_eq!(json(response).await, expected);
+        assert_eq!(users::count_sessions(&pool, "LO-A").await.unwrap(), 1);
+        let (live, not_moved): (bool, bool) = sqlx::query_as(
+            "SELECT revoked_at IS NULL, not_before < NOW() - INTERVAL '1 hour' \
+             FROM delegated_grants WHERE user_id = 'LO-A'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("grant");
+        assert!(live && not_moved);
+
+        // Again, with the ended session's cookie and with none: the same.
+        for token in [Some("lo-a-this"), None] {
+            let response = router
+                .clone()
+                .oneshot(post(ORIGIN, token))
+                .await
+                .expect("logout again");
+            assert_eq!(json(response).await, expected);
+        }
+        // The provider is asked without anything of the visitor's.
+        for request in server.received_requests().await.expect("requests") {
+            assert!(request.headers.get("cookie").is_none());
+            assert_eq!(request.url.query(), None);
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_provider_that_is_slow_down_or_missing_the_page_still_logs_out(pool: PgPool) {
+        seed(
+            &pool,
+            "LO-B",
+            &["slow", "error", "missing", "moved", "down"],
+        )
+        .await;
+        let slow = ResponseTemplate::new(200).set_delay(Duration::from_secs(20));
+        let moved = ResponseTemplate::new(302).insert_header("location", "https://evil.invalid/");
+        let mut left = 5;
+        for (token, template) in [
+            ("slow", Some(slow)),
+            ("error", Some(ResponseTemplate::new(503))),
+            ("missing", Some(ResponseTemplate::new(404))),
+            ("moved", Some(moved)),
+            ("down", None),
+        ] {
+            let (_server, url) = match template {
+                Some(template) => {
+                    let (server, url) = provider(template).await;
+                    (Some(server), url)
+                }
+                // Port 1: nothing listens there.
+                None => (None, "http://127.0.0.1:1/log-out/".to_string()),
+            };
+            let started = std::time::Instant::now();
+            let response = router(pool.clone(), Some(&url))
+                .oneshot(post(ORIGIN, Some(token)))
+                .await
+                .expect("logout");
+            assert!(started.elapsed() < Duration::from_secs(10), "{token}");
+            assert_eq!(response.status(), StatusCode::OK, "{token}");
+            assert!(response.headers().contains_key(header::SET_COOKIE));
+            assert_eq!(
+                json(response).await,
+                serde_json::json!({
+                    "loginServiceLogoutUrl": url,
+                    "loginServiceReachable": false,
+                }),
+                "{token}"
+            );
+            left -= 1;
+            assert_eq!(users::count_sessions(&pool, "LO-B").await.unwrap(), left);
+        }
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn another_site_cant_log_anyone_out(pool: PgPool) {
+        seed(&pool, "LO-C", &["lo-c"]).await;
+        let (server, url) = provider(ResponseTemplate::new(200)).await;
+        let response = router(pool.clone(), Some(&url))
+            .oneshot(post("https://evil.invalid", Some("lo-c")))
+            .await
+            .expect("logout");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(users::count_sessions(&pool, "LO-C").await.unwrap(), 1);
+        assert_eq!(server.received_requests().await.map(|r| r.len()), Some(0));
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn without_a_page_it_is_a_204_as_before(pool: PgPool) {
+        seed(&pool, "LO-D", &["lo-d"]).await;
+        let response = router(pool.clone(), None)
+            .oneshot(post(ORIGIN, Some("lo-d")))
+            .await
+            .expect("logout");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(users::count_sessions(&pool, "LO-D").await.unwrap(), 0);
     }
 }
