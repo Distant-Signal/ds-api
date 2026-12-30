@@ -832,6 +832,7 @@ async fn a_move_under_way_is_kept_by_a_pause_and_by_a_pending_day() {
         regular_plan_status: None,
         regular_planned_at: None,
         only_withdrawn: false,
+        has_withdrawn: false,
     };
 
     // As a move does before it commits.
@@ -2138,6 +2139,125 @@ async fn tickets_of_two_trains_withdrawn_one_by_one_both_go_back() {
     );
     for (ticket, train) in tickets.into_iter().zip(trains) {
         assert_eq!(train_with(&pool, ticket).await.as_deref(), Some(train));
+    }
+}
+
+/// Stores the day `journey` as before a `no_service` one kept `sweepLegIds`.
+async fn forget_the_sweeps_legs(pool: &PgPool, journey: i64) {
+    exec(
+        pool,
+        &format!(
+            "UPDATE journeys SET regular_plan = regular_plan - 'sweepLegIds' WHERE id = {journey}"
+        ),
+    )
+    .await;
+}
+
+/// With one of a day's two trains withdrawn and no other way there, the second
+/// comes off too when it is withdrawn later: after a break, past the target
+/// time, or when the only other train has left. Not once its owner replaced a
+/// leg, or when the day doesn't say which legs are the sweep's.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_second_withdrawn_train_comes_off_a_day_with_no_way_there() {
+    let pool = connect().await;
+    for since in [
+        "a break",
+        "the target time",
+        "the other left",
+        "a replacement",
+        "a day stored before the sweep's legs were kept",
+    ] {
+        let _cleanup = cleanup(&pool).await;
+        seed_timetable(&pool, STP_DATE).await;
+        seed_change(&pool, STP_DATE).await;
+        let token = seed_user(&pool).await;
+        let (owner, _publishes) = publisher(&pool).await;
+        let date = day(STP_DATE);
+        let _now = crate::routes::pin_london_now_for_tests(london(date, 5, 5));
+        let journey = two_train_occurrence(&pool, "auto", date).await;
+        let sweep =
+            async |now: DateTime<Utc>| run_sweep(&app(&pool), &config(), now).await.expect("sweep");
+        let swept = sweep(evening_before(date)).await;
+        assert_eq!(swept.committed, 1, "{since}: {swept:?}");
+        let ids = leg_ids(&pool, journey).await;
+        let tickets = [
+            add_ticket(&pool, ids[0]).await,
+            add_ticket(&pool, ids[1]).await,
+        ];
+        let at = if since == "the other left" {
+            // RG0001 left at 07:50.
+            withdraw(&owner, "RG0002").await;
+            withdraw(&owner, "RG0003").await;
+            london(date, 7, 55)
+        } else {
+            withdraw_every_direct_train(&owner).await;
+            london(date, 5, 10)
+        };
+        withdraw(&owner, "RG7001").await;
+        let swept = sweep(at).await;
+        assert_eq!(swept.no_service, 1, "{since}: {swept:?}");
+        let second = &legs_of(&pool, journey).await[1];
+        assert_eq!(*second, auto("RG7002"), "{since}: it runs");
+
+        match since {
+            "a break" => open_break(&pool, journey, ids[1]).await,
+            "the target time" => {
+                exec(
+                    &pool,
+                    &format!(
+                        "UPDATE journey_templates SET target_time = '05:00' \
+                         WHERE user_id = '{USER}'"
+                    ),
+                )
+                .await;
+            }
+            "a replacement" => {
+                open_break(&pool, journey, ids[1]).await;
+                let (status, body) = call(
+                    &router(pool.clone()),
+                    "POST",
+                    &format!("/Journeys/{journey}/legs/{}/replace", ids[0]),
+                    &token,
+                    Some(serde_json::json!({
+                        "cause": "choice", "throughLegId": ids[0], "legs": [{
+                            "kind": "untracked", "transitMode": "tram",
+                            "originName": "Regular A", "destinationName": "Regular X",
+                            "plannedDeparture": london(date, 7, 50),
+                            "plannedArrival": london(date, 8, 10)
+                        }]
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            "the other left" => {}
+            _ => {
+                forget_the_sweeps_legs(&pool, journey).await;
+                open_break(&pool, journey, ids[1]).await;
+            }
+        }
+        withdraw(&owner, "RG7002").await;
+        let swept = sweep(at + Duration::minutes(2)).await;
+        if since == "a replacement" || since.starts_with("a day stored") {
+            assert_eq!(swept.occurrences, 0, "{since}: {swept:?}");
+            let second = &legs_of(&pool, journey).await[1];
+            assert_eq!(*second, auto("RG7002"), "{since}");
+            continue;
+        }
+        assert_eq!(swept.no_service, 1, "{since}: {swept:?}");
+        let windows = unmatched_windows(&pool, journey).await;
+        let open: Vec<i64> = windows.into_iter().map(|(leg, _)| leg).collect();
+        assert_eq!(open, ids, "{since}");
+        let (_, plan) = plan_of(&pool, journey).await;
+        let waiting = plan["looseTickets"].as_array().map(Vec::len);
+        assert_eq!(waiting, Some(2), "{since}: {plan}");
+        for ticket in tickets {
+            assert_eq!(train_with(&pool, ticket).await, None, "{since}");
+        }
+        publish(&owner, "again").await;
+        let swept = sweep(at + Duration::minutes(3)).await;
+        assert_eq!(swept.no_service, 0, "{since}, once: {swept:?}");
     }
 }
 
