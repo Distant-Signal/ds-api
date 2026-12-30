@@ -795,6 +795,18 @@ pub(crate) struct LogoutEverywhereResponse {
     /// to it; the provider then ends this browser's login session and sends
     /// the back-channel logout.
     end_session_url: String,
+    /// How many personal API tokens it revoked; 0 unless asked to.
+    #[ts(type = "number")]
+    personal_tokens_revoked: u64,
+}
+
+/// Optional body of `POST /auth/logout-everywhere`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LogoutEverywhereRequest {
+    /// Also revoke every personal API token. Off unless sent: a token exists
+    /// to keep a device working across the user's own logouts.
+    revoke_personal_tokens: bool,
 }
 
 /// "Log out everywhere" (docs/session-revocation.md): ends every session the
@@ -816,6 +828,7 @@ async fn logout_everywhere(
     State(app): State<App>,
     user: AuthenticatedUser,
     headers: axum::http::HeaderMap,
+    body: Option<Json<LogoutEverywhereRequest>>,
 ) -> Response {
     let Some(end_session_url) = app.logout_everywhere.end_session_url() else {
         return StatusCode::NOT_FOUND.into_response();
@@ -834,8 +847,10 @@ async fn logout_everywhere(
         return (StatusCode::FORBIDDEN, "cross-site request rejected").into_response();
     }
 
-    let sessions_deleted = match users::end_all_sessions(&app.database, &user.id).await {
-        Ok(deleted) => deleted,
+    let revoke_personal_tokens = body.is_some_and(|Json(body)| body.revoke_personal_tokens);
+    let ended = match users::end_all_sessions(&app.database, &user.id, revoke_personal_tokens).await
+    {
+        Ok(ended) => ended,
         Err(err) => {
             if let Some(unavailable) = crate::unavailable::response_for(&err) {
                 return unavailable.into_response();
@@ -851,11 +866,22 @@ async fn logout_everywhere(
     crate::session_events::record_revoked(
         crate::session_events::RevokeReason::LogoutEverywhere,
         Some(&user.id),
-        sessions_deleted,
+        ended.sessions_deleted,
     );
+    if ended.tokens_revoked > 0 {
+        tracing::info!(
+            audit = true,
+            event = "personal_token_revoked",
+            reason = "user",
+            user_id = %user.id,
+            count = ended.tokens_revoked,
+            "a user revoked personal API tokens with log out everywhere"
+        );
+    }
 
     let mut response = Json(LogoutEverywhereResponse {
         end_session_url: end_session_url.to_string(),
+        personal_tokens_revoked: ended.tokens_revoked,
     })
     .into_response();
     response
@@ -1085,6 +1111,10 @@ pub(crate) struct SessionResponse {
     /// Whether "Log out everywhere" is on (`LOGOUT_EVERYWHERE_ENABLED`), so
     /// the account menu offers it; `false` when logged out.
     logout_everywhere_enabled: bool,
+    /// Whether making a personal API token and connecting an app need a
+    /// recent login (`CONFIRM_LASTING_ACCESS_ENABLED`), so the site can say
+    /// so; `false` when logged out.
+    confirm_lasting_access: bool,
 }
 
 async fn session(
@@ -1107,6 +1137,7 @@ async fn session(
             webhooks_enabled: crate::data::webhooks::enabled(),
             recently_deleted_enabled: crate::data::recently_deleted::enabled(),
             logout_everywhere_enabled: app.logout_everywhere.enabled(),
+            confirm_lasting_access: app.confirm_lasting_access,
         }),
         None => Json(SessionResponse {
             authenticated: false,
@@ -1122,6 +1153,7 @@ async fn session(
             webhooks_enabled: false,
             recently_deleted_enabled: false,
             logout_everywhere_enabled: false,
+            confirm_lasting_access: false,
         }),
     }
 }
@@ -1273,6 +1305,7 @@ mod tests {
             webhooks_enabled: false,
             recently_deleted_enabled: false,
             logout_everywhere_enabled: false,
+            confirm_lasting_access: false,
         };
         let json = serde_json::to_value(&response).expect("serializes");
         assert_eq!(
@@ -1298,6 +1331,7 @@ mod tests {
             webhooks_enabled: false,
             recently_deleted_enabled: false,
             logout_everywhere_enabled: false,
+            confirm_lasting_access: false,
         };
         let json = serde_json::to_value(&response).expect("serializes");
         assert_eq!(json["groups"], serde_json::json!([]));
@@ -1903,7 +1937,7 @@ mod logout_everywhere_db_tests {
         assert!(cookie.contains("Secure"), "{cookie}");
         assert_eq!(
             json(response).await,
-            serde_json::json!({ "endSessionUrl": END_SESSION_URL })
+            serde_json::json!({ "endSessionUrl": END_SESSION_URL, "personalTokensRevoked": 0 })
         );
 
         assert_eq!(users::count_sessions(&pool, "LE-A").await.unwrap(), 0);
@@ -1962,6 +1996,73 @@ mod logout_everywhere_db_tests {
         .expect("the user exists");
         assert_eq!(again.sessions_deleted, 0);
         assert_eq!(again.grants_revoked, 0);
+    }
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn it_revokes_personal_tokens_only_when_asked(pool: PgPool) {
+        user(&pool, "LE-T").await;
+        user(&pool, "LE-U").await;
+        for (owner, hash) in [("LE-T", 1_u8), ("LE-T", 2), ("LE-U", 3)] {
+            sqlx::query(
+                "INSERT INTO personal_api_tokens \
+                     (user_id, name, token_hash, hint, scopes, expires_at) \
+                 VALUES ($1, 'Display', $2, 'abcd', '{lines:read}', NOW() + INTERVAL '1 day')",
+            )
+            .bind(owner)
+            .bind(vec![hash; 32])
+            .execute(&pool)
+            .await
+            .expect("insert token");
+        }
+        let live = async |owner: &str| -> i64 {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM personal_api_tokens \
+                 WHERE user_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(owner)
+            .fetch_one(&pool)
+            .await
+            .expect("count tokens")
+        };
+        let router = super::router().with_state(app(pool.clone(), true));
+        let call = async |body: Option<&str>| {
+            // The call before this one also refuses sessions older than itself.
+            sqlx::query("UPDATE users SET sessions_invalidated_at = NULL WHERE id = 'LE-T'")
+                .execute(&pool)
+                .await
+                .expect("clear the marker");
+            session(&pool, "le-t-1", "LE-T").await;
+            let mut request = post(Some(ORIGIN), Some("le-t-1"));
+            if let Some(body) = body {
+                request
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                *request.body_mut() = Body::from(body.to_string());
+            }
+            router.clone().oneshot(request).await.expect("call")
+        };
+
+        for body in [None, Some("{}"), Some(r#"{"revokePersonalTokens":false}"#)] {
+            let response = call(body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{body:?}");
+            assert_eq!(json(response).await["personalTokensRevoked"], 0);
+            assert_eq!(live("LE-T").await, 2, "{body:?}");
+        }
+
+        // A body it can't read ends nothing, rather than leaving the tokens
+        // out without saying so.
+        let response = call(Some(r#"{"revokePersonalTokens":"#)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(users::count_sessions(&pool, "LE-T").await.unwrap(), 1);
+        users::end_all_sessions(&pool, "LE-T", false).await.unwrap();
+
+        let response = call(Some(r#"{"revokePersonalTokens":true}"#)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json(response).await["personalTokensRevoked"], 2);
+        assert_eq!(live("LE-T").await, 0);
+        assert_eq!(live("LE-U").await, 1);
+        assert_eq!(users::count_sessions(&pool, "LE-T").await.unwrap(), 0);
     }
 
     #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]

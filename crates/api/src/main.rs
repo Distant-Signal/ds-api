@@ -279,6 +279,10 @@ fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
         .env(data::webhooks::WEBHOOKS_ENABLED_ENV, Some("false"))
         .env(data::recently_deleted::ENABLED_ENV, Some("false"))
         .env(api::auth::logout_everywhere::ENABLED_ENV, Some("false"))
+        .env(
+            api::auth::recent_login::CONFIRM_LASTING_ACCESS_ENV,
+            Some("false"),
+        )
         .env(data::station_board::ENABLED_ENV, Some("false"))
         .env(
             data::unconfirmed_skip::UNCONFIRMED_SKIP_ENABLED_ENV,

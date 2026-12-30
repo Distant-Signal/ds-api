@@ -19,15 +19,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::app::{App, Router};
-use crate::auth::delegated::error_response;
-use crate::auth::{self, AuthenticatedUser};
+use crate::auth::{self, AuthenticatedUser, recent_login};
 use crate::data::{account, users};
-
-/// The `error` code of the `403` `DELETE /public/account` answers while
-/// the session's login is older than `SESSION_RECENT_LOGIN_MINUTES`: the
-/// client sends the user through `GET /public/auth/login?reauth=1` and
-/// retries.
-pub const RECENT_LOGIN_REQUIRED: &str = "recent_login_required";
 
 pub fn router() -> Router {
     Router::new()
@@ -80,16 +73,10 @@ async fn delete_account(
         );
         return (StatusCode::FORBIDDEN, "cross-site request rejected").into_response();
     }
-    if !users::login_is_recent(
-        user.authenticated_at,
-        chrono::Utc::now(),
-        app.config.session_recent_login_minutes,
-    ) {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            RECENT_LOGIN_REQUIRED,
-            "confirm it's you again to delete your account",
-        );
+    if let Some(refusal) =
+        recent_login::refusal(&app, &user, "confirm it's you again to delete your account")
+    {
+        return refusal;
     }
     if !is_confirmed(&body.confirm) {
         return (
@@ -309,6 +296,7 @@ mod db_tests {
             tfl_arrivals: std::sync::Arc::default(),
             personal_tokens: std::sync::Arc::default(),
             logout_everywhere: crate::auth::logout_everywhere::LogoutEverywhere::default(),
+            confirm_lasting_access: false,
             no_trains: std::sync::Arc::default(),
             schedule_crs_line_index: std::collections::HashMap::new(),
         })
@@ -502,7 +490,10 @@ mod db_tests {
                 .await
                 .unwrap();
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(json["error"], super::RECENT_LOGIN_REQUIRED);
+            assert_eq!(
+                json["error"],
+                crate::auth::recent_login::RECENT_LOGIN_REQUIRED
+            );
             assert!(user_exists(&pool, user).await, "{minutes_ago:?}");
         }
 

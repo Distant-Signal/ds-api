@@ -50,7 +50,12 @@ fn harness(pool: PgPool, settings: PersonalTokenSettings) -> Harness {
 }
 
 fn harness_with(pool: PgPool, tokens: PersonalTokens) -> Harness {
+    build_harness(pool, tokens, false)
+}
+
+fn build_harness(pool: PgPool, tokens: PersonalTokens, confirm_lasting_access: bool) -> Harness {
     let mut state = Arc::try_unwrap(crate::test_support::inert_app(pool)).expect("a fresh app");
+    state.confirm_lasting_access = confirm_lasting_access;
     state.personal_tokens = Arc::new(tokens);
     let app: App = Arc::new(state);
     let main = crate::app::Router::new()
@@ -149,6 +154,81 @@ async fn create(h: &Harness, raw: &str, scopes: &[&str]) -> (StatusCode, Value) 
 
 fn bearer(token: &str) -> String {
     format!("Bearer {token}")
+}
+
+/// DS-1407: with the switch on, a token needs a recent login; a request that
+/// is wrong anyway says so first, and tokens made earlier keep working.
+#[tokio::test]
+#[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p api \
+            personal_tokens_db_tests -- --ignored --test-threads=1`"]
+async fn creating_a_token_needs_a_recent_login_with_the_switch_on() {
+    let pool = connect().await;
+    cleanup(&pool, "TEST-PTOK-RL").await;
+    let off = harness(pool.clone(), settings());
+    let on = build_harness(pool.clone(), PersonalTokens::new(settings()), true);
+    let raw = seed_user(&pool, "TEST-PTOK-RL1").await;
+    let set_age = async |minutes: Option<i32>| {
+        sqlx::query(
+            "UPDATE sessions SET authenticated_at = now() - make_interval(mins => $2) \
+             WHERE user_id = $1",
+        )
+        .bind("TEST-PTOK-RL1")
+        .bind(minutes)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+
+    // Off: the login's age doesn't matter.
+    set_age(None).await;
+    let (status, body) = create(&off, &raw, &["lines:read"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let auth = bearer(body["token"].as_str().unwrap());
+
+    for age in [Some(16), None] {
+        set_age(age).await;
+        let (status, body) = create(&on, &raw, &["lines:read"]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{age:?}: {body}");
+        assert_eq!(body["error"], "recent_login_required");
+        let (status, body) = create(&on, &raw, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM personal_api_tokens WHERE user_id = $1")
+            .bind("TEST-PTOK-RL1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    let (status, _, me) = send(
+        &on.tokens,
+        "GET",
+        "/v1/me",
+        &[("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+
+    set_age(Some(1)).await;
+    let (status, body) = create(&on, &raw, &["lines:read"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // The website can tell whether it will be asked.
+    for (h, expected) in [(&off, false), (&on, true)] {
+        let (_, _, session) = send(
+            &h.main,
+            "GET",
+            "/public/auth/session",
+            &[("cookie", &cookie(&raw))],
+            None,
+        )
+        .await;
+        assert_eq!(session["confirmLastingAccess"], json!(expected));
+    }
+    let (_, _, session) = send(&on.main, "GET", "/public/auth/session", &[], None).await;
+    assert_eq!(session["confirmLastingAccess"], json!(false));
+    cleanup(&pool, "TEST-PTOK-RL").await;
 }
 
 /// DS-757: the extra minutes to change trains are the web app's own

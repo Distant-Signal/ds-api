@@ -1289,7 +1289,14 @@ pub async fn revoke_all_sessions(
 /// ([`revoke_all_sessions`], reason `backchannel`), and until then a
 /// connected app only needs to be refused its older tokens. The grant's
 /// `revoked_reason` stays a value the schema already knows.
-pub async fn end_all_sessions(pool: &PgPool, user_id: &str) -> Result<u64> {
+///
+/// `revoke_personal_tokens` also revokes every personal API token, in the
+/// same transaction; without it they keep working.
+pub async fn end_all_sessions(
+    pool: &PgPool,
+    user_id: &str,
+    revoke_personal_tokens: bool,
+) -> Result<SessionRevocation> {
     let mut tx = pool.begin().await?;
     sqlx::query("UPDATE users SET sessions_invalidated_at = NOW() WHERE id = $1")
         .bind(user_id)
@@ -1307,16 +1314,31 @@ pub async fn end_all_sessions(pool: &PgPool, user_id: &str) -> Result<u64> {
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
+    let tokens_revoked = if revoke_personal_tokens {
+        crate::data::personal_tokens::revoke_all_for_user(
+            &mut *tx,
+            user_id,
+            crate::data::personal_tokens::RevokeReason::User,
+        )
+        .await?
+    } else {
+        0
+    };
     tx.commit().await?;
-    Ok(sessions_deleted)
+    Ok(SessionRevocation {
+        sessions_deleted,
+        grants_revoked: 0,
+        tokens_revoked,
+    })
 }
 
-/// What [`revoke_all_sessions`] ended.
+/// What [`revoke_all_sessions`] or [`end_all_sessions`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionRevocation {
     pub sessions_deleted: u64,
     pub grants_revoked: u64,
-    /// Personal API tokens revoked (an admin revocation only).
+    /// Personal API tokens revoked: by an admin's revocation, or by "log out
+    /// everywhere" when the user asked for it.
     pub tokens_revoked: u64,
 }
 

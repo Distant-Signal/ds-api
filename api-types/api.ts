@@ -3361,7 +3361,11 @@ export type LogoutEverywhereResponse = {
  * to it; the provider then ends this browser's login session and sends
  * the back-channel logout.
  */
-endSessionUrl: string, };
+endSessionUrl: string, 
+/**
+ * How many personal API tokens it revoked; 0 unless asked to.
+ */
+personalTokensRevoked: number, };
 
 /**
  * What `POST /auth/logout` answers when logging out also ends the identity
@@ -4912,7 +4916,13 @@ recentlyDeletedEnabled: boolean,
  * Whether "Log out everywhere" is on (`LOGOUT_EVERYWHERE_ENABLED`), so
  * the account menu offers it; `false` when logged out.
  */
-logoutEverywhereEnabled: boolean, };
+logoutEverywhereEnabled: boolean, 
+/**
+ * Whether making a personal API token and connecting an app need a
+ * recent login (`CONFIRM_LASTING_ACCESS_ENABLED`), so the site can say
+ * so; `false` when logged out.
+ */
+confirmLastingAccess: boolean, };
 
 export type SetTemplateActiveRequest = { active: boolean, };
 

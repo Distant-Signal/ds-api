@@ -21,7 +21,7 @@ logs that say why a session ended are in `crates/api/src/session_events.rs`
 | --- | --- | --- |
 | The user | Account menu, "log out" (`POST /api/auth/logout`) | Ends this browser's session, and with `SSO_BROWSER_LOGOUT_URL` set the identity provider's session in this browser too: see "Log out" below. Other devices and connected apps are left alone |
 | The user | Account menu, "log out other sessions" (`POST /api/auth/sessions/revoke-others`) | Ends all of their sessions and reissues one for the current browser. The optional body `{"revokeCalendarFeed": true, "revokePersonalTokens": true, "revokeShareLinks": true, "revokeInviteLinks": true}` (all default false) also revokes the calendar feed link, every personal API token, the journey share links the user created and the group invite links the user created |
-| The user | Account menu, "log out everywhere" (`POST /api/auth/logout-everywhere`, off by default: see "Log out everywhere" below) | Ends all of their sessions, this browser's included, then the site sends the browser to the identity provider's end-session URL |
+| The user | Account menu, "log out everywhere" (`POST /api/auth/logout-everywhere`, off by default: see "Log out everywhere" below) | Ends all of their sessions, this browser's included, then the site sends the browser to the identity provider's end-session URL. The optional body `{"revokePersonalTokens": true}` (default false) also revokes every personal API token |
 | An admin | `POST /api/admin/users/revoke-sessions` | Ends all of the target user's sessions |
 | Authentik | Back-channel logout to `POST /api/auth/backchannel-logout` | Ends all of that user's sessions |
 
@@ -116,7 +116,7 @@ api): cookie session only, the same strict Origin/Referer check as logout
 are not accepted). In one transaction it sets `sessions_invalidated_at`,
 deletes every `sessions` row of the user (the current browser's too) and moves
 each live delegated grant's `not_before` to now. It then clears the session
-cookie and answers `200 {"endSessionUrl": "..."}` (`Cache-Control:
+cookie and answers `200 {"endSessionUrl": "...", "personalTokensRevoked": 0}` (`Cache-Control:
 no-store`); the site clears its own browser-held account data and navigates
 to that URL. The metric and log reason is `logout_everywhere`
 (`session_events_total{event="revoked",reason="logout_everywhere"}`, rows in
@@ -141,7 +141,9 @@ and through the back-channel logouts every connected app's tokens (DS-MCP's
 tokens and the Distant Signal delegated grant). **What it does not end.**
 Identity provider sessions in other browsers (a login there can sign the user
 straight back in to Distant Signal), and the upstream Discord or Google sessions, which stay. Personal API tokens, the
-calendar feed and share and invite links are untouched. The honest summary:
+calendar feed and share and invite links are untouched. With the body
+`{"revokePersonalTokens": true}` (default false) the personal API tokens are revoked too,
+in the same transaction; `personalTokensRevoked` in the answer says how many. The honest summary:
 it logs the user out of Distant Signal everywhere and out of the provider on
 this browser, not out of everything.
 
@@ -158,7 +160,35 @@ and the user lands on the provider's own page afterwards.
 (or unset it). The route is `404` and the menu item disappears on the next
 session check. Sessions already ended stay ended.
 
-## Recent login for account deletion
+## Recent login
+
+What needs one:
+
+| Action | When |
+| --- | --- |
+| Deleting the account (`DELETE /api/account`) | Always |
+| Making a personal API token (`POST /api/account/personal-tokens`) | With `CONFIRM_LASTING_ACCESS_ENABLED` |
+| Connecting an app, or changing what it may do (`POST /api/account/connected-apps/{client}`, the consent page's "Allow") | With `CONFIRM_LASTING_ACCESS_ENABLED` |
+
+**`CONFIRM_LASTING_ACCESS_ENABLED`** (default `false`). A token or a connected app
+keeps its access after the session that made it, so giving it asks for a login first.
+`GET /auth/session` has it as
+`confirmLastingAccess`, so the site only says that it will ask when it does. Apps that
+are connected already never ask: they don't use these routes. Nor does revoking a
+token or disconnecting an app.
+
+**Leave it off for now.** Confirming is a new login, and any
+[back-channel logout](#authentik-back-channel-logout) that comes with it ends
+everything the person has here: their other devices' sessions, and their connected
+apps. That is no loss to someone deleting their account, but making a token must not
+disconnect an app. Turn it on once a back-channel logout ends only the sessions of
+the login it is for (DS-1402), with a website that handles the refusal live too.
+Then check it: with another device logged in and an app connected, make a token,
+and see that both still work.
+
+**Rollback:** unset it. Nothing is stored for it.
+
+### The check
 
 `DELETE /api/account` answers `403 recent_login_required` unless the user
 last logged in at the identity provider at most `SESSION_RECENT_LOGIN_MINUTES`
@@ -173,6 +203,10 @@ in once more.
 The site satisfies the check by sending the user to
 `/api/auth/login?reauth=1&return_to=...`, which asks the identity provider
 for `prompt=login` and `max_age=60`.
+
+It is a new session, so the page comes back with nothing of the old one: the
+website keeps what the person had typed, and the consent page asks for a new
+`confirmationToken`.
 
 That login is refused (a redirect with `login=failed`, no new session) when:
 

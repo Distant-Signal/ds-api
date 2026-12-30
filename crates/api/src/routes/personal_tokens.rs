@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Router};
 use crate::auth::delegated::{error_response, log_hash};
-use crate::auth::{self, AuthenticatedUser, SESSION_COOKIE_NAME, hash_session_token, parse_cookie};
+use crate::auth::{
+    self, AuthenticatedUser, SESSION_COOKIE_NAME, hash_session_token, parse_cookie, recent_login,
+};
 use crate::data::personal_tokens::{self as data, CreateOutcome, RevokeReason, TokenRow};
 use crate::data::public_id::TokenRef;
 use crate::personal_tokens::{PersonalScope, token};
@@ -250,6 +252,12 @@ async fn create_token(
             return error_response(StatusCode::BAD_REQUEST, "invalid_request", message);
         }
     };
+    // After validation, so nobody confirms for a request that would fail.
+    if let Some(refusal) =
+        recent_login::lasting_access_refusal(&app, &user, "confirm it's you to create a token")
+    {
+        return refusal;
+    }
     let new = token::generate();
     match data::create(
         &app.database,

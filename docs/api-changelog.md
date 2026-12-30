@@ -3,6 +3,34 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: confirming before giving lasting access, and tokens in "Log out everywhere" (DS-1407)
+
+Additive. Nothing changes for a client that sends what it sent before.
+
+**Off by default (`CONFIRM_LASTING_ACCESS_ENABLED`): a recent log-in for new access.**
+
+- `POST /public/account/personal-tokens` and `POST /public/account/connected-apps/{client}`
+  can answer `403 {"error": "recent_login_required", "message": "..."}`, as
+  `DELETE /public/account` does, with the same 15 minutes. Send the browser to
+  `GET /public/auth/login?reauth=1&return_to=<path>` and try again.
+- `confirmLastingAccess` in `GET /public/auth/session` says whether it is on. It is
+  `false` when logged out.
+- The log-in starts a new session, so load the consent page again for a new
+  `confirmationToken`. Keep what the person typed in the browser, not in `return_to`.
+- Apps that are connected already, their token renewals, disconnecting and revoking
+  never ask.
+- It stays off for now. A new log-in still ends the person's other sessions and
+  connected apps, which making a token mustn't do. DS-1402 changes that first. Until a
+  website that knows this refusal is live, people would only see that it didn't work.
+
+**On at once: revoking tokens with "Log out everywhere".**
+
+- `POST /public/auth/logout-everywhere` takes an optional JSON body
+  `{"revokePersonalTokens": true}`, which also revokes every personal API token.
+  Without it they keep working, as before.
+- Its answer has `personalTokensRevoked`, the number revoked. An api from before this
+  ignores the body, so offer the option only with this one or later.
+
 ## 2026-12-30: how recent a log-in is (DS-1385)
 
 `DELETE /public/account` measures the recent log-in from when the login service says

@@ -99,7 +99,9 @@ per-service roles on, re-run the role setup so the api gets its grants on
 and the last 4 characters, scopes, created, expires, last used) with
 Revoke and Revoke all, and a form to create one: a name, scopes and a
 lifetime of 7, 30, 90 (default) or 365 days. The token is shown once. At
-most 10 working tokens per user (`maxActivePerUser`).
+most 10 working tokens per user (`maxActivePerUser`). With
+`CONFIRM_LASTING_ACCESS_ENABLED` (off by default) creating one needs a recent
+login: [session-revocation.md](session-revocation.md#recent-login).
 
 The website's `/developers` page explains tokens to users (what they are,
 how to create one, a `curl` example, the recipes) and `/developers/api` is

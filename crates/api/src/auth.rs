@@ -14,6 +14,7 @@ pub mod delegated;
 pub mod internal_oauth;
 pub mod logout_everywhere;
 pub mod oidc;
+pub mod recent_login;
 pub mod test_auth;
 
 use axum::extract::{FromRequestParts, Request, State};
