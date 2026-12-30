@@ -16,7 +16,8 @@ for. It was a `400`. Without it nothing changes.
     operator, not the best option's. It can be on the same line. With `operator`, it
     is another of those asked for.
   - `{"kind": "moreTimeToChange"}`: when every option so far has less than five
-    minutes to spare at a change, one with five more.
+    minutes to spare at a change, one with five more. Not once a later train beats
+    the best option and has that time too.
   - `{"kind": "laterTrain"}`, or with `arriveBy` `{"kind": "earlierTrain"}`: the
     next departures, or the ones before, to fill the list. They are no other way to
     go, so show them apart.

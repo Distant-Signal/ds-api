@@ -125,6 +125,13 @@ impl<J: OptionJourney> Against<'_, J> {
         )
     }
 
+    /// Whether some choice near the best has no tight change.
+    fn has_time_to_change(&self, choices: &[Choice<J>]) -> bool {
+        choices
+            .iter()
+            .any(|choice| !self.has_tight_change(&choice.journey) && self.near(&choice.journey))
+    }
+
     fn done(&self, choices: &[Choice<J>]) -> bool {
         choices.len() >= self.asked.count || (self.asked.stopped)()
     }
@@ -222,10 +229,7 @@ impl<J: OptionJourney> Against<'_, J> {
         choices: &mut Vec<Choice<J>>,
         search: &mut impl FnMut(&Restrictions, Option<u32>) -> Option<J>,
     ) {
-        let roomy = |choice: &Choice<J>| {
-            !self.has_tight_change(&choice.journey) && self.near(&choice.journey)
-        };
-        if self.done(choices) || choices.iter().any(roomy) {
+        if self.done(choices) || self.has_time_to_change(choices) {
             return;
         }
         let restrictions = self
@@ -298,12 +302,27 @@ impl<J: OptionJourney> Against<'_, J> {
                 && self.sane(&journey, choices);
             let mut at = beaten.as_ref().map_or(choices.len(), |(at, _)| *at);
             if new {
-                // Its own operator is no other one now. Those come before it.
-                if let Some(operator) = self.operator(&journey).filter(|_| beats) {
+                if beats {
+                    // Its own operator is no other one now, and with time to
+                    // change no option has more. Those come before it.
+                    let other = self.operator(&journey).map(AlternativeKind::OtherOperator);
+                    let tight = self.has_tight_change(&journey);
+                    let more = (!tight).then_some(AlternativeKind::MoreTimeToChange);
                     let count = choices.len();
-                    let other = AlternativeKind::OtherOperator(operator);
-                    choices.retain(|c| c.alternative.as_ref().is_none_or(|a| a.kind != other));
+                    choices.retain(|choice| {
+                        let kind = choice.alternative.as_ref().map(|a| a.kind);
+                        kind.is_none() || kind != other && kind != more
+                    });
                     at -= count - choices.len();
+                    // The one it beats may be the only one with that time.
+                    let wanted = tight && !self.has_time_to_change(choices);
+                    let roomy = beaten.map(|(_, choice)| choice.journey);
+                    if let Some(roomy) =
+                        roomy.filter(|one| wanted && !self.has_tight_change(one) && self.near(one))
+                    {
+                        choices.insert(at, marked(roomy, AlternativeKind::MoreTimeToChange));
+                        at += 1;
+                    }
                 }
                 choices.insert(at, marked(journey, AlternativeKind::NextDeparture));
                 if beats {
@@ -590,6 +609,42 @@ mod tests {
         assert_eq!(
             found(&trains, None, None, 5).0,
             named(&[("IN1+ON", None), ("BYC+ON2", route)])
+        );
+    }
+
+    /// IN1 has 8 minutes to catch ON, IN2 has 20. IN3 has 16 and leaves
+    /// later still, so beside it IN2 is no option.
+    #[test]
+    fn more_time_to_change_goes_once_the_best_has_it() {
+        let next = Some(AlternativeKind::NextDeparture);
+        let more = Some(AlternativeKind::MoreTimeToChange);
+        let on = [("S", 640), ("C", 650), ("M", 665)];
+        let trains = [
+            train("IN1", "VT", &[("L", 545), ("S", 632)]),
+            train("IN2", "VT", &[("L", 547), ("C", 630)]),
+            train("ON", "VT", &on),
+        ];
+        let tight = [("IN1+ON", None), ("IN2+ON", more)];
+        assert_eq!(found(&trains, None, None, 5).0, named(&tight));
+        let later = [
+            &trains[..],
+            &[train("IN3", "VT", &[("L", 565), ("C", 634)])],
+        ]
+        .concat();
+        assert_eq!(
+            found(&later, None, None, 5).0,
+            named(&[("IN1+ON", None), ("IN3+ON", next)])
+        );
+        // IN4 leaves last, and has 7: then IN3 is the one with more time.
+        let last = [&later[..], &[train("IN4", "VT", &[("L", 570), ("C", 643)])]].concat();
+        assert_eq!(
+            found(&last, None, None, 5).0,
+            named(&[("IN1+ON", None), ("IN3+ON", more), ("IN4+ON", next)])
+        );
+        // Not when the first option has time: IN2, without IN1.
+        assert_eq!(
+            found(&last[1..], None, None, 5).0,
+            named(&[("IN2+ON", None), ("IN4+ON", next)])
         );
     }
 

@@ -241,11 +241,13 @@ fn fill(kept: &mut Vec<Journey>, mut rest: Vec<Journey>, direction: Direction, a
         // `left` has its best first, so at most one beats it.
         if found.beats(&best, direction) {
             best = found;
-            // Its own operator is no other one now, but can have a later train.
-            let by = main_operator(&journey);
-            left.extend(kept.extract_if(.., |other| {
-                matches!(kind(other), Some(AlternativeKind::OtherOperator(_)))
-                    && main_operator(other) == by
+            // Its own operator is no other one now, and with time to change no
+            // option has more. Those can still be later trains.
+            let (by, tight) = (main_operator(&journey), tight(&journey));
+            left.extend(kept.extract_if(.., |other| match kind(other) {
+                Some(AlternativeKind::OtherOperator(_)) => main_operator(other) == by,
+                Some(AlternativeKind::MoreTimeToChange) => !tight,
+                _ => false,
             }));
             left.make_contiguous()
                 .sort_by_key(|journey| rank(journey, arrive_by));
@@ -797,6 +799,34 @@ mod tests {
         assert_eq!(beside_a_better_one(next, 1432), best);
         let after = [&best[..], &[("SLOWER".to_string(), Some(next))]].concat();
         assert_eq!(beside_a_better_one(next, 1440), after);
+    }
+
+    /// QUICK leaves later than the best, and has time to change as well.
+    #[test]
+    fn more_time_to_change_goes_once_a_later_train_has_it() {
+        let next = AlternativeKind::NextDeparture;
+        let beside = |quick_in: u32, at: u32| {
+            let trains = [("IN1", 1430, 1450), ("TIGHT", 1452, 1520)];
+            let roomy = [("IN2", at, 1450), ("ROOMY", 1470, 1530)];
+            let quick = [("IN3", 1436, quick_in), ("QUICK", 1455, 1520)];
+            let earlier = plan(
+                vec![
+                    itinerary(d(), &trains),
+                    marked(AlternativeKind::MoreTimeToChange, itinerary(d(), &roomy)),
+                    marked(next, itinerary(d(), &quick)),
+                ],
+                None,
+            );
+            five(earlier, plan(Vec::new(), None))
+        };
+        let named = |name: &str, kind| (name.to_string(), kind);
+        let best = [named("IN1+TIGHT", None), named("IN3+QUICK", Some(next))];
+        assert_eq!(beside(1440, 1432), best);
+        let after = [&best[..], &[named("IN2+ROOMY", Some(next))]].concat();
+        assert_eq!(beside(1440, 1438), after);
+        // Not when that one's change is tight too.
+        let more = named("IN2+ROOMY", Some(AlternativeKind::MoreTimeToChange));
+        assert_eq!(beside(1453, 1432), [best[0].clone(), more, best[1].clone()]);
     }
 
     #[test]
