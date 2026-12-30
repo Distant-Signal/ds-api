@@ -270,7 +270,7 @@ impl AdditionalClaims for AccessGroupClaims {}
 pub struct ExchangedLogin {
     pub identity: OidcIdentity,
     pub refresh_token: Option<String>,
-    /// The ID token's `auth_time`: when the user last authenticated at the
+    /// The ID token's `auth_time`: when the user last logged in at the
     /// provider. `None` when the provider did not send it.
     pub auth_time: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -324,17 +324,32 @@ impl LoginOption {
     }
 }
 
-/// Whether a login whose ID token carries `auth_time` was a fresh
-/// authentication: at most `window` before `now`. An absent `auth_time`
-/// counts as fresh (a provider that honoured `prompt=login` but omits the
-/// claim cannot be checked; the prompt is the control then).
+/// The `max_age`, in seconds, of a login that forces re-authentication: the
+/// provider has to make a new one when the user's last is older than this.
+/// Not so short that a slow redirect outlasts it, and shorter than the
+/// shortest `SESSION_RECENT_LOGIN_MINUTES`.
+pub const REAUTH_MAX_AGE_SECS: u64 = 60;
+
+/// How far ahead of this clock an `auth_time` may be. More than clocks drift
+/// apart: a time further ahead than this is wrong, and says nothing about
+/// when the login was.
+pub const AUTH_TIME_MAX_AHEAD: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Whether the ID token's `auth_time` is recent: at most `window` before
+/// `now`, and at most [`AUTH_TIME_MAX_AHEAD`] after it. An absent `auth_time`
+/// is not: a provider has to send it when asked for a `max_age` (OIDC Core 2).
+///
+/// A recent one means that the provider made a new login. It doesn't say what
+/// the provider asked for.
 #[must_use]
 pub fn auth_time_is_fresh(
     auth_time: Option<chrono::DateTime<chrono::Utc>>,
     now: chrono::DateTime<chrono::Utc>,
     window: chrono::Duration,
 ) -> bool {
-    auth_time.is_none_or(|auth_time| now - auth_time <= window)
+    auth_time.is_some_and(|auth_time| {
+        now - auth_time <= window && auth_time - now <= AUTH_TIME_MAX_AHEAD
+    })
 }
 
 /// Mirrors `openidconnect::core`'s own `CoreIdTokenFields`/
@@ -543,7 +558,7 @@ impl OidcClient {
     ///
     /// `force_reauth` asks the provider to authenticate the user again
     /// even if it holds a live session for them: `prompt=login` and
-    /// `max_age=0` (OIDC Core 3.1.2.1; Authentik honours both), and the
+    /// a short `max_age` (OIDC Core 3.1.2.1; [`REAUTH_MAX_AGE_SECS`]), and the
     /// `state` is marked ([`REAUTH_STATE_PREFIX`]) so the callback knows to
     /// check the ID token's `auth_time`. It is how an account deletion
     /// gets the recent login it requires.
@@ -573,7 +588,7 @@ impl OidcClient {
         if force_reauth {
             request = request
                 .add_prompt(CoreAuthPrompt::Login)
-                .set_max_age(std::time::Duration::ZERO);
+                .set_max_age(std::time::Duration::from_secs(REAUTH_MAX_AGE_SECS));
         }
         if let Some(option) = option.filter(|_| !force_reauth) {
             request = request.add_extra_param(LOGIN_OPTION_PARAM, option.as_param());
@@ -655,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn auth_time_must_be_inside_the_window_but_an_absent_one_cannot_be_checked() {
+    fn auth_time_must_be_there_and_inside_the_window() {
         use chrono::{Duration, Utc};
         let now = Utc::now();
         let window = Duration::minutes(15);
@@ -669,7 +684,24 @@ mod tests {
             now,
             window
         ));
-        assert!(auth_time_is_fresh(None, now, window));
+        assert!(!auth_time_is_fresh(None, now, window));
+    }
+
+    #[test]
+    fn auth_time_may_be_only_a_little_ahead() {
+        use chrono::{Duration, Utc};
+        let now = Utc::now();
+        let window = Duration::minutes(15);
+        assert!(auth_time_is_fresh(
+            Some(now + AUTH_TIME_MAX_AHEAD),
+            now,
+            window
+        ));
+        assert!(!auth_time_is_fresh(
+            Some(now + AUTH_TIME_MAX_AHEAD + Duration::seconds(1)),
+            now,
+            window
+        ));
     }
 
     #[test]
@@ -716,6 +748,7 @@ mod tests {
         assert_eq!(values(&query, "client_id"), ["test-client"]);
         assert_eq!(values(&query, LOGIN_OPTION_PARAM), [""; 0]);
         assert_eq!(values(&query, "prompt"), [""; 0]);
+        assert_eq!(values(&query, "max_age"), [""; 0]);
     }
 
     #[tokio::test]
@@ -730,7 +763,7 @@ mod tests {
         let query = authorize_query(true, Some(LoginOption::Google)).await;
         assert_eq!(values(&query, LOGIN_OPTION_PARAM), [""; 0]);
         assert_eq!(values(&query, "prompt"), ["login"]);
-        assert_eq!(values(&query, "max_age"), ["0"]);
+        assert_eq!(values(&query, "max_age"), ["60"]);
         assert!(values(&query, "state")[0].starts_with(REAUTH_STATE_PREFIX));
     }
 
