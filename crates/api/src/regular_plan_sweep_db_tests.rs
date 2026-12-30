@@ -57,6 +57,7 @@ async fn cleanup(pool: &PgPool) -> FixtureCleanup {
     ];
     for date in [DATE, EVE_OF_STP, STP_DATE, UNPUBLISHED_DATE] {
         statements.extend([
+            format!("DELETE FROM tracked_stop_boards WHERE service_date = '{date}'"),
             format!("DELETE FROM trains WHERE service_date = '{date}'"),
             format!("DELETE FROM schedule_calling_points_full WHERE service_date = '{date}'"),
             format!("DELETE FROM schedule_destination_departures WHERE service_date = '{date}'"),
@@ -675,6 +676,148 @@ async fn accepting_a_suggestion_saves_the_users_pick_which_the_sweep_never_repla
         legs_of(&pool, journey).await,
         [(Some("RG0001".to_string()), "manual".to_string())]
     );
+}
+
+/// A station board read for the train `uid` on `date`: live data.
+async fn board(pool: &PgPool, uid: &str, date: &str) {
+    exec(
+        &ds_store::test_support::schedule_fixture_pool(pool).await,
+        &format!(
+            "INSERT INTO tracked_stop_boards (train_uid, service_date, crs, polled_at, departures) \
+             VALUES ('{uid}', '{date}', 'ZPA', now(), '[]')"
+        ),
+    )
+    .await;
+}
+
+/// An option accepted once the train before it has live data keeps that plan,
+/// and the day can still be planned: another option is accepted after it, and
+/// the sweep leaves the owner's pick alone.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn an_option_accepted_on_the_day_keeps_the_plan_before_it() {
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool, DATE).await;
+    let token = seed_user(&pool).await;
+    let date = day(DATE);
+    let _now = crate::routes::pin_london_now_for_tests(london(date, 6, 0));
+    let usual = ("RG0002", "08:12", "SW");
+    let journey = occurrence(&pool, "auto", "depart_after", "07:45", usual, date).await;
+    run_sweep(&app(&pool), &config(), evening_before(date))
+        .await
+        .expect("sweep");
+    board(&pool, "RG0002", DATE).await;
+    let router = router(pool.clone());
+    let uri = format!("/Journeys/{journey}");
+    let mut trains = vec![(1, Some("RG0002".to_string()))];
+    for (index, revision_no) in [(1, 2), (2, 3)] {
+        let (_, detail) = call(&router, "GET", &uri, &token, None).await;
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("{uri}/regular-plan/accept"),
+            &token,
+            Some(serde_json::json!({
+                "index": index, "plannedAt": detail["regularPlan"]["plannedAt"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revisionNo"], revision_no, "{body}");
+        trains.push((revision_no, legs_of(&pool, journey).await[0].0.clone()));
+    }
+    assert_eq!(revisions_of(&pool, journey).await, trains);
+    assert!(
+        trains[1] != trains[2] && trains[0].1 != trains[1].1,
+        "{trains:?}"
+    );
+
+    publish(
+        &ds_store::test_support::schedule_fixture_pool(&pool).await,
+        "ON-THE-DAY",
+    )
+    .await;
+    let swept = run_sweep(&app(&pool), &config(), london(date, 6, 10))
+        .await
+        .expect("sweep");
+    assert_eq!(swept.occurrences, 0, "{swept:?}");
+}
+
+/// A leg its owner adds on the day keeps the plan before it and doesn't stop
+/// the sweep, which keeps the plan it replaces as well, and says that the
+/// change is ours. A train it only takes off is kept too.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn the_sweep_still_plans_a_day_with_a_kept_plan_and_keeps_its_own() {
+    let pool = connect().await;
+    for (gone, expected) in [
+        (&["RG0002"][..], Some("RG0001")),
+        (&["RG0001", "RG0002", "RG0003", "RG0004"][..], None),
+    ] {
+        let _cleanup = cleanup(&pool).await;
+        seed_timetable(&pool, STP_DATE).await;
+        // A train the other way: the day stays published without the rest.
+        let owner = ds_store::test_support::schedule_fixture_pool(&pool).await;
+        for sql in [
+            "INSERT INTO schedule_calling_points_full \
+                 (service_date, uid, seq, tiploc, kind, booked_departure, public_departure, \
+                  booked_arrival, public_arrival, day_offset, can_board, can_alight) VALUES \
+             ('2099-07-14', 'RG0009', 1, 'RGTSTB', 'origin', '09:00', '09:00', NULL, NULL, 0, TRUE, TRUE), \
+             ('2099-07-14', 'RG0009', 2, 'RGTSTA', 'terminate', NULL, NULL, '09:30', '09:30', 0, TRUE, TRUE)",
+            "INSERT INTO schedule_destination_departures \
+                 (service_date, destination_crs, scheduled, train_uid, origin_crs, \
+                  destination_arrival, operator_atoc, public_departure, public_destination_arrival) \
+             VALUES ('2099-07-14', 'ZPA', '09:00', 'RG0009', 'ZPB', '09:30', 'SW', '09:00', '09:30')",
+        ] {
+            exec(&owner, sql).await;
+        }
+        seed_user(&pool).await;
+        let (owner, _publishes) = publisher(&pool).await;
+        let date = day(STP_DATE);
+        let _now = crate::routes::pin_london_now_for_tests(london(date, 5, 5));
+        let usual = ("RG0002", "08:12", "SW");
+        let journey = occurrence(&pool, "auto", "depart_after", "07:45", usual, date).await;
+        run_sweep(&app(&pool), &config(), evening_before(date))
+            .await
+            .expect("sweep");
+        board(&pool, "RG0002", STP_DATE).await;
+        let first = leg_ids(&pool, journey).await[0];
+        let ride = bus("Home", "Regular A", london(date, 7, 20));
+        add_leg(&pool, journey, &ride, Some(first)).await;
+        assert_eq!(
+            revisions_of(&pool, journey).await,
+            [
+                (1, Some("RG0002".to_string())),
+                (2, None),
+                (2, Some("RG0002".to_string()))
+            ]
+        );
+
+        for uid in gone {
+            withdraw(&owner, uid).await;
+        }
+        let swept = run_sweep(&app(&pool), &config(), london(date, 5, 20))
+            .await
+            .expect("sweep");
+        assert_eq!(swept.occurrences, 1, "{swept:?}");
+        assert_eq!(
+            revisions_of(&pool, journey).await[3..],
+            [(3, None), (3, expected.map(str::to_string))],
+            "{swept:?}"
+        );
+        let latest = &journey_revisions::list_revisions(&pool, journey)
+            .await
+            .expect("revisions")[0];
+        assert_eq!(
+            (
+                latest.reason.as_str(),
+                latest.cause.as_deref(),
+                latest.actor.as_str()
+            ),
+            ("auto_shift", None, "system")
+        );
+    }
 }
 
 /// Moves `journey` to a tram on `date`, as its owner.

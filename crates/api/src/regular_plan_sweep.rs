@@ -8,7 +8,7 @@
 //! each occurrence dated London's today or tomorrow whose template has a
 //! target and that
 //!
-//! - hasn't started, has never had a break and has only its booked plan
+//! - hasn't started, has never had a break or a missed train
 //!   (`journey_revisions::still_planning`'s rule), and its target is still to
 //!   come. Any other day is only looked at when a train the sweep committed is
 //!   withdrawn (6), and never once its owner replaced one of those trains;
@@ -43,8 +43,9 @@
 //!    (`suggested`) and commits nothing; in auto mode commits the choice
 //!    over every leg with `journey_replace::replace` (`committed`; the
 //!    journey is still being planned, so revision 1, the booked plan, is
-//!    refreshed). A committed day is replaced again only when one of its
-//!    trains no longer runs that day in the timetable (an STP cancellation
+//!    refreshed, unless one of its trains has live data already: then the
+//!    plan it had is kept and this is a revision of ours). A committed day
+//!    is replaced again only when one of its trains no longer runs that day in the timetable (an STP cancellation
 //!    or a CIF change caught by the morning check or a new publish); a
 //!    train late or cancelled in live data is a break's concern (phase 4),
 //!    never this sweep's;
@@ -68,7 +69,7 @@ use crate::app::App;
 use crate::data::journey_breaks;
 use crate::data::journey_repeat::NIGHT_ENDS_MINUTE;
 use crate::data::journey_replace::{self, Freeze, RegularWrite, Replaced, Replacement};
-use crate::data::journey_revisions::{self, Reason, RevisionMeta};
+use crate::data::journey_revisions::{self, RevisionMeta};
 use crate::data::journey_templates;
 use crate::data::journeys;
 use crate::data::regular_journeys::{self, PlanOptions, UsualItinerary};
@@ -228,12 +229,16 @@ struct Candidate {
     has_withdrawn: bool,
 }
 
-/// SQL: whether the journey `j` has had a break or a revision after the booked
-/// plan.
-const PLAN_CHANGED_SQL: &str = "\
-(EXISTS (SELECT 1 FROM journey_breaks b WHERE b.journey_id = j.id) \
-  OR EXISTS (SELECT 1 FROM journey_revisions r \
-              WHERE r.journey_id = j.id AND r.revision_no > 1))";
+/// SQL: whether the journey `j` has had a break, or a revision that isn't
+/// part of planning it.
+fn plan_changed_sql() -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM journey_breaks b WHERE b.journey_id = j.id) \
+          OR EXISTS (SELECT 1 FROM journey_revisions r \
+                      WHERE r.journey_id = j.id AND NOT {}))",
+        journey_revisions::chosen_sql("r")
+    )
+}
 
 /// The candidates: due occurrences of target templates dated today or
 /// tomorrow (London), oldest service date first. On a weekday with a
@@ -252,8 +257,9 @@ fn candidates_sql() -> String {
         regular_plan::withdrawn_leg_sql("j", "w")
     );
     let kept = regular_plan::sweep_trains_kept_sql("j");
+    let changed = plan_changed_sql();
     let settled = format!(
-        "({PLAN_CHANGED_SQL} \
+        "({changed} \
           OR (COALESCE(j.regular_plan_status, 'pending') <> 'pending' \
               AND (d.service_date \
                    + COALESCE(o.target_day_offset, jt.target_day_offset)::int \
@@ -566,10 +572,9 @@ async fn unmatch_withdrawn(
         .await?;
         loose.extend(tickets);
     }
-    // After a break the booked plan stays as it was; the change isn't the
-    // owner's, for a revision to say so.
+    // After a break the plans stay as they were.
     if planning {
-        journey_revisions::record_plan_change(&mut *tx, journey_id, now).await?;
+        journey_revisions::record_sweep_change(&mut *tx, journey_id, now).await?;
     }
     let open: Option<i64> = sqlx::query_scalar(
         "SELECT b.id FROM journey_breaks b WHERE b.journey_id = $1 AND b.status = 'open' \
@@ -677,11 +682,12 @@ async fn give_up(
         as_read = sqlx::query_scalar(&format!(
             "SELECT j.regular_planned_at IS NOT DISTINCT FROM $4 \
                 AND NOT {} AND NOT {} \
-                AND CASE WHEN $5 THEN {} ELSE NOT {PLAN_CHANGED_SQL} END \
+                AND CASE WHEN $5 THEN {} ELSE NOT {} END \
              FROM journeys j WHERE j.id = $3",
             regular_plan::owner_picked_sql("j.id"),
             regular_journeys::occurrence_started_sql("j", "$1", "$2"),
             regular_plan::sweep_trains_kept_sql("j"),
+            plan_changed_sql(),
         ))
         .bind(now)
         .bind(regular_journeys::london_date(now))
@@ -921,13 +927,7 @@ async fn plan_occurrence(
             from_leg_id: *first,
             through_leg_id: Some(*last),
             legs: &legs,
-            meta: RevisionMeta {
-                reason: Reason::Replace,
-                cause: "regular_plan".to_string(),
-                fault: "none".to_string(),
-                break_id: None,
-                actor: "system",
-            },
+            meta: RevisionMeta::sweep(),
             trigger_fate: "not_used",
             now,
             idempotency: None,

@@ -65,6 +65,7 @@ async fn cleanup(pool: &PgPool) -> FixtureCleanup {
         format!("DELETE FROM schedule_destination_departures WHERE service_date = '{NEXT_DATE}'"),
         format!("DELETE FROM schedule_services WHERE service_date = '{NEXT_DATE}'"),
         "DELETE FROM tiploc_crs WHERE tiploc IN ('RPTSTC', 'RPTSTD', 'RPTSTE')".to_string(),
+        format!("DELETE FROM tracked_stop_boards WHERE service_date = '{DATE}'"),
     ]);
     FixtureCleanup::new(pool, statements).await
 }
@@ -682,6 +683,147 @@ async fn choosing_another_train_before_travel_updates_the_booked_plan() {
     assert_eq!(revisions.len(), 1, "{history}");
     assert_eq!(revisions[0]["legs"][0]["trainUid"], "RP0003");
     assert_eq!(date().to_string(), DATE);
+}
+
+/// Once its train has live data the plan before a choice is kept, and can be
+/// gone back to; Delay Repay is then measured against the train gone back to,
+/// also when the railway cancels it afterwards.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_choice_on_the_day_can_be_undone_and_the_baseline_follows() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, leg_id) = create_journey(&router, &token).await;
+    exec(
+        &ds_store::test_support::schedule_fixture_pool(&pool).await,
+        &format!(
+            "INSERT INTO tracked_stop_boards (train_uid, service_date, crs, polled_at, departures) \
+             VALUES ('RP0001', '{DATE}', 'ZRC', now(), '[]')"
+        ),
+    )
+    .await;
+    let post = async |uri: String, body: Option<Value>| {
+        let (status, body) = call(&router, "POST", &uri, Some(&token), body, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    };
+    // `(number, first train)` of the plan Delay Repay is measured against.
+    let baseline = async || {
+        let uri = format!("/Journeys/{journey_id}/revisions");
+        let (_, history) = call(&router, "GET", &uri, Some(&token), None, None).await;
+        let plan = history["revisions"]
+            .as_array()
+            .expect("revisions")
+            .iter()
+            .find(|plan| plan["isCompensationBaseline"] == true)
+            .expect("a baseline")
+            .clone();
+        let uid = plan["legs"][0]["trainUid"].as_str().map(str::to_string);
+        (plan["revisionNo"].as_i64(), uid)
+    };
+    let on = |no: i64, uid: &str| (Some(no), Some(uid.to_string()));
+
+    let replace = format!("/Journeys/{journey_id}/legs/{leg_id}/replace");
+    let chosen = post(replace, Some(replace_body("choice", "RP0003"))).await;
+    assert_eq!(
+        (&chosen["revisionNo"], &chosen["undoRevisionNo"]),
+        (&Value::from(2), &Value::from(1)),
+        "{chosen}"
+    );
+    assert_eq!(baseline().await, on(2, "RP0003"));
+
+    let back = post(format!("/Journeys/{journey_id}/revisions/1/revert"), None).await;
+    assert_eq!(baseline().await, on(3, "RP0001"));
+
+    // The railway cancels it, and another train is taken.
+    let leg_id = back["newLegIds"][0].as_i64().expect("leg");
+    sqlx::query(
+        "INSERT INTO journey_breaks (journey_id, user_id, cause, fault, severity, \
+             trigger_leg_id, break_position, fingerprint) \
+         VALUES ($1, $2, 'cancelled', 'operator', 3, $3, 1, 'f')",
+    )
+    .bind(journey_id)
+    .bind(USER)
+    .bind(leg_id)
+    .execute(&pool)
+    .await
+    .expect("break");
+    let replace = format!("/Journeys/{journey_id}/legs/{leg_id}/replace");
+    let after = post(replace, Some(replace_body("cancelled", "RP0002"))).await;
+    assert_eq!(after["revisionNo"], 4, "{after}");
+    assert_eq!(baseline().await, on(3, "RP0001"));
+}
+
+/// Undo isn't offered to a plan with a leg that had no train: it can't be
+/// brought back.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn a_plan_whose_leg_had_no_train_is_not_offered_to_go_back_to() {
+    let _now = pin_now();
+    let pool = connect().await;
+    let _cleanup = cleanup(&pool).await;
+    seed_timetable(&pool).await;
+    seed_onward(&pool).await;
+    let token = seed_session(&pool, USER).await;
+    let router = router(pool.clone());
+    let (journey_id, first_leg) = create_journey(&router, &token).await;
+    exec(
+        &ds_store::test_support::schedule_fixture_pool(&pool).await,
+        &format!(
+            "INSERT INTO tracked_stop_boards (train_uid, service_date, crs, polled_at, departures) \
+             VALUES ('RP0001', '{DATE}', 'ZRC', now(), '[]')"
+        ),
+    )
+    .await;
+    let window_leg: i64 = sqlx::query_scalar(&format!(
+        "INSERT INTO journey_legs (journey_id, leg_order, origin_crs, destination_crs, \
+             service_date, match_mode) \
+         VALUES ({journey_id}, 2, 'ZRD', 'ZRE', '{DATE}', 'unmatched') RETURNING id"
+    ))
+    .fetch_one(&pool)
+    .await
+    .expect("window leg");
+    let (status, chosen) = call(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey_id}/legs/{window_leg}/replace"),
+        Some(&token),
+        Some(serde_json::json!({"cause": "choice", "legs": [{
+            "trainUid": "RP0004", "serviceDate": DATE,
+            "originCrs": "ZRD", "destinationCrs": "ZRE"
+        }]})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chosen}");
+    assert_eq!(chosen["revisionNo"], 2, "{chosen}");
+    assert!(chosen["undoRevisionNo"].is_null(), "{chosen}");
+
+    // With both trains known, a change of the first can be undone.
+    let (status, chosen) = call(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey_id}/legs/{first_leg}/replace"),
+        Some(&token),
+        Some(replace_body("choice", "RP0002")),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chosen}");
+    assert_eq!(chosen["undoRevisionNo"], 2, "{chosen}");
+    let uri = format!("/Journeys/{journey_id}/revisions");
+    let (_, history) = call(&router, "GET", &uri, Some(&token), None, None).await;
+    let can: Vec<bool> = history["revisions"]
+        .as_array()
+        .expect("revisions")
+        .iter()
+        .filter_map(|plan| plan["canRevert"].as_bool())
+        .collect();
+    assert_eq!(can, [false, true, false], "{history}");
 }
 
 /// A journey an older release made has no revision: choosing another train

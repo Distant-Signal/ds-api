@@ -1688,7 +1688,7 @@ const MAX_SKIP_DATES: usize = 60;
 /// `POST /JourneyTemplates/{id}/skip` `{serviceDate?, serviceDates?, pair?}`:
 /// skips the dates given (none: `nextDate`), for the pair too with
 /// `pair: true` (`regular_journeys::skip`), all or none. `409` once one of
-/// those dates' journeys has started.
+/// those dates' journeys has started, has had a break or has an earlier plan.
 async fn post_journey_template_skip(
     State(app): State<App>,
     user: AuthenticatedUser,
@@ -1750,6 +1750,15 @@ async fn post_journey_template_skip(
         regular_journeys::SkipOutcome::Started => Err((
             StatusCode::CONFLICT,
             "That journey has already started.".to_string(),
+        )),
+        regular_journeys::SkipOutcome::HasEarlierPlan => Err((
+            StatusCode::CONFLICT,
+            "That day has earlier plans, which skipping it would delete.".to_string(),
+        )),
+        regular_journeys::SkipOutcome::HadBreak => Err((
+            StatusCode::CONFLICT,
+            "Something went wrong that day, and skipping it would delete the record of it."
+                .to_string(),
         )),
     }
 }
@@ -3780,6 +3789,45 @@ mod db_tests {
         .await;
         assert_eq!(mine_row(&mine, id)["nextDate"], today.to_string());
         assert_eq!(mine_row(&mine, return_id)["nextDate"], tomorrow.to_string());
+
+        // A day with a break or an earlier plan, still to leave: skipping it
+        // would delete them.
+        for (words, history) in [
+            (
+                "Something went wrong that day",
+                "INSERT INTO journey_breaks (journey_id, user_id, cause, fault, severity, \
+                 break_position, fingerprint, status) \
+             SELECT id, user_id, 'cancelled', 'operator', 3, 1, 'f', 'accepted' \
+             FROM journeys WHERE id = $1",
+            ),
+            (
+                "That day has earlier plans",
+                "INSERT INTO journey_revisions (journey_id, revision_no, reason, actor) \
+             VALUES ($1, 2, 'auto_shift', 'system')",
+            ),
+        ] {
+            let kept = seed_occurrence(&pool, user_id, id, today, Occurrence::Untouched).await;
+            sqlx::query(history)
+                .bind(kept)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (status, body) = post_json(
+                router.clone(),
+                format!("/JourneyTemplates/{id}/skip"),
+                Some(&token),
+                serde_json::json!({"serviceDate": today}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.to_string().contains(words), "{body}");
+            assert!(journey_exists(&pool, kept).await);
+            sqlx::query("DELETE FROM journeys WHERE id = $1")
+                .bind(kept)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
 
         // Today's journey has set off: it can't be skipped, and the next
         // date moves on to tomorrow.

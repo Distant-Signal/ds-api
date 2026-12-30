@@ -192,8 +192,8 @@ the window is still frozen. If the traveller takes no other train, nothing
 changes: the leg stays as booked (see below).
 
 **Integrity.** Nothing outside DS is touched: Delay Repay is advisory and DS
-submits no claim; the booked plan is revision 1, which is append-only apart
-from the fate stamp on the leg. The data, not the request, decides fault
+submits no claim; the booked plan is revision 1, which is append-only from the
+moment a train of it has live data, apart from the fate stamp on the leg. The data, not the request, decides fault
 (`missed_fault`: the railway's only when the change onto the leg already
 broke on live times), so a late miss cannot make a claim. A user-fault miss
 moves the compensation baseline to the replacement plan, as any

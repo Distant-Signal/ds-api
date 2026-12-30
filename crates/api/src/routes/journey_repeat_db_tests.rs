@@ -937,6 +937,79 @@ async fn a_move_replans_every_leg_and_keeps_the_journey() {
     );
 }
 
+/// "Track this journey again" repeats what the traveller planned: a plan
+/// chosen once a train had live data, but neither one a break made nor one
+/// chosen after the start.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn tracking_again_repeats_the_last_plan_chosen_before_the_start() {
+    let pool = connect().await;
+    let date = day(DAY1);
+    for (what, cause, changed_at, repeated) in [
+        ("their choice", Some("user_choice"), (6, 0), "TA0002"),
+        ("our change", None, (6, 0), "TA0002"),
+        ("a missed train", Some("user_missed"), (6, 0), "TA0001"),
+        ("after the bus left", Some("user_choice"), (7, 40), "TA0001"),
+    ] {
+        let (_cleanup, token) = setup(&pool).await;
+        let _now = crate::routes::pin_london_now_for_tests(london(date, 6, 0));
+        let router = router(pool.clone());
+        let journey = save_journey(&router, &token).await;
+        let mut tx = pool.begin().await.unwrap();
+        crate::data::journey_revisions::append_revision(
+            &mut tx,
+            journey,
+            &crate::data::journey_revisions::RevisionMeta {
+                cause: cause.map(str::to_string),
+                ..crate::data::journey_revisions::RevisionMeta::user_choice()
+            },
+            None,
+            Utc::now(),
+        )
+        .await
+        .expect("revision 2");
+        sqlx::query(
+            "UPDATE journey_revisions SET created_at = $2 \
+             WHERE journey_id = $1 AND revision_no = 2",
+        )
+        .bind(journey)
+        .bind(london(date, changed_at.0, changed_at.1))
+        .execute(&mut *tx)
+        .await
+        .expect("date revision 2");
+        for (position, uid, dep, arr) in [
+            (2, "TA0002", london(date, 8, 20), london(date, 8, 50)),
+            (3, "TB0002", london(date, 9, 0), london(date, 9, 20)),
+        ] {
+            sqlx::query(
+                "UPDATE journey_revision_legs SET train_uid = $3, booked_departure = $4, \
+                        booked_arrival = $5 \
+                 WHERE position = $2 AND revision_id = (SELECT id FROM journey_revisions \
+                                                        WHERE journey_id = $1 AND revision_no = 2)",
+            )
+            .bind(journey)
+            .bind(position)
+            .bind(uid)
+            .bind(dep)
+            .bind(arr)
+            .execute(&mut *tx)
+            .await
+            .expect("edit revision 2");
+        }
+        tx.commit().await.unwrap();
+        let (status, body) = call(
+            &router,
+            "GET",
+            &format!("/Journeys/{journey}/repeat?date={DAY2}"),
+            &token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        assert_eq!(uids(&body["choice"])[0], repeated, "{what}: {body}");
+    }
+}
+
 /// A move whose answer was lost and sent again with its key gets that
 /// answer, even once the journey has started, and changes nothing more.
 /// Without a key it is written again, after a break as another revision.

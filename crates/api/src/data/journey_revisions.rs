@@ -9,14 +9,15 @@
 //! - **Revision 1 is the booked plan.** Every journey-creating path writes
 //!   it in its own transaction ([`record_plan_change`]), and every planning
 //!   edit (pick or change a train, add, insert, remove or edit a leg)
-//!   refreshes it while the journey has not started and has never broken
-//!   (§4.3). A refresh keeps the booked times of a leg whose train and
-//!   stations are unchanged, so a timetable change after booking does not
-//!   rewrite what was booked.
-//! - **After the journey starts, or once it has broken,** every change
-//!   appends the next revision ([`append_revision`]) and never edits an
-//!   older one. The superseded revision's legs get their `fate`, once
-//!   ([`supersede`]).
+//!   refreshes it while the journey has not started, has never broken and no
+//!   train of the plan has live data yet ([`has_live_data`]; §4.3). A
+//!   refresh keeps the booked times of a leg whose train and stations are
+//!   unchanged, so a timetable change after booking does not rewrite what was
+//!   booked.
+//! - **Once a train of the plan has live data, the journey starts, or it
+//!   breaks,** every change appends the next revision ([`append_revision`])
+//!   and never edits an older one. The superseded revision's legs get their
+//!   `fate`, once ([`supersede`]).
 //! - **A journey with no revision** (made by an older release during a
 //!   rollout) is read as "revision 1 is the current plan": a change writes
 //!   revision 1 first ([`ensure_booked`]).
@@ -29,7 +30,7 @@
 //! The compensation baseline (§9.2) starts on revision 1 and moves to a
 //! passenger-fault or chosen revision.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::Serialize;
@@ -46,6 +47,9 @@ use crate::data::leg_visit::{self, BoardingHint, ReadCalls};
 /// train's public (else working) times at the leg's stations, else the
 /// pin's departure; a leg with no train yet gets none. [`book_picked_calls`]
 /// then corrects those of a leg with its calls picked.
+///
+/// Only the legs `$3`, at the positions `$4`, when those are given
+/// ([`fill_matched`]).
 const SNAPSHOT_LEGS: &str = "\
 INSERT INTO journey_revision_legs \
     (revision_id, position, source_leg_id, kind, train_uid, service_date, trains_id, \
@@ -54,7 +58,8 @@ INSERT INTO journey_revision_legs \
      planned_departure, planned_arrival, ticket_ids, \
      origin_stop_id, destination_stop_id, transit_network, transit_line_id, headsign) \
 SELECT $2, \
-       ROW_NUMBER() OVER (ORDER BY jl.leg_order)::INT, \
+       CASE WHEN $3::BIGINT[] IS NULL THEN ROW_NUMBER() OVER (ORDER BY jl.leg_order)::INT \
+            ELSE ($4::INT[])[array_position($3, jl.id)] END, \
        jl.id, jl.kind, tr.train_uid, jl.service_date, ts.trains_id, \
        (SELECT MIN(sdd.operator_atoc) FROM schedule_destination_departures sdd \
          WHERE sdd.service_date = tr.service_date AND sdd.train_uid = tr.train_uid), \
@@ -103,7 +108,7 @@ CROSS JOIN LATERAL ( \
            UPPER(COALESCE(jl.destination_crs, ts.pin_destination_crs, tr.destination_crs)) \
                AS destination_crs \
 ) ends \
-WHERE jl.journey_id = $1";
+WHERE jl.journey_id = $1 AND ($3 IS NULL OR jl.id = ANY($3))";
 
 /// Why a revision was written (`journey_revisions.reason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,11 +134,14 @@ impl Reason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevisionMeta {
     pub reason: Reason,
-    /// `journey_breaks.cause` vocabulary, or `user_choice`.
-    pub cause: String,
+    /// `journey_breaks.cause` vocabulary, or `user_choice`; `None` for a
+    /// change the plan sweep made.
+    pub cause: Option<String>,
     /// `operator`, `user`, `none` or `unknown`.
     pub fault: String,
     pub break_id: Option<i64>,
+    /// The revision a [`Reason::Revert`] goes back to.
+    pub reverts_to: Option<i32>,
     /// `owner` or `system`.
     pub actor: &'static str,
 }
@@ -143,10 +151,24 @@ impl RevisionMeta {
     pub fn user_choice() -> Self {
         Self {
             reason: Reason::Replace,
-            cause: "user_choice".to_string(),
+            cause: Some("user_choice".to_string()),
             fault: "none".to_string(),
             break_id: None,
+            reverts_to: None,
             actor: "owner",
+        }
+    }
+
+    /// The plan sweep's change to a regular journey's day: ours, not the
+    /// owner's.
+    pub fn sweep() -> Self {
+        Self {
+            reason: Reason::AutoShift,
+            cause: None,
+            fault: "none".to_string(),
+            break_id: None,
+            reverts_to: None,
+            actor: "system",
         }
     }
 
@@ -182,7 +204,7 @@ async fn insert_revision(
         None => (Reason::Booked.as_str(), None, None, None, "owner"),
         Some(meta) => (
             meta.reason.as_str(),
-            Some(meta.cause.as_str()),
+            meta.cause.as_deref(),
             Some(meta.fault.as_str()),
             meta.break_id,
             meta.actor,
@@ -208,12 +230,50 @@ async fn insert_revision(
 }
 
 /// Revision 1 for a journey with none, from its current legs; the latest
-/// revision's id either way. The caller holds the journey row lock.
+/// revision's id either way, with the trains its legs were matched to since
+/// ([`fill_matched`]), so that a change about to be made keeps them. The caller
+/// holds the journey row lock.
 pub async fn ensure_booked(conn: &mut sqlx::PgConnection, journey_id: i64) -> anyhow::Result<i64> {
     if let Some((id, _)) = latest(conn, journey_id).await? {
+        fill_matched(conn, journey_id, id).await?;
         return Ok(id);
     }
     insert_revision(conn, journey_id, 1, None).await
+}
+
+/// Gives the legs of revision `revision_id`, the latest, that have no train the
+/// one their leg of the journey has by now: the notifier matches a train to a
+/// time window without writing a revision. A leg with a train recorded is left
+/// as it is.
+async fn fill_matched(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    revision_id: i64,
+) -> anyhow::Result<()> {
+    let (legs, positions): (Vec<i64>, Vec<i32>) = sqlx::query_as(
+        "DELETE FROM journey_revision_legs rl USING journey_legs jl, train_subscriptions ts \
+         WHERE rl.revision_id = $2 AND rl.train_uid IS NULL AND rl.fate = 'planned' \
+           AND jl.id = rl.source_leg_id AND jl.journey_id = $1 \
+           AND ts.id = jl.train_subscription_id AND ts.trains_id IS NOT NULL \
+         RETURNING jl.id, rl.position",
+    )
+    .bind(journey_id)
+    .bind(revision_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .unzip::<i64, i32, _, _>();
+    if legs.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(SNAPSHOT_LEGS)
+        .bind(journey_id)
+        .bind(revision_id)
+        .bind(&legs)
+        .bind(&positions)
+        .execute(&mut *conn)
+        .await?;
+    book_picked_calls(conn, revision_id, Some(&legs)).await
 }
 
 /// Writes revision `revision_id`'s legs from the journey's current ones.
@@ -225,9 +285,11 @@ async fn snapshot_legs(
     sqlx::query(SNAPSHOT_LEGS)
         .bind(journey_id)
         .bind(revision_id)
+        .bind(None::<&[i64]>)
+        .bind(None::<&[i32]>)
         .execute(&mut *conn)
         .await?;
-    book_picked_calls(conn, revision_id).await
+    book_picked_calls(conn, revision_id, None).await
 }
 
 /// A leg with its calls picked (`data::booked_call`), as `data::leg_visit`
@@ -277,10 +339,12 @@ impl PickedLeg {
     }
 }
 
-/// The train legs of revision `revision_id` that are still the journey's.
+/// The train legs of revision `revision_id` that are still the journey's, or
+/// those of them in `only`.
 async fn picked_legs(
     conn: &mut sqlx::PgConnection,
     revision_id: i64,
+    only: Option<&[i64]>,
 ) -> anyhow::Result<Vec<PickedLeg>> {
     Ok(sqlx::query_as(
         "SELECT rl.source_leg_id, ts.trains_id, rl.origin_crs AS origin, \
@@ -293,21 +357,27 @@ async fn picked_legs(
          JOIN journey_legs jl ON jl.id = rl.source_leg_id \
          JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
          WHERE rl.revision_id = $1 AND ts.trains_id IS NOT NULL \
+           AND ($2::BIGINT[] IS NULL OR jl.id = ANY($2)) \
            AND rl.origin_crs IS NOT NULL AND rl.destination_crs IS NOT NULL",
     )
     .bind(revision_id)
+    .bind(only)
     .fetch_all(&mut *conn)
     .await?)
 }
 
-/// Books each leg of revision `revision_id` that has its calls picked at the
+/// Books each leg of revision `revision_id` (or of those in `only`) that has its calls picked at the
 /// times those calls have now. Only where the times stored still name calls of
 /// the train: else the snapshot's own rule stands. A train that calls once at
 /// each station is booked here too: the snapshot reads each time in the hour
 /// that repeats when the clocks go back by itself, so it can put the arrival
 /// before the departure.
-async fn book_picked_calls(conn: &mut sqlx::PgConnection, revision_id: i64) -> anyhow::Result<()> {
-    for leg in picked_legs(conn, revision_id).await? {
+async fn book_picked_calls(
+    conn: &mut sqlx::PgConnection,
+    revision_id: i64,
+    only: Option<&[i64]>,
+) -> anyhow::Result<()> {
+    for leg in picked_legs(conn, revision_id, only).await? {
         if leg.picked().is_empty() {
             continue;
         }
@@ -399,33 +469,204 @@ async fn refresh(
     Ok(())
 }
 
-/// Whether a journey's plan is still being planned (§4.3): it has only
-/// revision 1 (or none), has never broken, and its first leg has not left.
-/// Started means a booked or planned departure at or before `now`, or a
-/// leg dated before today in London.
+/// SQL: whether a leg of the plan the journey with the id `{journey_id}` had
+/// at the time has left by `{now}`, by its booked or planned departure. A leg
+/// whose plan was replaced before it left doesn't count, except once the day
+/// has had a break or a missed train: that journey is under way by the plan
+/// that broke, for as long as it is still on that plan's date.
+pub(crate) fn leg_left_sql(journey_id: &str, now: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM journey_revisions ll_r \
+                 JOIN journey_revision_legs ll_l ON ll_l.revision_id = ll_r.id \
+                 WHERE ll_r.journey_id = {journey_id} \
+                   AND COALESCE(ll_l.booked_departure, ll_l.planned_departure) <= {now} \
+                   AND NOT EXISTS (SELECT 1 FROM journey_revisions ll_n \
+                                   WHERE ll_n.journey_id = ll_r.journey_id \
+                                     AND ll_n.revision_no > ll_r.revision_no \
+                                     AND ll_n.created_at \
+                                         < COALESCE(ll_l.booked_departure, ll_l.planned_departure) \
+                                     AND NOT ({broke} \
+                                         AND (SELECT MIN(ll_d.service_date) \
+                                              FROM journey_revision_legs ll_d \
+                                              WHERE ll_d.revision_id = ll_r.id) \
+                                             = (SELECT MIN(ll_j.service_date) \
+                                                FROM journey_legs ll_j \
+                                                WHERE ll_j.journey_id = {journey_id}))))",
+        broke = has_broken_sql(journey_id),
+    )
+}
+
+/// SQL: whether the journey with the id `{journey_id}` has had a break or a
+/// missed train.
+fn has_broken_sql(journey_id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM journey_breaks hb_b WHERE hb_b.journey_id = {journey_id}) \
+          OR EXISTS (SELECT 1 FROM journey_revisions hb_r \
+                     WHERE hb_r.journey_id = {journey_id} AND NOT {}))",
+        chosen_sql("hb_r")
+    )
+}
+
+/// SQL: whether the journey with the id `{journey_id}` has a break or an
+/// earlier plan, which deleting it would lose.
+pub(crate) fn has_history_sql(journey_id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM journey_breaks hh_b WHERE hh_b.journey_id = {journey_id}) OR {})",
+        has_earlier_plan_sql(journey_id)
+    )
+}
+
+/// SQL: whether the journey with the id `{journey_id}` has an earlier plan.
+pub(crate) fn has_earlier_plan_sql(journey_id: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM journey_revisions hh_r \
+                 WHERE hh_r.journey_id = {journey_id} AND hh_r.revision_no > 1)"
+    )
+}
+
+/// SQL: whether revision `{revision}` (an alias of `journey_revisions`) is the
+/// booked plan or a later one made while planning: one its owner chose or the
+/// plan sweep made. A break or a missed train makes the others.
+pub(crate) fn chosen_sql(revision: &str) -> String {
+    format!(
+        "({revision}.revision_no = 1 OR COALESCE({revision}.cause, 'user_choice') = 'user_choice')"
+    )
+}
+
+/// SQL: the number of the last revision the journey with the id `{journey_id}`
+/// got while it was still being planned ([`still_planning`]): the booked plan,
+/// or a later one chosen before any leg of the plan before it left and before
+/// any break.
+pub(crate) fn last_planned_sql(journey_id: &str) -> String {
+    format!(
+        "(SELECT COALESCE(MIN(lp_n.revision_no) - 1, \
+                          (SELECT MAX(revision_no) FROM journey_revisions \
+                            WHERE journey_id = {journey_id})) \
+          FROM journey_revisions lp_n \
+          JOIN journey_revisions lp_p ON lp_p.journey_id = lp_n.journey_id \
+                                     AND lp_p.revision_no = lp_n.revision_no - 1 \
+          WHERE lp_n.journey_id = {journey_id} \
+            AND (NOT {} \
+                 OR EXISTS (SELECT 1 FROM journey_breaks lp_b \
+                             WHERE lp_b.journey_id = lp_n.journey_id \
+                               AND lp_b.detected_at <= lp_n.created_at) \
+                 OR EXISTS (SELECT 1 FROM journey_revision_legs lp_l \
+                             WHERE lp_l.revision_id = lp_p.id \
+                               AND (COALESCE(lp_l.booked_departure, lp_l.planned_departure) \
+                                        <= lp_n.created_at \
+                                    OR lp_l.service_date \
+                                        < (lp_n.created_at AT TIME ZONE 'Europe/London')::date))))",
+        chosen_sql("lp_n")
+    )
+}
+
+/// Whether a journey's plan is still being planned (§4.3): it has never
+/// broken, its owner missed no train, and no leg has left. Its later
+/// revisions, if any, are then changes made once a train had live data
+/// ([`chosen_sql`]). Left means a booked or planned departure at or before
+/// `now` ([`leg_left_sql`]), or a leg dated before today in London.
 pub async fn still_planning(
     conn: &mut sqlx::PgConnection,
     journey_id: i64,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    let (planning,): (bool,) = sqlx::query_as(
-        "SELECT NOT EXISTS (SELECT 1 FROM journey_revisions \
-                             WHERE journey_id = $1 AND revision_no > 1) \
-            AND NOT EXISTS (SELECT 1 FROM journey_breaks WHERE journey_id = $1) \
-            AND NOT EXISTS (SELECT 1 FROM journey_revisions r \
-                              JOIN journey_revision_legs l ON l.revision_id = r.id \
-                             WHERE r.journey_id = $1 AND r.revision_no = 1 \
-                               AND COALESCE(l.booked_departure, l.planned_departure) <= $2) \
+    let (planning,): (bool,) = sqlx::query_as(&format!(
+        "SELECT NOT {} \
+            AND NOT {} \
             AND NOT EXISTS (SELECT 1 FROM journey_legs \
                              WHERE journey_id = $1 \
                                AND (service_date < ($2 AT TIME ZONE 'Europe/London')::date \
                                     OR planned_departure <= $2))",
-    )
+        has_broken_sql("$1"),
+        leg_left_sql("$1", "$2")
+    ))
     .bind(journey_id)
     .bind(now)
     .fetch_one(&mut *conn)
     .await?;
     Ok(planning)
+}
+
+/// Whether there is live data for any train of revision `revision_id`: from
+/// then on a change keeps that plan, as what happened to its trains may matter
+/// for a claim. Any of these counts, and a doubtful one does too:
+///
+/// - TRUST has reported it (activated, moved or cancelled), or gave a reason
+///   for its cancellation, even days ahead;
+/// - Darwin has sent a status (a forecast, an actual time or a platform) for
+///   one of its calls, or has cancelled or deleted the train or a call. Its
+///   schedule alone, which comes ahead of the day, doesn't count, nor does a
+///   change in the timetable;
+/// - a station board was read for one of its stops.
+///
+/// By the train's UID and date, each an index lookup, so a train nobody tracks
+/// any more is found too, and by the train the leg was bound to: a night train
+/// tracked just after midnight can have a leg dated the day after it. A leg with
+/// no train (a time window, a Tube ride) has no live data.
+pub async fn has_live_data(
+    conn: &mut sqlx::PgConnection,
+    revision_id: i64,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM ( \
+                 SELECT l.train_uid, l.service_date FROM journey_revision_legs l \
+                  WHERE l.revision_id = $1 AND l.train_uid IS NOT NULL \
+                 UNION \
+                 SELECT tr.train_uid, tr.service_date FROM journey_revision_legs l \
+                   JOIN trains tr ON tr.id = l.trains_id WHERE l.revision_id = $1) k \
+             WHERE EXISTS (SELECT 1 FROM trains tr \
+                            WHERE tr.train_uid = k.train_uid \
+                              AND tr.service_date = k.service_date \
+                              AND (EXISTS (SELECT 1 FROM train_movement_events e \
+                                            WHERE e.trains_id = tr.id) \
+                                   OR EXISTS (SELECT 1 FROM train_reasons c \
+                                               WHERE c.trains_id = tr.id) \
+                                   OR EXISTS (SELECT 1 FROM train_current_state cs \
+                                               WHERE cs.trains_id = tr.id \
+                                                 AND cs.status <> 'awaiting_activation'))) \
+                OR EXISTS (SELECT 1 FROM darwin_services s \
+                            WHERE s.uid = k.train_uid AND s.ssd = k.service_date \
+                              AND (s.is_deleted OR s.cancel_reason IS NOT NULL \
+                                   OR EXISTS (SELECT 1 FROM darwin_calls c \
+                                               WHERE c.rid = s.rid \
+                                                 AND (c.ts_ts IS NOT NULL OR c.is_cancelled)))) \
+                OR EXISTS (SELECT 1 FROM tracked_stop_boards b \
+                            WHERE b.train_uid = k.train_uid \
+                              AND b.service_date = k.service_date) \
+                OR EXISTS (SELECT 1 FROM tracked_stop_arrival_boards b \
+                            WHERE b.train_uid = k.train_uid \
+                              AND b.service_date = k.service_date))",
+    )
+    .bind(revision_id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// Whether a change its owner makes to a journey now rewrites its booked plan
+/// in place, rather than keeping it and adding a revision: revision 1 is its
+/// only one, it is [`still_planning`], and no train of it [`has_live_data`].
+/// The caller holds the journey row lock and has called [`ensure_booked`].
+pub async fn rewrites_booked(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let Some((id, 1)) = latest(conn, journey_id).await? else {
+        return Ok(false);
+    };
+    if !still_planning(conn, journey_id, now).await? {
+        return Ok(false);
+    }
+    // In a savepoint: when it can't be told, the plan is kept. One too many is
+    // harmless, one too few is not.
+    let mut check = sqlx::Connection::begin(&mut *conn).await?;
+    let live = has_live_data(&mut check, id).await;
+    check.rollback().await?;
+    Ok(!live.unwrap_or_else(|err| {
+        tracing::warn!(error = ?err, journey_id, "could not look for live data; keeping the plan");
+        true
+    }))
 }
 
 /// One plan's legs as compared for "did anything change".
@@ -464,8 +705,8 @@ async fn another_call_picked(
     revision_id: i64,
     repick: Repick,
 ) -> anyhow::Result<bool> {
-    let legs = picked_legs(conn, revision_id).await?;
-    let Some(leg) = legs.iter().find(|leg| leg.source_leg_id == repick.leg_id) else {
+    let legs = picked_legs(conn, revision_id, Some(&[repick.leg_id])).await?;
+    let Some(leg) = legs.first() else {
         return Ok(false);
     };
     let held = journey::held_calls(conn, leg.trains_id).await?;
@@ -522,17 +763,124 @@ pub async fn append_revision(
     if let Some((previous_id, _)) = previous {
         supersede(conn, previous_id, id, trigger, now).await?;
     }
-    if meta.moves_baseline() {
+    let baseline = if meta.moves_baseline() {
+        Some(id)
+    } else if let Some(target) = meta.reverts_to {
+        baseline_of_revert(conn, journey_id, target, id).await?
+    } else {
+        None
+    };
+    if let Some(baseline) = baseline {
         sqlx::query(
             "UPDATE journey_revisions SET is_compensation_baseline = (id = $2) \
              WHERE journey_id = $1 AND is_compensation_baseline <> (id = $2)",
         )
         .bind(journey_id)
-        .bind(id)
+        .bind(baseline)
         .execute(&mut *conn)
         .await?;
     }
     Ok(id)
+}
+
+/// The compensation baseline after going back to revision `target`, written as
+/// revision `id`: `None` to leave it where it is, when it was already set by
+/// then, so that undoing a change the railway caused keeps it. Otherwise a
+/// change since then moved it, and it goes back too: to the new revision, whose
+/// plan is `target`'s, or to an earlier one that `target` was measured against
+/// ([`baselines`]).
+async fn baseline_of_revert(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    target: i32,
+    id: i64,
+) -> anyhow::Result<Option<i64>> {
+    let moved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM journey_revisions \
+                        WHERE journey_id = $1 AND is_compensation_baseline AND revision_no > $2)",
+    )
+    .bind(journey_id)
+    .bind(target)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !moved {
+        return Ok(None);
+    }
+    let (ids, plans): (Vec<i64>, Vec<PastPlan>) =
+        sqlx::query_as::<_, (i64, String, Option<String>, Vec<String>)>(
+            "SELECT r.id, r.reason, r.fault, \
+                    ARRAY(SELECT jsonb_build_array(l.kind, l.train_uid, l.service_date, \
+                                     UPPER(l.origin_crs), UPPER(l.destination_crs), \
+                                     l.transit_mode, l.origin_place, l.destination_place, \
+                                     l.planned_departure, l.planned_arrival)::text \
+                          FROM journey_revision_legs l WHERE l.revision_id = r.id \
+                          ORDER BY l.position) \
+             FROM journey_revisions r WHERE r.journey_id = $1 AND r.revision_no <= $2 \
+             ORDER BY r.revision_no",
+        )
+        .bind(journey_id)
+        .bind(target)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(id, reason, fault, legs)| {
+            let change = match fault.as_deref() {
+                _ if reason == Reason::Revert.as_str() => Change::Back,
+                None | Some("user" | "none") => Change::Theirs,
+                Some(_) => Change::Railways,
+            };
+            (id, PastPlan { change, legs })
+        })
+        .unzip();
+    let Some(&against) = baselines(&plans).last() else {
+        return Ok(Some(id));
+    };
+    Ok(Some(if against + 1 == ids.len() {
+        id
+    } else {
+        ids[against]
+    }))
+}
+
+/// What a plan came from, as far as the compensation baseline goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// The booked plan, or a change that moves the baseline
+    /// ([`RevisionMeta::moves_baseline`]).
+    Theirs,
+    /// A change that leaves the baseline where it is.
+    Railways,
+    /// Going back to an earlier plan.
+    Back,
+}
+
+/// A stored plan, for [`baselines`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PastPlan {
+    change: Change,
+    /// What it travels on, leg by leg.
+    legs: Vec<String>,
+}
+
+/// For each of `plans`, a journey's from the first on, the index of the plan it
+/// is measured against. A plan made by going back is measured as the plan it
+/// restored was. Which one that is isn't stored: it is the last before it with
+/// the same legs. With none, it is a plan of its own.
+fn baselines(plans: &[PastPlan]) -> Vec<usize> {
+    let mut against: Vec<usize> = Vec::with_capacity(plans.len());
+    let mut last_with: HashMap<&[String], usize> = HashMap::new();
+    for (index, plan) in plans.iter().enumerate() {
+        let restored = last_with.insert(&plan.legs, index);
+        let own = match plan.change {
+            Change::Theirs => index,
+            Change::Railways => against.last().copied().unwrap_or(index),
+            Change::Back => restored
+                .filter(|&restored| against[restored] != restored)
+                .map_or(index, |restored| against[restored]),
+        };
+        against.push(own);
+    }
+    against
 }
 
 /// Sets the fates of `previous`'s legs, once, from `planned`: a leg the
@@ -576,7 +924,7 @@ async fn supersede(
 /// - no revision yet: writes revision 1, the booked plan. An edit calls
 ///   [`ensure_booked`] before it changes a leg, so that this is only for a
 ///   new journey and never the plan after the edit;
-/// - still planning ([`still_planning`]): refreshes revision 1;
+/// - planned in advance ([`rewrites_booked`]): refreshes revision 1;
 /// - otherwise: appends a `user_choice` revision, unless the plan is
 ///   unchanged since the latest one.
 ///
@@ -597,6 +945,25 @@ pub async fn record_train_pick(
     repick: Option<Repick>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    record(conn, journey_id, repick, &RevisionMeta::user_choice(), now).await
+}
+
+/// [`record_plan_change`] for a change the plan sweep made.
+pub async fn record_sweep_change(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    record(conn, journey_id, None, &RevisionMeta::sweep(), now).await
+}
+
+async fn record(
+    conn: &mut sqlx::PgConnection,
+    journey_id: i64,
+    repick: Option<Repick>,
+    meta: &RevisionMeta,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
     let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM journeys WHERE id = $1 FOR UPDATE")
         .bind(journey_id)
         .fetch_optional(&mut *conn)
@@ -604,11 +971,11 @@ pub async fn record_train_pick(
     if exists.is_none() {
         return Ok(());
     }
-    let Some((latest_id, latest_no)) = latest(conn, journey_id).await? else {
+    let Some((latest_id, _)) = latest(conn, journey_id).await? else {
         insert_revision(conn, journey_id, 1, None).await?;
         return Ok(());
     };
-    if latest_no == 1 && still_planning(conn, journey_id, now).await? {
+    if rewrites_booked(conn, journey_id, now).await? {
         return refresh(conn, journey_id, latest_id, repick).await;
     }
     if plan_signature(conn, latest_id).await? == current_signature(conn, journey_id).await?
@@ -619,13 +986,23 @@ pub async fn record_train_pick(
     {
         return Ok(());
     }
-    append_revision(conn, journey_id, &RevisionMeta::user_choice(), None, now).await?;
+    append_revision(conn, journey_id, meta, None, now).await?;
+    Ok(())
+}
+
+/// Refreshes revision 1 from the journey's legs, when it is the only one: for
+/// a caller that already knows the change is made in place
+/// ([`rewrites_booked`]).
+pub async fn refresh_booked(conn: &mut sqlx::PgConnection, journey_id: i64) -> anyhow::Result<()> {
+    if let Some((id, 1)) = latest(conn, journey_id).await? {
+        refresh(conn, journey_id, id, None).await?;
+    }
     Ok(())
 }
 
 /// Before a replacement (§4.4): revision 1 written if missing, and while
-/// it is the only revision, refreshed from the legs as they are now (a
-/// train the notifier bound to a template leg, say), keeping booked times.
+/// it is the only revision, refreshed from the legs as they are now, keeping
+/// booked times. A later one only gets the trains it lacks ([`fill_matched`]).
 /// Returns the latest revision's id and number.
 pub async fn prepare_replacement(
     conn: &mut sqlx::PgConnection,
@@ -640,7 +1017,10 @@ pub async fn prepare_replacement(
             refresh(conn, journey_id, id, None).await?;
             Ok((id, 1))
         }
-        Some(found) => Ok(found),
+        Some((id, no)) => {
+            fill_matched(conn, journey_id, id).await?;
+            Ok((id, no))
+        }
     }
 }
 
@@ -845,6 +1225,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn going_back_is_measured_as_the_plan_it_restored() {
+        use Change::{Back, Railways, Theirs};
+        let plans = |of: &[(Change, &str)]| -> Vec<PastPlan> {
+            of.iter()
+                .map(|&(change, train)| PastPlan {
+                    change,
+                    legs: vec![train.to_string()],
+                })
+                .collect()
+        };
+        for (of, against) in [
+            (
+                vec![(Theirs, "A"), (Theirs, "B"), (Back, "A")],
+                vec![0, 1, 2],
+            ),
+            (
+                vec![
+                    (Theirs, "A"),
+                    (Railways, "B"),
+                    (Theirs, "C"),
+                    (Back, "B"),
+                    (Theirs, "D"),
+                    (Back, "B"),
+                ],
+                vec![0, 0, 2, 0, 4, 0],
+            ),
+            // The plan it restored isn't found: a plan of its own.
+            (
+                vec![(Theirs, "A"), (Railways, "B"), (Back, "C"), (Railways, "D")],
+                vec![0, 0, 2, 2],
+            ),
+        ] {
+            assert_eq!(baselines(&plans(&of)), against, "{of:?}");
+        }
+    }
+
+    #[test]
     fn a_passenger_fault_or_chosen_change_moves_the_baseline_and_a_railway_fault_does_not() {
         let mut meta = RevisionMeta::user_choice();
         assert!(meta.moves_baseline());
@@ -854,6 +1271,7 @@ mod tests {
         assert!(!meta.moves_baseline());
         meta.fault = "none".to_string();
         meta.reason = Reason::Revert;
+        meta.reverts_to = Some(1);
         assert!(!meta.moves_baseline());
     }
 }

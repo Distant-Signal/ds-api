@@ -663,10 +663,10 @@ fn started() -> RouteError {
 
 /// `POST /Journeys/{id}/move` `{legs}`: replaces every leg of the caller's
 /// journey with `legs` (`journey_replace::replace`), which keeps the
-/// journey (its id, name, regular journey and revisions). While it is still
-/// being planned revision 1, the booked plan, becomes the new plan;
-/// otherwise (it has had a break) the move is the next revision, and
-/// resolves an open break. 409 `journey_started` once a leg has left; 404
+/// journey (its id, name, regular journey and revisions). While it is planned in
+/// advance revision 1, the booked plan, becomes the new plan; otherwise (one of
+/// its trains has live data, or it has had a break) the move is the next
+/// revision, and resolves an open break. 409 `journey_started` once a leg has left; 404
 /// when not the caller's. Answers as `POST .../replace` does
 /// (`ReplaceResponse`). A day the regular plan sweep planned is no longer
 /// that day: its plan is cleared, and the new legs are the owner's pick,
@@ -770,9 +770,10 @@ async fn move_journey(
     let meta = match &open {
         Some(row) => RevisionMeta {
             reason: Reason::Replace,
-            cause: row.cause.clone(),
+            cause: Some(row.cause.clone()),
             fault: row.fault.clone(),
             break_id: Some(row.id),
+            reverts_to: None,
             actor: "owner",
         },
         None => RevisionMeta::user_choice(),
