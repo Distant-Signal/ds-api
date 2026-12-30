@@ -756,6 +756,7 @@ mod tests {
                 alternatives: false,
                 prefer: None,
                 series: None,
+                count: None,
             },
             passes: None,
             avoid: &super::super::trip_planning_itinerary::AvoidLists::default(),
@@ -895,7 +896,7 @@ mod tests {
             let on = |&(uid, departs): &(&str, u32), route: bool| {
                 let mut journey = one.clone();
                 (journey.departure_min, journey.arrival_min) = (departs, departs + 60);
-                journey.alternative = route.then_some(AlternativeRoute { via_crs: None });
+                journey.alternative = route.then_some(AlternativeRoute::default());
                 for leg in &mut journey.legs {
                     if let PlannedLeg::Train { train_uid, .. } = leg {
                         *train_uid = uid.to_string();

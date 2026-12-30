@@ -12,12 +12,15 @@
 //! untouched. Spec:
 //! docs/superpowers/specs/2026-10-19-trips-plan-arrive-by-design.md §3.3.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
-use trip_planner::options::{Direction, MAX_ALTERNATIVES, within_bound};
+use schedule_query::InterchangeData;
+use trip_planner::AlternativeKind;
+use trip_planner::options::rides::{Ride, Step, Times, has_tight_change, main_ride, rides};
+use trip_planner::options::{self, Direction, MAX_ALTERNATIVES, within_bound};
 
 use super::trip_plan_departures::{self, Journey, journeys};
-use super::trip_planning_itinerary::{PlannedLeg, SegmentResult, TimeBound};
+use super::trip_planning_itinerary::{AlternativeRoute, PlannedLeg, SegmentResult, TimeBound};
 
 const DAY_MIN: u32 = 1440;
 
@@ -99,6 +102,164 @@ fn rank(journey: &Journey, arrive_by: bool) -> (u32, u32) {
     }
 }
 
+fn legs(journey: &Journey) -> impl Iterator<Item = &PlannedLeg> {
+    journey.iter().flat_map(|part| &part.legs)
+}
+
+fn rides_of(journey: &Journey) -> Vec<Ride<'_>> {
+    rides(legs(journey).map(|leg| match leg {
+        PlannedLeg::Transfer { minutes, .. } => Step::Walk(minutes.unsigned_abs()),
+        PlannedLeg::Train {
+            train_uid,
+            from_tiploc,
+            departure_min,
+            arrival_min,
+            ..
+        } => Step::Ride(Ride {
+            uid: train_uid,
+            from_tiploc,
+            departure_min: *departure_min,
+            arrival_min: *arrival_min,
+            walked: 0,
+        }),
+    }))
+}
+
+/// The train of the longest ride.
+fn main_train(journey: &Journey) -> Option<String> {
+    main_ride(&rides_of(journey)).map(|ride| ride.uid.to_string())
+}
+
+/// Who runs the longest ride.
+fn main_operator(journey: &Journey) -> Option<String> {
+    let main = main_train(journey)?;
+    legs(journey).find_map(|leg| match leg {
+        PlannedLeg::Train {
+            train_uid,
+            operator,
+            ..
+        } if *train_uid == main => operator.clone(),
+        _ => None,
+    })
+}
+
+fn times(journey: &Journey) -> Option<Times> {
+    Times::new(&rides_of(journey), (departure(journey), arrival(journey)))
+}
+
+/// What [`merge_across_midnight`] fills `results=options` with, when it has a
+/// `count`.
+#[derive(Clone, Copy)]
+pub struct Fill<'a> {
+    pub count: usize,
+    pub interchange: &'a InterchangeData,
+    pub change_extra_minutes: u32,
+}
+
+/// Fills `kept`, the merged Pareto set, up to the count as
+/// `trip_planner::compare` does: other routes, other operators, more time for
+/// a tight change, then the next departures. `rest` is all the two dates found
+/// beside it, each marked for its own date's best, so what is no option beside
+/// this one can still be a next departure.
+fn fill(kept: &mut Vec<Journey>, mut rest: Vec<Journey>, direction: Direction, asked: Fill<'_>) {
+    let arrive_by = direction == Direction::ArriveBy;
+    let top = |kept: &[Journey]| {
+        kept.iter()
+            .min_by_key(|journey| {
+                options::rank(
+                    direction,
+                    departure(journey),
+                    arrival(journey),
+                    changes(journey),
+                )
+            })
+            .cloned()
+    };
+    let Some(best) = top(kept) else {
+        return;
+    };
+    let near = |journey: &Journey| {
+        within_bound(
+            direction,
+            (departure(&best), arrival(&best)),
+            (departure(journey), arrival(journey)),
+        )
+    };
+    let tight = |journey: &Journey| {
+        has_tight_change(
+            &rides_of(journey),
+            asked.interchange,
+            asked.change_extra_minutes,
+        )
+    };
+    let kind = |journey: &Journey| Some(journey.first()?.alternative.as_ref()?.kind);
+    rest.sort_by_key(|journey| rank(journey, arrive_by));
+    let mut operators = vec![main_operator(&best)];
+    let (mut others, mut routes, mut roomy) = (Vec::new(), Vec::new(), Vec::new());
+    let mut left = Vec::new();
+    for journey in rest {
+        let by = main_operator(&journey);
+        match kind(&journey).filter(|_| near(&journey)) {
+            Some(AlternativeKind::OtherOperator(_)) if !operators.contains(&by) => {
+                operators.push(by);
+                others.push(journey);
+            }
+            Some(AlternativeKind::Route) if routes.len() < MAX_ALTERNATIVES => routes.push(journey),
+            Some(AlternativeKind::MoreTimeToChange) => roomy.push(journey),
+            _ => left.push(journey),
+        }
+    }
+    let room = asked.count.saturating_sub(kept.len());
+    kept.extend(routes.into_iter().take(room));
+    // A route that ties with the best can rank above it.
+    let by = top(kept).as_ref().and_then(main_operator);
+    left.extend(others.extract_if(.., |other| main_operator(other) == by));
+    let room = asked.count.saturating_sub(kept.len());
+    kept.extend(others.into_iter().take(room));
+    let mut roomy = roomy.into_iter();
+    if kept.len() < asked.count && !kept.iter().any(|journey| near(journey) && !tight(journey)) {
+        kept.extend(roomy.next());
+    }
+    left.extend(roomy);
+    left.sort_by_key(|journey| rank(journey, arrive_by));
+    // Another operator's may beat it.
+    let Some(mut best) = top(kept).as_ref().and_then(times) else {
+        return;
+    };
+    let mut left = VecDeque::from(left);
+    while let Some(mut journey) = left.pop_front() {
+        if kept.len() >= asked.count {
+            return;
+        }
+        let main = main_train(&journey);
+        let Some(found) = times(&journey).filter(|times| times.fills(&best, direction)) else {
+            continue;
+        };
+        if kept.iter().any(|other| main_train(other) == main) {
+            continue;
+        }
+        // `left` has its best first, so at most one beats it.
+        if found.beats(&best, direction) {
+            best = found;
+            // Its own operator is no other one now, but can have a later train.
+            let by = main_operator(&journey);
+            left.extend(kept.extract_if(.., |other| {
+                matches!(kind(other), Some(AlternativeKind::OtherOperator(_)))
+                    && main_operator(other) == by
+            }));
+            left.make_contiguous()
+                .sort_by_key(|journey| rank(journey, arrive_by));
+        }
+        for part in &mut journey {
+            part.alternative = Some(AlternativeRoute {
+                via_crs: None,
+                kind: AlternativeKind::NextDeparture,
+            });
+        }
+        kept.push(journey);
+    }
+}
+
 /// Merges `earlier`'s plan (service date D) with `later`'s (D+1, searched
 /// from the same clock time a day on). Identical journeys are kept once,
 /// and the result follows the ordering rules a single date's plan does:
@@ -108,7 +269,8 @@ fn rank(journey: &Journey, arrive_by: bool) -> (u32, u32) {
 ///   kept only when it beats every one with fewer changes; then the
 ///   alternative routes (DS-196) of either date still within the detour
 ///   bound of the merged best journey, best first, at most
-///   `trip_planner::options::MAX_ALTERNATIVES`.
+///   `trip_planner::options::MAX_ALTERNATIVES`. With a `count`,
+///   [`Fill`] adds the rest instead.
 ///
 /// Segment metadata comes from `earlier` (the request's own date), except
 /// `cappedByMaxChanges` (either), the waypoint deadlines (the widest of
@@ -118,6 +280,7 @@ pub fn merge_across_midnight(
     later: Vec<SegmentResult>,
     time: TimeBound,
     results: &str,
+    filled: Option<Fill<'_>>,
 ) -> Vec<SegmentResult> {
     let later = shift_a_day(later);
     if later.len() != earlier.len() {
@@ -136,6 +299,7 @@ pub fn merge_across_midnight(
                 .is_some_and(|part| part.alternative.is_some())
         });
     pool.sort_by_key(|journey| (changes(journey), rank(journey, arrive_by)));
+    let mut beaten: Vec<Journey> = Vec::new();
 
     let selected: Vec<Journey> = if results == "fastest" {
         pool.into_iter()
@@ -155,6 +319,8 @@ pub fn merge_across_midnight(
                 .is_none_or(|last| changes(last) < changes(&journey));
             if beats_kept && new_count {
                 kept.push(journey);
+            } else {
+                beaten.push(journey);
             }
         }
         let direction = if arrive_by {
@@ -162,7 +328,10 @@ pub fn merge_across_midnight(
         } else {
             Direction::DepartAfter
         };
-        if let Some(best) = kept.iter().min_by_key(|journey| rank(journey, arrive_by)) {
+        if let Some(asked) = filled {
+            alternatives.extend(beaten);
+            fill(&mut kept, alternatives, direction, asked);
+        } else if let Some(best) = kept.iter().min_by_key(|journey| rank(journey, arrive_by)) {
             let best = (departure(best), arrival(best));
             alternatives.retain(|journey| {
                 within_bound(direction, best, (departure(journey), arrival(journey)))
@@ -225,9 +394,10 @@ fn min_some(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::trip_planning_itinerary::PlannedItinerary;
+    use super::super::trip_planning_itinerary::{OptionLabel, PlannedItinerary, label_options};
     use super::*;
     use chrono::{NaiveDate, NaiveTime};
+    use std::collections::HashMap;
 
     fn leg(uid: &str, date: NaiveDate, dep: u32, arr: u32) -> PlannedLeg {
         let clock = |m: u32| NaiveTime::from_hms_opt((m % 1440) / 60, m % 60, 0).unwrap();
@@ -326,7 +496,8 @@ mod tests {
         // 00:05 leaves later.
         let earlier = plan(vec![itinerary(d(), &[("LATE1", 1410, 1460)])], Some(1480));
         let later = plan(vec![itinerary(d1(), &[("EARLY1", 5, 35)])], Some(40));
-        let merged = merge_across_midnight(earlier, later, TimeBound::ArriveBy(1480), "fastest");
+        let merged =
+            merge_across_midnight(earlier, later, TimeBound::ArriveBy(1480), "fastest", None);
         assert_eq!(shape(&merged), [(0, 1445, 1475)]);
         let PlannedLeg::Train {
             train_uid,
@@ -348,7 +519,13 @@ mod tests {
         // the 24th's 00:15 arrives 00:50.
         let earlier = plan(vec![itinerary(d(), &[("LATE1", 1460, 1500)])], None);
         let later = plan(vec![itinerary(d1(), &[("EARLY1", 15, 50)])], None);
-        let merged = merge_across_midnight(earlier, later, TimeBound::DepartAfter(1450), "fastest");
+        let merged = merge_across_midnight(
+            earlier,
+            later,
+            TimeBound::DepartAfter(1450),
+            "fastest",
+            None,
+        );
         assert_eq!(shape(&merged), [(0, 1455, 1490)]);
     }
 
@@ -362,7 +539,8 @@ mod tests {
             message: "none".to_string(),
         });
         let later = plan(vec![itinerary(d1(), &[("EARLY1", 5, 25)])], Some(30));
-        let merged = merge_across_midnight(earlier, later, TimeBound::ArriveBy(1470), "fastest");
+        let merged =
+            merge_across_midnight(earlier, later, TimeBound::ArriveBy(1470), "fastest", None);
         assert_eq!(shape(&merged), [(0, 1445, 1465)]);
         assert!(merged[0].no_result_reason.is_none());
         // Both empty: the request date's own reason stays.
@@ -378,6 +556,7 @@ mod tests {
             plan(Vec::new(), Some(30)),
             TimeBound::ArriveBy(1470),
             "fastest",
+            None,
         );
         assert!(merged[0].itineraries.is_empty());
         assert_eq!(
@@ -405,7 +584,8 @@ mod tests {
             ],
             Some(60),
         );
-        let merged = merge_across_midnight(earlier, later, TimeBound::ArriveBy(1500), "options");
+        let merged =
+            merge_across_midnight(earlier, later, TimeBound::ArriveBy(1500), "options", None);
         // The direct 00:10 (1450) is the latest with no change; nothing
         // with one change leaves later than it.
         assert_eq!(shape(&merged), [(0, 1450, 1490)]);
@@ -420,7 +600,13 @@ mod tests {
             None,
         );
         let later = plan(vec![itinerary(d1(), &[("D1", 30, 120)])], None);
-        let merged = merge_across_midnight(earlier, later, TimeBound::DepartAfter(1440), "options");
+        let merged = merge_across_midnight(
+            earlier,
+            later,
+            TimeBound::DepartAfter(1440),
+            "options",
+            None,
+        );
         assert_eq!(shape(&merged), [(0, 1470, 1560), (1, 1445, 1500)]);
     }
 
@@ -446,7 +632,339 @@ mod tests {
             plan(vec![shifted_back], None),
             TimeBound::DepartAfter(1440),
             "options",
+            None,
         );
         assert_eq!(merged[0].itineraries.len(), 1);
+    }
+
+    /// No stop needs time to change.
+    fn no_changes() -> InterchangeData {
+        InterchangeData {
+            station_of_crs: HashMap::new(),
+            modal_change: schedule_query::ModalChangeBuffer::default(),
+            change_time_by_tiploc: HashMap::new(),
+            tiploc_to_crs: HashMap::new(),
+            crs_to_tiplocs: HashMap::new(),
+            fixed_links_from_crs: HashMap::new(),
+        }
+    }
+
+    fn asked(count: usize, interchange: &InterchangeData) -> Fill<'_> {
+        Fill {
+            count,
+            interchange,
+            change_extra_minutes: 0,
+        }
+    }
+
+    /// The options of the two dates' `plan`s, five at most: each one's trains
+    /// and why it is there.
+    fn five(
+        earlier: Vec<SegmentResult>,
+        later: Vec<SegmentResult>,
+    ) -> Vec<(String, Option<AlternativeKind>)> {
+        let none = no_changes();
+        let merged = merge_across_midnight(
+            earlier,
+            later,
+            TimeBound::DepartAfter(1430),
+            "options",
+            Some(asked(5, &none)),
+        );
+        journeys(&merged)
+            .iter()
+            .map(|journey| {
+                let uids: Vec<&str> = rides_of(journey).iter().map(|ride| ride.uid).collect();
+                (
+                    uids.join("+"),
+                    journey[0].alternative.as_ref().map(|a| a.kind),
+                )
+            })
+            .collect()
+    }
+
+    fn other(code: &str) -> AlternativeKind {
+        AlternativeKind::OtherOperator(
+            schedule_query::OperatorId::from_atoc(code).expect("an operator"),
+        )
+    }
+
+    /// THRU carries on through the waypoint for 90 minutes and ON takes 60, so
+    /// VT runs the best option's longest ride and is no other operator.
+    #[test]
+    fn a_train_through_a_waypoint_is_one_ride_when_filling_too() {
+        let two = |first: PlannedItinerary, mut second: PlannedItinerary| {
+            second.continues_previous_train = true;
+            let mut segments = plan(vec![first], None);
+            segments.extend(plan(vec![second], None));
+            segments
+        };
+        let mut second = itinerary(d(), &[("THRU", 1475, 1520), ("ON", 1530, 1590)]);
+        for (leg, code) in second.legs.iter_mut().zip(["VT", "LM"]) {
+            if let PlannedLeg::Train { operator, .. } = leg {
+                *operator = Some(code.to_string());
+            }
+        }
+        let earlier = two(
+            run_by("VT", itinerary(d(), &[("THRU", 1430, 1475)])),
+            second,
+        );
+        let next = |journey| marked(other("VT"), run_by("VT", journey));
+        let later = two(
+            next(itinerary(d1(), &[("NEXT", 10, 55)])),
+            next(itinerary(d1(), &[("NEXT", 55, 170)])),
+        );
+        assert_eq!(
+            five(earlier, later),
+            [
+                ("THRU+ON".to_string(), None),
+                ("NEXT".to_string(), Some(AlternativeKind::NextDeparture)),
+            ]
+        );
+    }
+
+    /// The 23rd's best has a tight change, but the 24th's is the best of all
+    /// and direct.
+    #[test]
+    fn more_time_to_change_is_for_the_merged_best() {
+        let roomy = marked(
+            AlternativeKind::MoreTimeToChange,
+            itinerary(d(), &[("IN", 1430, 1450), ("ROOMY", 1470, 1530)]),
+        );
+        let tight = itinerary(d(), &[("IN", 1430, 1450), ("TIGHT", 1452, 1520)]);
+        let earlier = plan(vec![tight, roomy], None);
+        let kinds = |later: Vec<PlannedItinerary>| {
+            let found = five(earlier.clone(), plan(later, None));
+            let kinds: Vec<_> = found.into_iter().filter_map(|(_, kind)| kind).collect();
+            kinds
+        };
+        assert_eq!(kinds(Vec::new()), [AlternativeKind::MoreTimeToChange]);
+        let direct = itinerary(d1(), &[("DIRECT", 0, 65)]);
+        assert!(!kinds(vec![direct]).contains(&AlternativeKind::MoreTimeToChange));
+    }
+
+    #[test]
+    fn nothing_far_from_the_merged_best_fills_the_list() {
+        let next = |journey| marked(AlternativeKind::NextDeparture, journey);
+        let earlier = plan(vec![itinerary(d(), &[("BEST", 1430, 1490)])], None);
+        let later = plan(
+            vec![
+                itinerary(d1(), &[("SOON", 220, 280)]),
+                next(itinerary(d1(), &[("SLOW", 225, 320)])),
+                next(itinerary(d1(), &[("FAR", 240, 300)])),
+            ],
+            None,
+        );
+        let names: Vec<String> = five(earlier, later)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["BEST", "SOON"]);
+    }
+
+    /// LM's own option, leaving at `at`, beside `quick`, an LM train that
+    /// arrives with the VT best and leaves at 1436.
+    fn beside_a_better_one(
+        quick: AlternativeKind,
+        at: u32,
+    ) -> Vec<(String, Option<AlternativeKind>)> {
+        let earlier = plan(
+            vec![
+                run_by("VT", itinerary(d(), &[("BEST", 1430, 1490)])),
+                marked(
+                    other("LM"),
+                    run_by("LM", itinerary(d(), &[("SLOWER", at, 1500)])),
+                ),
+                marked(
+                    quick,
+                    run_by("LM", itinerary(d(), &[("QUICK", 1436, 1490)])),
+                ),
+            ],
+            None,
+        );
+        five(earlier, plan(Vec::new(), None))
+    }
+
+    /// LM is no other operator once its later train is the best, so its
+    /// option stays only if it is a train after that one.
+    #[test]
+    fn a_later_train_that_beats_the_best_is_on_no_other_operator() {
+        let next = AlternativeKind::NextDeparture;
+        let best = [
+            ("BEST".to_string(), None),
+            ("QUICK".to_string(), Some(next)),
+        ];
+        assert_eq!(beside_a_better_one(next, 1432), best);
+        let after = [&best[..], &[("SLOWER".to_string(), Some(next))]].concat();
+        assert_eq!(beside_a_better_one(next, 1440), after);
+    }
+
+    #[test]
+    fn a_route_that_ties_with_the_best_is_on_no_other_operator() {
+        let route = AlternativeKind::Route;
+        let best = [
+            ("BEST".to_string(), None),
+            ("QUICK".to_string(), Some(route)),
+        ];
+        assert_eq!(beside_a_better_one(route, 1432), best);
+        let next = ("SLOWER".to_string(), Some(AlternativeKind::NextDeparture));
+        let after = [&best[..], &[next]].concat();
+        assert_eq!(beside_a_better_one(route, 1440), after);
+    }
+
+    fn marked(kind: AlternativeKind, mut journey: PlannedItinerary) -> PlannedItinerary {
+        journey.alternative = Some(AlternativeRoute {
+            via_crs: None,
+            kind,
+        });
+        journey
+    }
+
+    fn run_by(code: &str, mut journey: PlannedItinerary) -> PlannedItinerary {
+        for leg in &mut journey.legs {
+            if let PlannedLeg::Train { operator, .. } = leg {
+                *operator = Some(code.to_string());
+            }
+        }
+        journey
+    }
+
+    /// It arrives with the best of its search and leaves later, so it is the
+    /// fastest and no mere later train.
+    #[test]
+    fn a_later_train_that_is_the_fastest_is_labelled_as_that_only() {
+        let next = |journey| marked(AlternativeKind::NextDeparture, journey);
+        let labels = |time| {
+            let other = match time {
+                TimeBound::DepartAfter(_) => ("AFTER", 620, 730),
+                TimeBound::ArriveBy(_) => ("BEFORE", 590, 690),
+            };
+            let mut segments = plan(
+                vec![
+                    itinerary(d(), &[("BEST", 600, 700)]),
+                    next(itinerary(d(), &[("QUICK", 610, 700)])),
+                    next(itinerary(d(), &[other])),
+                ],
+                None,
+            );
+            label_options(&mut segments, &no_changes(), time, None);
+            let labels = segments[0].itineraries.iter().map(|it| it.labels.clone());
+            labels.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(TimeBound::DepartAfter(590)),
+            [
+                vec![],
+                vec![OptionLabel::Fastest],
+                vec![OptionLabel::LaterTrain]
+            ]
+        );
+        assert_eq!(
+            labels(TimeBound::ArriveBy(700)),
+            [
+                vec![],
+                vec![OptionLabel::LeavesLatest],
+                vec![OptionLabel::EarlierTrain]
+            ]
+        );
+    }
+
+    /// Each option's train, and why it is there.
+    fn filled(count: usize, arrive_by: bool) -> Vec<(String, Option<AlternativeKind>)> {
+        let next = AlternativeKind::NextDeparture;
+        // On the 23rd's clock: VT 23:50, LM 23:55 and VT 00:20 of the 23rd,
+        // LM 00:10, VT 00:15 and VT 00:40 of the 24th.
+        let mut earlier = plan(
+            vec![
+                run_by("VT", itinerary(d(), &[("BEST", 1430, 1490)])),
+                marked(
+                    other("LM"),
+                    run_by("LM", itinerary(d(), &[("RIVAL", 1435, 1510)])),
+                ),
+                marked(next, run_by("VT", itinerary(d(), &[("LATE", 1460, 1525)]))),
+            ],
+            None,
+        );
+        let mut later = plan(
+            vec![
+                run_by("LM", itinerary(d1(), &[("FIRST", 10, 75)])),
+                marked(
+                    other("VT"),
+                    run_by("VT", itinerary(d1(), &[("SECOND", 15, 80)])),
+                ),
+                marked(next, run_by("VT", itinerary(d1(), &[("THIRD", 40, 100)]))),
+            ],
+            None,
+        );
+        if arrive_by {
+            // There, the next departures are the ones before.
+            for segment in earlier.iter_mut().chain(&mut later) {
+                segment
+                    .itineraries
+                    .retain(|it| it.alternative.as_ref().is_none_or(|a| a.kind != next));
+            }
+        }
+        let time = if arrive_by {
+            TimeBound::ArriveBy(1545)
+        } else {
+            TimeBound::DepartAfter(1430)
+        };
+        merge_across_midnight(
+            earlier,
+            later,
+            time,
+            "options",
+            Some(asked(count, &no_changes())),
+        )[0]
+        .itineraries
+        .iter()
+        .map(|it| {
+            let PlannedLeg::Train { train_uid, .. } = &it.legs[0] else {
+                panic!("a train leg")
+            };
+            (train_uid.clone(), it.alternative.as_ref().map(|a| a.kind))
+        })
+        .collect()
+    }
+
+    /// The 24th's own best is the next departure beside the 23rd's, and so is
+    /// its "other operator", which is the 23rd's best one's.
+    #[test]
+    fn options_with_a_count_are_filled_from_both_dates() {
+        let lm = schedule_query::OperatorId::from_atoc("LM").expect("an operator");
+        let next = Some(AlternativeKind::NextDeparture);
+        let all = [
+            ("BEST".to_string(), None),
+            (
+                "RIVAL".to_string(),
+                Some(AlternativeKind::OtherOperator(lm)),
+            ),
+            ("FIRST".to_string(), next),
+            ("SECOND".to_string(), next),
+            ("LATE".to_string(), next),
+        ];
+        for count in 1..=5 {
+            assert_eq!(filled(count, false), all[..count], "{count}");
+        }
+    }
+
+    /// Here the 24th's LM is the best, so the 23rd's own best and its LM are
+    /// departures before it, and what arrives after it is left out.
+    #[test]
+    fn arrive_by_options_with_a_count_are_filled_with_the_ones_before() {
+        let vt = schedule_query::OperatorId::from_atoc("VT").expect("an operator");
+        let next = Some(AlternativeKind::NextDeparture);
+        assert_eq!(
+            filled(5, true),
+            [
+                ("FIRST".to_string(), None),
+                (
+                    "SECOND".to_string(),
+                    Some(AlternativeKind::OtherOperator(vt))
+                ),
+                ("RIVAL".to_string(), next),
+                ("BEST".to_string(), next),
+            ]
+        );
     }
 }

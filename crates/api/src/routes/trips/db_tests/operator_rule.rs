@@ -199,6 +199,14 @@ async fn prefer_adds_or_labels_one_operator_only_option() {
     assert_eq!(body["preferOperatorResult"], "tooSlow");
     assert_eq!(options(&body).len(), 1);
 
+    // `count` holds for it too, and never cuts the fastest for it.
+    let (_, body) = plan("&preferOperator=GR&count=1").await;
+    assert_eq!(body["preferOperatorResult"], "noRoom");
+    assert_eq!(options(&body).len(), 1);
+    let (_, body) = plan("&preferOperator=GR&count=2").await;
+    assert_eq!(options(&body).len(), 2, "{body}");
+    assert_eq!(options(&body)[1].0, "TOP002");
+
     // Prefer with Fastest, or with another operator parameter, is a 400.
     let (status, body) = get(
         test_router(test_app(pool.clone())),
@@ -222,6 +230,56 @@ async fn prefer_adds_or_labels_one_operator_only_option() {
     let (_, body) = plan("").await;
     assert!(body.get("preferOperatorResult").is_none(), "{body}");
     assert_eq!(body["preferOperator"], serde_json::json!([]));
+
+    cleanup(&pool).await;
+}
+
+/// `?results=options&count=`: other operators on the same line come first,
+/// each named, then later trains. Without it, Avanti's train alone.
+#[tokio::test]
+#[ignore = "requires a live database; run with `cargo test -p api \
+            routes::trips -- --ignored --test-threads=1`"]
+async fn options_with_a_count_add_other_operators_then_later_trains() {
+    let pool = connect().await;
+    seed(&pool).await;
+    let plan = |query: &str| {
+        let router = test_router(test_app(pool.clone()));
+        let uri = format!(
+            "/Trips/plan?origin=ZOA&destination=ZOB&date={DATE}&departAfter=09:50&live=false\
+             &results=options&{query}"
+        );
+        async move {
+            let (status, body) = get(router, uri).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            body["segments"][0]["itineraries"]
+                .as_array()
+                .expect("itineraries")
+                .iter()
+                .map(|it| {
+                    let kinds: Vec<Value> = it["labels"].as_array().cloned().unwrap_or_default();
+                    (it["legs"][0]["trainUid"].clone(), Value::from(kinds))
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let fastest = (
+        serde_json::json!("TOP001"),
+        serde_json::json!([{"kind": "fastest"}]),
+    );
+    assert_eq!(plan("").await, std::slice::from_ref(&fastest));
+    let five = plan("count=5").await;
+    assert_eq!(five[0], fastest);
+    assert_eq!(
+        five[1],
+        (
+            serde_json::json!("TOP002"),
+            serde_json::json!([{"kind": "otherOperator", "operators": ["GR"]}])
+        )
+    );
+    let later: Vec<&Value> = five[2..].iter().map(|(_, labels)| labels).collect();
+    let next = serde_json::json!([{"kind": "laterTrain"}]);
+    assert_eq!(later, [&next, &next], "{five:?}");
+    assert_eq!(plan("count=2").await, five[..2]);
 
     cleanup(&pool).await;
 }

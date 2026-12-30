@@ -38,7 +38,8 @@
 //! The same train or route at another time is deliberately not an option:
 //! the planner's "Earlier routes"/"Later routes" paging already covers
 //! departure times, and a list of the same train every half hour is what
-//! "Compare options" should not be.
+//! "Compare options" should not be. A request that says how many options it
+//! wants gets [`compare`]'s, which does fill up with them, marked.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -51,6 +52,10 @@ use crate::csa::{Journey, JourneyLeg};
 use crate::raptor::RaptorJourney;
 use crate::restrictions::Restrictions;
 use crate::staged::StagedJourney;
+
+mod compare;
+pub mod rides;
+pub use compare::{CompareOptions, compare};
 
 /// Alternatives added to the Pareto set at most.
 pub const MAX_ALTERNATIVES: usize = 2;
@@ -187,6 +192,22 @@ pub struct Alternative {
     /// most important call the best one doesn't make). `None` when nothing
     /// stands out.
     pub via_tiploc: Option<String>,
+    pub kind: AlternativeKind,
+}
+
+/// What sort of [`Alternative`] it is. [`diversify`] only gives routes,
+/// [`compare`] all of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlternativeKind {
+    /// Another way round.
+    #[default]
+    Route,
+    /// This operator runs its longest ride, and not the best option's.
+    OtherOperator(schedule_query::OperatorId),
+    /// Its changes have more time than the best option's.
+    MoreTimeToChange,
+    /// The next departure, or arrive-by the one before.
+    NextDeparture,
 }
 
 /// One option: a journey and, for an alternative, why.
@@ -204,9 +225,19 @@ pub struct Choice<J> {
 pub fn diversify<J: OptionJourney>(
     base: Vec<J>,
     options: &DiversifyOptions<'_>,
+    search: impl FnMut(&Restrictions) -> Option<J>,
+) -> Vec<Choice<J>> {
+    diversify_up_to(base, options, MAX_OPTIONS, search)
+}
+
+/// [`diversify`], for at most `count` options.
+fn diversify_up_to<J: OptionJourney>(
+    base: Vec<J>,
+    options: &DiversifyOptions<'_>,
+    count: usize,
     mut search: impl FnMut(&Restrictions) -> Option<J>,
 ) -> Vec<Choice<J>> {
-    let wanted = MAX_ALTERNATIVES.min(MAX_OPTIONS.saturating_sub(base.len()));
+    let wanted = MAX_ALTERNATIVES.min(count.saturating_sub(base.len()));
     let Some(best_index) = (0..base.len()).min_by_key(|&i| {
         let j = &base[i];
         rank(
@@ -269,7 +300,8 @@ pub fn diversify<J: OptionJourney>(
                     profile.distinguishing(&profiles[best_index], options.interchange, &protected);
                 bans.add_corridor(&profile);
                 kept.push(profile);
-                alternatives.push((journey, Alternative { via_tiploc }));
+                let kind = AlternativeKind::Route;
+                alternatives.push((journey, Alternative { via_tiploc, kind }));
             }
             None if !relaxed && searches > 0 => {
                 // Too strict: keep only the best journey's trunk (and what

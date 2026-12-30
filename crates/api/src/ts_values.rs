@@ -129,6 +129,7 @@ pub enum TripPlanResults {
 pub enum PreferOperatorResult {
     None,
     TooSlow,
+    NoRoom,
     Labelled,
     Added,
 }

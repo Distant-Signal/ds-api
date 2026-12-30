@@ -660,6 +660,7 @@ async fn server_main() -> anyhow::Result<()> {
     }
     data::trip_plan_slots::start();
     data::trip_plan_departures::start();
+    data::trip_plan_compare::start();
 
     // L4 (2026-09-26 review): api-layer Origin check on every
     // session-cookie-bearing mutation, so the no-body routes described in

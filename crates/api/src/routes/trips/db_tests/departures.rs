@@ -631,7 +631,8 @@ async fn departures_have_slots_of_their_own() {
     let router = test_router(test_app(pool.clone()));
     let _on = set_departures_for_tests(true);
     let slots = u32::try_from(trip_plan_slots::departures_total()).expect("a few");
-    let held = trip_plan_slots::departures_pool()
+    let held = trip_plan_slots::own_pool(trip_plan_slots::Mode::Departures)
+        .expect("a limit")
         .try_acquire_many(slots)
         .expect("all free");
     let (status, body) = plan(&router, &format!("departAfter=08:55&{PLAIN}")).await;
@@ -647,7 +648,9 @@ async fn departures_have_slots_of_their_own() {
     assert_eq!(status, StatusCode::OK);
     // Its slots are free again.
     assert_eq!(
-        trip_plan_slots::departures_pool().available_permits(),
+        trip_plan_slots::own_pool(trip_plan_slots::Mode::Departures)
+            .expect("a limit")
+            .available_permits(),
         trip_plan_slots::departures_total()
     );
 

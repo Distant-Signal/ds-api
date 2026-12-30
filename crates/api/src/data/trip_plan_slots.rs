@@ -1,5 +1,6 @@
 //! How many trip plans run at once (`TRIP_PLAN_SLOTS`), what they are, and how
-//! many of them can be `results=departures` (`TRIP_PLAN_DEPARTURES_SLOTS`).
+//! many of them can be `results=departures` (`TRIP_PLAN_DEPARTURES_SLOTS`) or
+//! `results=options` with a `count` (`TRIP_PLAN_COMPARE_SLOTS`).
 //!
 //! This is a per-process concurrency gate, NOT a per-IP rate limit
 //! (`crate::rate_limit`): it bounds how much of this box's CPU and memory
@@ -18,7 +19,9 @@
 //! every plan slower instead of refusing some. A page of departures takes
 //! several times as long as any other plan, so a few of those at once would
 //! have everyone else refused: they get at most
-//! `TRIP_PLAN_DEPARTURES_SLOTS` of the slots.
+//! `TRIP_PLAN_DEPARTURES_SLOTS` of the slots. So do options with a `count`,
+//! which take about twice as long as those without: at most
+//! `TRIP_PLAN_COMPARE_SLOTS`.
 //!
 //! **Memory.** A plan holds its date's graph until it ends, and with
 //! `acrossMidnight` the next date's too: about 44 MB each with Metrolink and
@@ -43,11 +46,16 @@ pub const DEFAULT_SLOTS: usize = 4;
 pub const DEPARTURES_SLOTS_ENV: &str = "TRIP_PLAN_DEPARTURES_SLOTS";
 /// Or all of them, with fewer.
 pub const DEFAULT_DEPARTURES_SLOTS: usize = 2;
+/// How many of [`SLOTS_ENV`]'s slots take `results=options` with a `count`.
+pub const COMPARE_SLOTS_ENV: &str = "TRIP_PLAN_COMPARE_SLOTS";
+/// Or all of them, with fewer.
+pub const DEFAULT_COMPARE_SLOTS: usize = 2;
 /// More than any node here has cores for; a larger value is a mistake.
 const MAX_SLOTS: usize = 64;
 
 const SLOTS_METRIC: &str = "api_trip_plan_slots";
 const DEPARTURES_SLOTS_METRIC: &str = "api_trip_plan_departures_slots";
+const COMPARE_SLOTS_METRIC: &str = "api_trip_plan_compare_slots";
 const IN_USE_METRIC: &str = "api_trip_plan_slots_in_use";
 const BUSY_METRIC: &str = "api_trip_plan_busy_total";
 
@@ -58,6 +66,8 @@ pub enum Mode {
     Fastest,
     /// `/Trips/plan?results=options`.
     Options,
+    /// `/Trips/plan?results=options&count=`.
+    Compare,
     /// `/Trips/plan?results=departures`.
     Departures,
     /// Another plan for a user's journey.
@@ -67,17 +77,19 @@ pub enum Mode {
 }
 
 impl Mode {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Fastest,
         Self::Options,
+        Self::Compare,
         Self::Departures,
         Self::Journey,
         Self::Prewarm,
     ];
 
-    /// The mode of a valid `?results=`.
-    pub fn of_results(results: &str) -> Self {
+    /// The mode of a valid `?results=`, with or without a `?count=`.
+    pub fn of_request(results: &str, counted: bool) -> Self {
         match results {
+            "options" if counted => Self::Compare,
             "options" => Self::Options,
             "departures" => Self::Departures,
             _ => Self::Fastest,
@@ -88,6 +100,7 @@ impl Mode {
         match self {
             Self::Fastest => "fastest",
             Self::Options => "options",
+            Self::Compare => "compare",
             Self::Departures => "departures",
             Self::Journey => "journey",
             Self::Prewarm => "prewarm",
@@ -129,6 +142,16 @@ fn departures_slots(raw: Option<&str>, total: usize) -> usize {
     slots(DEPARTURES_SLOTS_ENV, raw, default, total)
 }
 
+/// The slots `results=options` with a `count` can take.
+pub fn compare_total() -> usize {
+    static TOTAL: LazyLock<usize> = LazyLock::new(|| {
+        let raw = std::env::var(COMPARE_SLOTS_ENV).ok();
+        let default = DEFAULT_COMPARE_SLOTS.min(total());
+        slots(COMPARE_SLOTS_ENV, raw.as_deref(), default, total())
+    });
+    *TOTAL
+}
+
 /// The slots `results=departures` can take.
 pub fn departures_total() -> usize {
     static TOTAL: LazyLock<usize> = LazyLock::new(|| {
@@ -138,10 +161,15 @@ pub fn departures_total() -> usize {
     *TOTAL
 }
 
-/// `results=departures`' own limit, taken besides one of [`pool`]'s.
-pub fn departures_pool() -> &'static Semaphore {
-    static POOL: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(departures_total()));
-    &POOL
+/// `mode`'s own limit, if it has one, taken besides one of [`pool`]'s.
+pub fn own_pool(mode: Mode) -> Option<&'static Semaphore> {
+    static DEPARTURES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(departures_total()));
+    static COMPARE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(compare_total()));
+    match mode {
+        Mode::Departures => Some(&DEPARTURES),
+        Mode::Compare => Some(&COMPARE),
+        _ => None,
+    }
 }
 
 /// The slots themselves.
@@ -180,7 +208,7 @@ fn busy(mode: Mode) -> metrics::Counter {
 #[derive(Debug)]
 pub struct PlanSlot {
     _permit: SemaphorePermit<'static>,
-    _departures: Option<SemaphorePermit<'static>>,
+    _own: Option<SemaphorePermit<'static>>,
     _in_use: Option<InUse>,
 }
 
@@ -189,7 +217,7 @@ impl From<SemaphorePermit<'static>> for PlanSlot {
     fn from(permit: SemaphorePermit<'static>) -> Self {
         Self {
             _permit: permit,
-            _departures: None,
+            _own: None,
             _in_use: None,
         }
     }
@@ -198,22 +226,22 @@ impl From<SemaphorePermit<'static>> for PlanSlot {
 /// One of [`pool`]'s slots for a user's request; `None`, and counted, when
 /// all it can take are busy.
 pub fn try_take(mode: Mode) -> Option<PlanSlot> {
-    try_take_of(pool(), departures_pool(), mode)
+    try_take_of(pool(), own_pool(mode), mode)
 }
 
 fn try_take_of(
     pool: &'static Semaphore,
-    departures: &'static Semaphore,
+    own: Option<&'static Semaphore>,
     mode: Mode,
 ) -> Option<PlanSlot> {
-    let own = (mode == Mode::Departures).then(|| departures.try_acquire());
+    let own = own.map(Semaphore::try_acquire);
     let (Ok(own), Ok(permit)) = (own.transpose(), pool.try_acquire()) else {
         busy(mode).increment(1);
         return None;
     };
     Some(PlanSlot {
         _permit: permit,
-        _departures: own,
+        _own: own,
         _in_use: Some(InUse::new(mode)),
     })
 }
@@ -224,11 +252,14 @@ pub fn start() {
     tracing::info!(
         slots = total(),
         departures = departures_total(),
-        "trip plans at once ({SLOTS_ENV}), and results=departures of them ({DEPARTURES_SLOTS_ENV})"
+        compare = compare_total(),
+        "trip plans at once ({SLOTS_ENV}), and of them results=departures \
+         ({DEPARTURES_SLOTS_ENV}) and results=options with a count ({COMPARE_SLOTS_ENV})"
     );
     for (name, slots) in [
         (SLOTS_METRIC, total()),
         (DEPARTURES_SLOTS_METRIC, departures_total()),
+        (COMPARE_SLOTS_METRIC, compare_total()),
     ] {
         #[expect(clippy::cast_precision_loss, reason = "at most 64")]
         metrics::gauge!(ds_runtime::metrics::metric_name(name)).set(slots as f64);
@@ -273,7 +304,7 @@ mod tests {
     fn departures_leave_slots_for_every_other_plan() {
         let semaphore = |n| -> &'static Semaphore { Box::leak(Box::new(Semaphore::new(n))) };
         let (pool, own) = (semaphore(3), semaphore(2));
-        let take = |mode| try_take_of(pool, own, mode);
+        let take = |mode| try_take_of(pool, (mode == Mode::Departures).then_some(own), mode);
         let first = take(Mode::Departures).expect("a slot");
         let _second = take(Mode::Departures).expect("a slot");
         assert!(take(Mode::Departures).is_none());
@@ -291,11 +322,25 @@ mod tests {
     }
 
     #[test]
+    fn only_the_long_plans_have_a_limit_of_their_own() {
+        assert_eq!(Mode::of_request("options", true), Mode::Compare);
+        assert_eq!(Mode::of_request("options", false), Mode::Options);
+        assert_eq!(Mode::of_request("departures", true), Mode::Departures);
+        assert_eq!(Mode::of_request("fastest", true), Mode::Fastest);
+        let own: Vec<Mode> = Mode::ALL
+            .into_iter()
+            .filter(|mode| own_pool(*mode).is_some())
+            .collect();
+        assert_eq!(own, [Mode::Compare, Mode::Departures]);
+        assert!(compare_total() < total());
+    }
+
+    #[test]
     fn slots_in_use_and_refusals_are_counted_by_mode() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let pool: &'static Semaphore = Box::leak(Box::new(Semaphore::new(2)));
-        let take = |mode| try_take_of(pool, pool, mode);
+        let take = |mode| try_take_of(pool, None, mode);
         metrics::with_local_recorder(&recorder, || {
             let value = |name: &str, mode: &str| -> Option<String> {
                 let line = format!(

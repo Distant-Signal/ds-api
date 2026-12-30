@@ -14,8 +14,8 @@ use chrono::{NaiveDate, NaiveTime};
 use schedule_query::InterchangeData;
 use trip_planner::options::Direction;
 use trip_planner::{
-    ArriveByOptions, Choice, DiversifyOptions, JourneyLeg, OptionJourney, RaptorJourney,
-    Restrictions,
+    AlternativeKind, ArriveByOptions, Choice, CompareOptions, DiversifyOptions, JourneyLeg,
+    OptionJourney, RaptorJourney, Restrictions,
 };
 
 /// The code default for the cap `GET /Trips/plan` uses when the caller omits
@@ -448,10 +448,30 @@ pub struct PlannedItinerary {
 
 /// Why an itinerary is an alternative route (DS-196): see
 /// [`PlannedItinerary::alternative`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlternativeRoute {
-    /// The station that tells it apart from the fastest option.
+    /// The station that tells it apart from the fastest option: only another
+    /// way round has one.
     pub via_crs: Option<String>,
+    pub kind: AlternativeKind,
+}
+
+impl AlternativeRoute {
+    fn label(&self, direction: Direction) -> OptionLabel {
+        match self.kind {
+            AlternativeKind::Route => OptionLabel::Alternative {
+                via_crs: self.via_crs.clone(),
+            },
+            AlternativeKind::OtherOperator(operator) => OptionLabel::OtherOperator {
+                operators: operator.code().into_iter().collect(),
+            },
+            AlternativeKind::MoreTimeToChange => OptionLabel::MoreTimeToChange,
+            AlternativeKind::NextDeparture => match direction {
+                Direction::DepartAfter => OptionLabel::LaterTrain,
+                Direction::ArriveBy => OptionLabel::EarlierTrain,
+            },
+        }
+    }
 }
 
 /// One label of a `results=options` journey (DS-196), served as
@@ -485,6 +505,21 @@ pub enum OptionLabel {
         /// The preferred operators' codes.
         operators: Vec<String>,
     },
+    /// With `count` only (2026-12-29, DS-1223), as the three below: its longest
+    /// ride is with another operator than the best option's, served as
+    /// `{"kind": "otherOperator", "operators": ["LM"]}`.
+    OtherOperator {
+        /// The code of that operator.
+        operators: Vec<String>,
+    },
+    /// The best option has a tight change, and this one has five minutes more.
+    MoreTimeToChange,
+    /// Depart-after: one of the next departures, not another way to go. Never
+    /// with [`Self::Fastest`].
+    LaterTrain,
+    /// Arrive-by: one of the departures before. Never with
+    /// [`Self::LeavesLatest`].
+    EarlierTrain,
 }
 
 impl PlannedItinerary {
@@ -764,6 +799,7 @@ pub fn plan_segment_from_min(
 ) -> Result<(Vec<PlannedItinerary>, bool), String> {
     SegmentSearch {
         series: None,
+        count: None,
         prefer: None,
         connections,
         interchange,
@@ -829,6 +865,10 @@ pub struct SegmentSearch<'a> {
     pub prefer: Option<&'a Prefer>,
     /// One of the searches of `results=departures`; `None` for any other.
     pub series: Option<SeriesSearch>,
+    /// `options` with [`Self::alternatives`] only: how many options to look
+    /// for, and until when (`trip_planner::compare`, DS-1223). `None` for as
+    /// many as differ.
+    pub count: Option<super::trip_plan_compare::Pass<'a>>,
 }
 
 /// What a search of a series (`trip_planner::departures`) does differently:
@@ -880,7 +920,7 @@ pub struct Prefer {
 }
 
 /// [`Prefer::outcome`]'s values, worst first.
-const PREFER_OUTCOMES: [&str; 4] = ["none", "tooSlow", "labelled", "added"];
+const PREFER_OUTCOMES: [&str; 5] = ["none", "tooSlow", "noRoom", "labelled", "added"];
 
 impl Prefer {
     #[must_use]
@@ -905,7 +945,7 @@ impl Prefer {
         );
     }
 
-    /// `added`, `labelled`, `tooSlow` or `none` (the response's
+    /// `added`, `labelled`, `noRoom`, `tooSlow` or `none` (the response's
     /// `preferOperatorResult`); `none` when no search ran.
     #[must_use]
     pub fn outcome(&self) -> &'static str {
@@ -1060,14 +1100,14 @@ impl SegmentSearch<'_> {
                     from_tiplocs,
                     to_tiplocs,
                     Direction::DepartAfter,
-                    |restrictions| {
+                    |restrictions, bound| {
                         trip_planner::scan_connections_restricted(
                             trip_planner::ScanOptions {
                                 connections: self.connections,
                                 interchange: self.interchange,
                                 from_tiplocs,
                                 to_tiplocs,
-                                departure_min,
+                                departure_min: bound.unwrap_or(departure_min),
                                 date: self.date,
                             },
                             self.overlay,
@@ -1104,9 +1144,13 @@ impl SegmentSearch<'_> {
                     from_tiplocs,
                     to_tiplocs,
                     Direction::ArriveBy,
-                    |restrictions| {
+                    |restrictions, bound| {
                         trip_planner::scan_connections_arrive_by(
-                            self.arrive_by_options(from_tiplocs, to_tiplocs, arrive_by_min),
+                            self.arrive_by_options(
+                                from_tiplocs,
+                                to_tiplocs,
+                                bound.unwrap_or(arrive_by_min),
+                            ),
                             self.overlay,
                             Some(restrictions),
                         )
@@ -1164,13 +1208,13 @@ impl SegmentSearch<'_> {
     /// `base` plus, when [`Self::alternatives`] is on, the alternative
     /// routes `search` finds under `trip_planner::options`' bans. `ends`
     /// (the segment's ends, waypoints and vias) are never banned.
-    fn diversify<J: OptionJourney>(
+    fn diversify<J: OptionJourney + Clone>(
         &self,
         base: Vec<J>,
         from_tiplocs: &[String],
         to_tiplocs: &[String],
         direction: Direction,
-        search: impl FnMut(&Restrictions) -> Option<J>,
+        search: impl FnMut(&Restrictions, Option<u32>) -> Option<J>,
     ) -> (Vec<Choice<J>>, Option<usize>) {
         let protected = from_tiplocs.iter().chain(to_tiplocs).cloned().collect();
         diversify_with(self, base, protected, direction, search)
@@ -1226,15 +1270,21 @@ impl SegmentSearch<'_> {
 
 /// [`trip_planner::diversify`] for `search`'s mode, or `base` unchanged
 /// when alternatives are off (`fastest` mode, `alternatives=false`, or a
-/// journey re-plan); then, with `?preferOperator=`, [`prefer_option`]. The
+/// journey re-plan), or [`trip_planner::compare`] when the request has a
+/// `count`; then, with `?preferOperator=`, [`prefer_option`]. `run` searches
+/// from the bound it is given, else the request's time. The
 /// second value is the index of the `operatorOnly` choice, if any.
-fn diversify_with<J: OptionJourney>(
+fn diversify_with<J: OptionJourney + Clone>(
     search: &SegmentSearch<'_>,
     base: Vec<J>,
     protected: Vec<String>,
     direction: Direction,
-    mut run: impl FnMut(&Restrictions) -> Option<J>,
+    mut run: impl FnMut(&Restrictions, Option<u32>) -> Option<J>,
 ) -> (Vec<Choice<J>>, Option<usize>) {
+    let mut run = |restrictions: &Restrictions, bound: Option<u32>| {
+        let gone = search.count.is_some_and(|pass| pass.cancelled());
+        if gone { None } else { run(restrictions, bound) }
+    };
     let choices = if !search.alternatives || search.results != "options" {
         base.into_iter()
             .map(|journey| Choice {
@@ -1243,21 +1293,30 @@ fn diversify_with<J: OptionJourney>(
             })
             .collect()
     } else {
-        trip_planner::diversify(
-            base,
-            &DiversifyOptions {
-                connections: search.connections,
-                interchange: search.interchange,
-                restrictions: search.restrictions,
-                protected,
-                direction,
-                max_changes: search.max_changes,
-            },
-            &mut run,
-        )
+        let options = DiversifyOptions {
+            connections: search.connections,
+            interchange: search.interchange,
+            restrictions: search.restrictions,
+            protected,
+            direction,
+            max_changes: search.max_changes,
+        };
+        match search.count {
+            Some(pass) => {
+                let asked = CompareOptions {
+                    count: pass.count(),
+                    until: pass.until,
+                    stopped: &|| pass.stopped(),
+                };
+                let found = trip_planner::compare(base, &options, asked, &mut run);
+                pass.finished(found.len());
+                found
+            }
+            None => trip_planner::diversify(base, &options, |bans| run(bans, None)),
+        }
     };
     match search.prefer.filter(|_| search.results == "options") {
-        Some(prefer) => prefer_option(search, prefer, choices, direction, run),
+        Some(prefer) => prefer_option(search, prefer, choices, direction, |only| run(only, None)),
         None => (choices, None),
     }
 }
@@ -1281,7 +1340,8 @@ fn ridden_uids<J: OptionJourney>(journey: &J) -> Vec<&str> {
 /// is added when it arrives (arrive-by: leaves) within twice the
 /// alternatives' detour allowance of the best choice, takes at most that
 /// much longer, and keeps to the change cap, replacing the last alternative
-/// when the list is full. Records the outcome on `prefer`.
+/// when the list is full. With a `count` that the Pareto set fills, there is no
+/// room for it. Records the outcome on `prefer`.
 fn prefer_option<J: OptionJourney>(
     search: &SegmentSearch<'_>,
     prefer: &Prefer,
@@ -1334,16 +1394,24 @@ fn prefer_option<J: OptionJourney>(
         journey: found,
         alternative: None,
     };
-    let index = if choices.len() >= trip_planner::options::MAX_OPTIONS {
+    let most = search
+        .count
+        .map_or(trip_planner::options::MAX_OPTIONS, |pass| pass.count());
+    let index = if choices.len() < most {
+        choices.push(added);
+        choices.len() - 1
+    } else {
         let last_alternative = choices
             .iter()
             .rposition(|choice| choice.alternative.is_some())
-            .unwrap_or(choices.len() - 1);
-        choices[last_alternative] = added;
-        last_alternative
-    } else {
-        choices.push(added);
-        choices.len() - 1
+            // With a `count`, the Pareto set is never cut.
+            .or_else(|| search.count.is_none().then(|| choices.len() - 1));
+        let Some(last) = last_alternative else {
+            prefer.record("noRoom");
+            return (choices, None);
+        };
+        choices[last] = added;
+        last
     };
     prefer.record("added");
     (choices, Some(index))
@@ -1359,6 +1427,7 @@ fn alternative_crs<J>(
         .alternative
         .as_ref()
         .map(|alternative| AlternativeRoute {
+            kind: alternative.kind,
             via_crs: alternative
                 .via_tiploc
                 .as_deref()
@@ -1593,6 +1662,7 @@ pub fn plan_via_waypoints_with_overlay(
     plan_chained(&TripPlanInput {
         search: SegmentSearch {
             series: None,
+            count: None,
             prefer: None,
             connections,
             interchange,
@@ -2346,12 +2416,20 @@ fn plan_trip_joint(input: &TripPlanInput<'_>) -> Result<Vec<SegmentResult>, Stri
                 journeys,
                 protected,
                 Direction::DepartAfter,
-                |bans| trip_planner::scan_staged(&staged, start, overlay, Some(bans)),
+                |bans, bound| {
+                    let start = bound.unwrap_or(start);
+                    trip_planner::scan_staged(&staged, start, overlay, Some(bans))
+                },
             ),
             TimeBound::ArriveBy(_) => {
-                diversify_with(search, journeys, protected, Direction::ArriveBy, |bans| {
+                let run = |bans: &Restrictions, bound: Option<u32>| {
+                    let options = ArriveByOptions {
+                        arrive_by_min: bound.unwrap_or(options.arrive_by_min),
+                        ..options
+                    };
                     trip_planner::staged_arrive_by(&options, overlay, Some(bans))
-                })
+                };
+                diversify_with(search, journeys, protected, Direction::ArriveBy, run)
             }
         };
 
@@ -2896,7 +2974,14 @@ fn explain_infeasible_joint_plan(
     segments: &mut [SegmentResult],
     capped: bool,
 ) -> Result<(), String> {
-    let chained = plan_chained(input)?;
+    // Only which segments have a route matters here, not how many.
+    let chained = plan_chained(&TripPlanInput {
+        search: SegmentSearch {
+            count: None,
+            ..input.search
+        },
+        ..*input
+    })?;
     let failing = chained.iter().position(|segment| {
         segment.itineraries.is_empty()
             && !matches!(
@@ -3072,7 +3157,7 @@ pub fn journey_summaries(
 /// (`trip_planner::options::rank`) with no cancelled train,
 /// [`OptionLabel::FewestChanges`] on the
 /// best-ranked of those with the fewest changes when the change counts
-/// differ, and [`OptionLabel::Alternative`] on each alternative route.
+/// differ, and [`AlternativeRoute`]'s own on each alternative.
 /// Run once the plan is final (after the live re-plans and the
 /// `acrossMidnight` merge), so the labels describe what is served.
 pub fn label_options(
@@ -3130,10 +3215,13 @@ pub fn label_options(
         if fewest_changes == Some(j) {
             labels.push(OptionLabel::FewestChanges);
         }
-        if let Some(alternative) = segments[0].itineraries[j].alternative.clone() {
-            labels.push(OptionLabel::Alternative {
-                via_crs: alternative.via_crs,
-            });
+        // One that beats the best of its search is more than another train.
+        let alternative = segments[0].itineraries[j]
+            .alternative
+            .as_ref()
+            .filter(|a| fastest != Some(j) || a.kind != AlternativeKind::NextDeparture);
+        if let Some(alternative) = alternative {
+            labels.push(alternative.label(direction));
         }
         if let Some(codes) = prefer_codes
             && segments[0].itineraries[j].operator_only
@@ -3773,6 +3861,7 @@ mod tests {
         let mut segments = plan_trip(&TripPlanInput {
             search: SegmentSearch {
                 series: None,
+                count: None,
                 prefer: None,
                 connections: &connections,
                 interchange: &interchange,
@@ -4609,6 +4698,7 @@ mod tests {
         plan_trip(&TripPlanInput {
             search: SegmentSearch {
                 series: None,
+                count: None,
                 prefer: None,
                 connections,
                 interchange,
@@ -4984,6 +5074,7 @@ mod tests {
         let segments = plan_trip(&TripPlanInput {
             search: SegmentSearch {
                 series: None,
+                count: None,
                 prefer: None,
                 connections: &connections,
                 interchange: &interchange,
@@ -5027,6 +5118,7 @@ mod tests {
         plan_trip(&TripPlanInput {
             search: SegmentSearch {
                 series: None,
+                count: None,
                 prefer: None,
                 connections,
                 interchange: &interchange,
@@ -5285,6 +5377,7 @@ mod tests {
         plan_trip(&TripPlanInput {
             search: SegmentSearch {
                 series: None,
+                count: None,
                 prefer: None,
                 connections,
                 interchange: &interchange,

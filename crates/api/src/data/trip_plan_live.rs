@@ -2625,6 +2625,7 @@ mod tests {
             let mut segments = plan_trip(&TripPlanInput {
                 search: SegmentSearch {
                     series: None,
+                    count: None,
                     prefer: None,
                     connections: &connections,
                     interchange: &interchange,
@@ -2709,6 +2710,7 @@ mod tests {
             let mut segments = plan_trip(&TripPlanInput {
                 search: SegmentSearch {
                     series: None,
+                    count: None,
                     prefer: None,
                     connections: &connections,
                     interchange: &interchange,
@@ -3000,6 +3002,7 @@ mod tests {
             &crate::data::trip_planning_itinerary::TripPlanInput {
                 search: crate::data::trip_planning_itinerary::SegmentSearch {
                     series: None,
+                    count: None,
                     prefer: None,
                     connections: &connections,
                     interchange: &interchange,
@@ -3101,6 +3104,7 @@ mod tests {
         let mut segments = plan_trip(&TripPlanInput {
             search: SegmentSearch {
                 series: Some(SeriesSearch::default()),
+                count: None,
                 prefer: None,
                 connections: &connections,
                 interchange: &interchange,
@@ -3195,6 +3199,7 @@ mod tests {
             &crate::data::trip_planning_itinerary::TripPlanInput {
                 search: crate::data::trip_planning_itinerary::SegmentSearch {
                     series: None,
+                    count: None,
                     prefer: None,
                     connections: &connections,
                     interchange: &interchange,
