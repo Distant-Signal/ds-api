@@ -282,6 +282,52 @@ pub struct ExchangedLogin {
 /// a column of its own.
 pub const REAUTH_STATE_PREFIX: &str = "reauth.";
 
+/// What to store for the `state` of a login that forced re-authentication:
+/// the state and, after a dot, a mark of the account (`user_id`) it is for.
+/// The callback compares the account that comes back with that mark. It can't
+/// ask the browser's session: that one may have ended since the login started
+/// (a back-channel logout ends all of the user's).
+///
+/// Only what is stored has the mark. The browser and the provider get the
+/// bare `state`.
+#[must_use]
+pub fn state_for_account(state: &str, user_id: &str) -> String {
+    format!("{state}.{}", account_mark(state, user_id))
+}
+
+/// A hash of the account's id, salted with the `state`, so that it differs
+/// from one login to the next.
+fn account_mark(state: &str, user_id: &str) -> String {
+    super::hash_session_token(&format!("{state}.{user_id}"))
+}
+
+/// The `state` that a callback has to bring for this stored one: without the
+/// mark that [`state_for_account`] added, if any.
+#[must_use]
+pub fn state_to_expect(stored: &str) -> &str {
+    split_stored_state(stored).0
+}
+
+/// Whether a stored `state` is for this account. One without a mark, from an
+/// api that stored none, is for nobody.
+#[must_use]
+pub fn state_is_for_account(stored: &str, user_id: &str) -> bool {
+    let (state, mark) = split_stored_state(stored);
+    mark.is_some_and(|mark| mark == account_mark(state, user_id))
+}
+
+/// Neither a random `state` nor a mark has a dot in it, so in a stored state
+/// that starts with [`REAUTH_STATE_PREFIX`] a second one comes before the mark.
+fn split_stored_state(stored: &str) -> (&str, Option<&str>) {
+    let marked = stored
+        .strip_prefix(REAUTH_STATE_PREFIX)
+        .is_some_and(|rest| rest.contains('.'));
+    match stored.rsplit_once('.') {
+        Some((state, mark)) if marked => (state, Some(mark)),
+        _ => (stored, None),
+    }
+}
+
 /// A way of logging in that a client can ask for by name (`with` on
 /// `GET /auth/login`), passed on to the login service as
 /// [`LOGIN_OPTION_PARAM`] so it can lead straight there. Only a hint: a
@@ -560,7 +606,7 @@ impl OidcClient {
     /// even if it holds a live session for them: `prompt=login` and
     /// a short `max_age` (OIDC Core 3.1.2.1; [`REAUTH_MAX_AGE_SECS`]), and the
     /// `state` is marked ([`REAUTH_STATE_PREFIX`]) so the callback knows to
-    /// check the ID token's `auth_time`. It is how an account deletion
+    /// check the ID token's `auth_time` and the account ([`state_for_account`]). It is how an account deletion
     /// gets the recent login it requires.
     ///
     /// `option` is the way of logging in the user already chose, if any. A
@@ -685,6 +731,31 @@ mod tests {
             window
         ));
         assert!(!auth_time_is_fresh(None, now, window));
+    }
+
+    #[test]
+    fn a_stored_state_is_for_one_account() {
+        let stored = state_for_account("reauth.abc", "ada");
+        assert_eq!(state_to_expect(&stored), "reauth.abc");
+        assert!(state_is_for_account(&stored, "ada"));
+        assert!(!state_is_for_account(&stored, "grace"));
+        assert!(!stored.contains("ada"));
+        // Another login of hers is marked differently.
+        let other = state_for_account("reauth.def", "ada");
+        assert_ne!(stored.rsplit_once('.'), other.rsplit_once('.'));
+        assert_ne!(
+            stored.rsplit_once('.').map(|(_, mark)| mark),
+            other.rsplit_once('.').map(|(_, mark)| mark)
+        );
+    }
+
+    #[test]
+    fn a_stored_state_without_a_mark_is_for_nobody() {
+        for stored in ["abc", "a.b", "reauth.abc", "reauth.", "reauth"] {
+            assert_eq!(state_to_expect(stored), stored);
+            assert!(!state_is_for_account(stored, "ada"), "{stored}");
+            assert!(!state_is_for_account(stored, ""), "{stored}");
+        }
     }
 
     #[test]
