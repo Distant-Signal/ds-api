@@ -50,7 +50,8 @@
 //!    never this sweep's;
 //! 5. with no itinerary on a published day, or none that goes with the
 //!    owner's edits, stores `no_service` (the notifier's "needs attention" push
-//!    reads it);
+//!    reads it), and on a day the owner didn't edit whether the timetable has
+//!    no train at all ([`no_trains`]);
 //! 6. takes a train that no longer runs off a leg the sweep committed when
 //!    there is nothing to put in its place ([`give_up`]), so that the push has a
 //!    leg to be about.
@@ -65,14 +66,15 @@ use sqlx::types::Json;
 
 use crate::app::App;
 use crate::data::journey_breaks;
+use crate::data::journey_repeat::NIGHT_ENDS_MINUTE;
 use crate::data::journey_replace::{self, Freeze, RegularWrite, Replaced, Replacement};
 use crate::data::journey_revisions::{self, Reason, RevisionMeta};
 use crate::data::journey_templates;
 use crate::data::journeys;
 use crate::data::regular_journeys::{self, PlanOptions, UsualItinerary};
-use crate::data::regular_plan::{self, LooseTickets, OwnerEdits, PlanOption, StoredPlan};
-use crate::data::trip_planning_itinerary::TimeBound;
-use crate::routes::trips::ReplanSlot;
+use crate::data::regular_plan::{self, LooseTickets, NoTrains, OwnerEdits, PlanOption, StoredPlan};
+use crate::data::trip_planning_itinerary::{PlannedItinerary, TimeBound};
+use crate::routes::trips::{ReplanQuery, ReplanSlot};
 
 /// The sweep's tunables, from the environment (chart
 /// `api.regularJourneys.planSweep`).
@@ -362,7 +364,9 @@ async fn lock_journey(
 
 /// Records `pending` (with the marker, so the occurrence waits for the next
 /// publish or the morning check rather than every tick) unless the
-/// occurrence already has a plan, which is then left as it is.
+/// occurrence already has a plan, which is then left as it is, but for the
+/// reason of a `no_service` day ([`no_trains`]): there are trains after all, or
+/// it can't be told.
 async fn mark_pending(
     app: &App,
     candidate: &Candidate,
@@ -380,6 +384,14 @@ async fn mark_pending(
     .bind(candidate.journey_id)
     .bind(marker)
     .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE journeys SET regular_plan = regular_plan || '{\"noTrains\": null}' \
+         WHERE id = $1 AND regular_plan_status = 'no_service' \
+           AND regular_plan ->> 'noTrains' IS NOT NULL",
+    )
+    .bind(candidate.journey_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -563,12 +575,77 @@ async fn unmatch_withdrawn(
     Ok(Some(loose))
 }
 
+/// Whether a day's own timetable has every train for the target. One on the
+/// next day is also for that date's trains, and one in the small hours for the
+/// last of the night before; neither is searched.
+fn day_has_all_trains(target_time: NaiveTime, day_offset: i16) -> bool {
+    day_offset == 0 && target_time.hour() * 60 + target_time.minute() >= NIGHT_ENDS_MINUTE
+}
+
+/// What `query` finds in the timetable alone, `None` when its date has none.
+async fn timetabled(
+    app: &App,
+    query: ReplanQuery,
+) -> anyhow::Result<Option<Vec<PlannedItinerary>>> {
+    let query = ReplanQuery {
+        live: false,
+        ..query
+    };
+    crate::routes::trips::plan_for_journey(app, &query, ReplanSlot::Regular)
+        .await
+        .map_err(|(status, message)| anyhow::anyhow!("plan failed ({status}): {message}"))
+}
+
+/// The reason for a day whose search, `query`, found nothing: that the
+/// timetable has no train. `None` when it has, and they are all cancelled, or
+/// when another date's may do: [`day_has_all_trains`], or one that left the night
+/// before and still runs in the morning.
+async fn no_trains(
+    app: &App,
+    candidate: &Candidate,
+    query: &ReplanQuery,
+) -> anyhow::Result<Option<NoTrains>> {
+    if !day_has_all_trains(candidate.target_time, candidate.target_day_offset) {
+        return Ok(None);
+    }
+    // Without live data the first search was the timetable's answer.
+    if crate::routes::trips::runs_now(query.date)
+        && timetabled(app, query.clone())
+            .await?
+            .is_none_or(|found| !found.is_empty())
+    {
+        return Ok(None);
+    }
+    let Some(before) = query.date.pred_opt() else {
+        return Ok(None);
+    };
+    // `query`'s own date is done.
+    let overnight = ReplanQuery {
+        across_midnight: false,
+        ..query.clone().starting_the_day_before(before)
+    };
+    if timetabled(app, overnight)
+        .await?
+        .is_none_or(|found| found.iter().any(|way| way.departure_min >= 1440))
+    {
+        return Ok(None);
+    }
+    Ok(Some(NoTrains {
+        origin_crs: candidate.origin_crs.clone(),
+        destination_crs: candidate.destination_crs.clone(),
+        target_kind: candidate.target_kind.clone(),
+        target_time: candidate.target_time,
+        limited: query.limited(),
+    }))
+}
+
 /// There is no way to plan the day: `no_service`, and a train that no longer
-/// runs comes off it ([`unmatch_withdrawn`]).
+/// runs comes off it ([`unmatch_withdrawn`]). `no_trains` when that is why.
 async fn give_up(
     app: &App,
     candidate: &Candidate,
     edits: &OwnerEdits,
+    no_trains: Option<NoTrains>,
     marker: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Outcome> {
@@ -614,6 +691,7 @@ async fn give_up(
         journey_id,
         &StoredPlan {
             loose_tickets,
+            no_trains,
             ..StoredPlan::default()
         },
         "no_service",
@@ -645,7 +723,7 @@ async fn plan_occurrence(
     }
     let edits = regular_plan::read_edits(&app.database, candidate.journey_id).await?;
     if candidate.only_withdrawn {
-        return give_up(app, candidate, &edits, marker, now).await;
+        return give_up(app, candidate, &edits, None, marker, now).await;
     }
     // Whether the trains the sweep committed all still run: `None` with none.
     let running = if candidate.regular_plan_status.as_deref() == Some("committed") {
@@ -700,7 +778,7 @@ async fn plan_occurrence(
         }
     };
     let Some(itineraries) =
-        crate::routes::regular_plan::departures(app, query, ReplanSlot::Regular)
+        crate::routes::regular_plan::departures(app, query.clone(), ReplanSlot::Regular)
             .await
             .map_err(|(status, message)| anyhow::anyhow!("plan failed ({status}): {message}"))?
     else {
@@ -750,7 +828,12 @@ async fn plan_occurrence(
                 mark_pending(app, candidate, marker, now).await
             }
         } else {
-            give_up(app, candidate, &edits, marker, now).await
+            let reason = if itineraries.is_empty() && !edited {
+                no_trains(app, candidate, &query).await?
+            } else {
+                None
+            };
+            give_up(app, candidate, &edits, reason, marker, now).await
         };
     };
     let pick = |index: usize| -> PlanOption { fitted[index].clone() };
@@ -761,6 +844,7 @@ async fn plan_occurrence(
         sweep_leg_ids: Vec::new(),
         accepted_index: None,
         loose_tickets: None,
+        no_trains: None,
     };
     if !auto {
         return store(

@@ -2167,6 +2167,13 @@ async fn read_day_inputs(
     }))
 }
 
+/// Whether `date` is a service date with trains running now: live data says
+/// nothing about any other.
+pub(crate) fn runs_now(date: NaiveDate) -> bool {
+    let today = crate::routes::london_today();
+    date == today || Some(date) == today.pred_opt()
+}
+
 /// Plans `inputs` on one service date's `graph`, from `time` on that
 /// date's clock: the searches, the live overlay and the leg details.
 #[expect(
@@ -2279,10 +2286,9 @@ async fn plan_on_date(
     let config = live_config();
     let live_wanted: Option<Result<chrono::DateTime<chrono::Utc>, &'static str>> =
         inputs.live_requested.then(|| {
-            let today = crate::routes::london_today();
             if !config.enabled {
                 Err("disabled")
-            } else if date != today && Some(date) != today.pred_opt() {
+            } else if !runs_now(date) {
                 Err("outsideLiveWindow")
             } else {
                 Ok(crate::routes::london_now().with_timezone(&chrono::Utc))
@@ -4137,6 +4143,10 @@ pub(crate) enum ReplanSlot {
 /// One search for a journey's alternatives, or a regular journey's day
 /// (`plan_for_journey`).
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each a rule of its own, off or on"
+)]
 pub(crate) struct ReplanQuery {
     pub origin: String,
     pub destination: String,
@@ -4177,6 +4187,9 @@ pub(crate) struct ReplanQuery {
     /// own plan is empty ([`Self::next_date_when_empty`]). Implies
     /// `across_midnight`; set by [`Self::next_morning`].
     pub next_morning: bool,
+    /// Take delays and cancellations into account. Off, it is the timetable's
+    /// answer.
+    pub live: bool,
 }
 
 /// The minute on a service date's London clock (20:00) from which a
@@ -4219,6 +4232,12 @@ pub fn register_replan_metrics() {
 }
 
 impl ReplanQuery {
+    /// Whether it leaves out ways there by station or operator. A `fastest`
+    /// search has no limit on changes.
+    pub(crate) fn limited(&self) -> bool {
+        self.operator_rule.is_some() || !self.vias.is_empty() || !self.avoid.is_empty()
+    }
+
     /// This search, also over the next service date when its time is past
     /// `date`'s midnight (see [`Self::across_midnight`]).
     #[must_use]
@@ -4327,6 +4346,7 @@ impl ReplanQuery {
             transit_ends: Vec::new(),
             across_midnight: false,
             next_morning: false,
+            live: true,
         }
     }
 
@@ -4454,6 +4474,7 @@ pub(crate) async fn regular_plan_query(
         transit_ends: Vec::new(),
         across_midnight: false,
         next_morning: false,
+        live: true,
     })
 }
 
@@ -4519,10 +4540,10 @@ async fn replan_permit(slot: ReplanSlot) -> Result<PlanPermit, (StatusCode, Stri
 }
 
 /// Plans one of a journey's alternative searches exactly as
-/// `GET /Trips/plan` would (`live=true`, same graph cache, overlay and leg
-/// details), holding `slot`. `Ok(None)` when no timetable is published for
-/// the date, or a transit stop end's network has none for it. The
-/// itineraries carry their live times (`departure_min`,
+/// `GET /Trips/plan` would (`live=true` unless [`ReplanQuery::live`] is off,
+/// same graph cache, overlay and leg details), holding `slot`. `Ok(None)` when
+/// no timetable is published for the date, or a transit stop end's network has
+/// none for it. The itineraries carry their live times (`departure_min`,
 /// `arrival_min`) and each train leg its `live`.
 pub(crate) async fn plan_for_journey(
     app: &App,
@@ -4554,7 +4575,7 @@ pub(crate) async fn plan_for_journey(
         max_changes: query
             .max_changes
             .min(trip_planning_itinerary::MAX_CHANGES_LIMIT),
-        live_requested: true,
+        live_requested: query.live,
         operator_rule: query.operator_rule.clone(),
         access: None,
         // Journey alternatives and the plan sweep ride trains only (spec §9).
@@ -5283,6 +5304,20 @@ mod transit_db_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_data_is_about_today_and_the_night_before() {
+        let now = "2026-07-15T23:30:00Z".parse().expect("instant");
+        let _now = crate::routes::pin_london_now_for_tests(now);
+        for (date, runs) in [
+            ("2026-07-14", false),
+            ("2026-07-15", true),
+            ("2026-07-16", true),
+            ("2026-07-17", false),
+        ] {
+            assert_eq!(runs_now(date.parse().expect("date")), runs, "{date}");
+        }
+    }
 
     fn replan_query(minute: u32) -> ReplanQuery {
         ReplanQuery::depart_after(
