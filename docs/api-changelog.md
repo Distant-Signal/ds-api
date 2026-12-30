@@ -3,6 +3,19 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: a log-in can name the option to use (DS-1352)
+
+Additive. `GET /public/auth/login` takes `with`: `discord`, `google`, `microsoft` or
+`staff`, spelled exactly so. It is passed on to the login service as `ds_login`, so a
+service that knows it can lead straight to that option instead of showing its choice
+screen. One that doesn't shows the screen as before.
+
+- Anything else is ignored and starts the ordinary log-in, never an error.
+- It works with `return_to`. With `reauth=1` it is ignored: a forced log-in always
+  starts at the ordinary screen.
+- It is only a hint: the person can still log in another way, and the session doesn't
+  say which was used.
+
 ## 2026-12-30: old platform walks say which platforms when a journey is repeated or moved (DS-1290)
 
 `GET /Journeys/{id}/repeat` keeps a journey's own walk before its first train and

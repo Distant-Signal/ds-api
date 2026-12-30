@@ -85,6 +85,10 @@ struct LoginParams {
     /// again (`prompt=login`, `max_age=0`). Used by the account deletion
     /// screen to satisfy `recent_login_required`.
     reauth: Option<String>,
+    /// The way of logging in the user chose: `discord`, `google`,
+    /// `microsoft` or `staff`. Anything else is ignored, and so is this
+    /// with `reauth`.
+    with: Option<String>,
 }
 
 /// Whether the login request asks for forced re-authentication.
@@ -142,17 +146,22 @@ async fn login(
 
     let params = params.ok().map(|Query(p)| p);
     let force_reauth = wants_reauth(params.as_ref().and_then(|p| p.reauth.as_deref()));
-    let (url, pkce_verifier, csrf_state, nonce) = match app.oidc.authorize_url(force_reauth).await {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::error!(error = ?err, "OIDC discovery/authorize_url failed");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "login temporarily unavailable",
-            )
-                .into_response();
-        }
-    };
+    let option = params
+        .as_ref()
+        .and_then(|p| p.with.as_deref())
+        .and_then(auth::oidc::LoginOption::from_param);
+    let (url, pkce_verifier, csrf_state, nonce) =
+        match app.oidc.authorize_url(force_reauth, option).await {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(error = ?err, "OIDC discovery/authorize_url failed");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "login temporarily unavailable",
+                )
+                    .into_response();
+            }
+        };
 
     // An invalid or malicious return_to -- including a query string that
     // failed to deserialize at all -- is discarded at the door and never
@@ -1213,6 +1222,73 @@ mod tests {
         };
         let json = serde_json::to_value(&response).expect("serializes");
         assert_eq!(json["groups"], serde_json::json!([]));
+    }
+}
+
+/// `GET /auth/login`, through the real router: what of its query reaches the
+/// login service. `#[sqlx::test]` modules run in the superuser pass only
+/// (`SQLX_TEST_SKIPS` in scripts/db-tests.py).
+#[cfg(test)]
+mod login_db_tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use sqlx::PgPool;
+    use tower::ServiceExt;
+
+    use crate::auth::oidc::{OidcClient, OidcConfig};
+
+    #[sqlx::test(migrator = "ds_store::migrate::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL (a role that can create databases)"]
+    async fn a_known_option_is_passed_on_and_any_other_is_ignored(pool: PgPool) {
+        let (server, _) = crate::auth::internal_oauth::test_support::mock_authentik().await;
+        let mut app = crate::test_support::inert_app(pool.clone());
+        std::sync::Arc::get_mut(&mut app)
+            .expect("the app is not shared yet")
+            .oidc = OidcClient::new(OidcConfig {
+            issuer_url: server.uri(),
+            client_id: "test-client".to_string(),
+            client_secret: "test-secret".to_string(),
+            redirect_url: "https://example.invalid/callback".to_string(),
+        })
+        .expect("oidc client");
+        let router = super::router().with_state(app);
+
+        for (query, option, prompt) in [
+            ("?with=discord&return_to=%2Flines", Some("discord"), None),
+            ("?reauth=1&with=staff", None, Some("login")),
+            ("?with=github&return_to=%2Flines", None, None),
+            ("?reauth=1&with=", None, Some("login")),
+            ("", None, None),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/auth/login{query}"))
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("login");
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT, "{query}");
+            let location = response.headers()[header::LOCATION]
+                .to_str()
+                .expect("ascii");
+            let url = openidconnect::url::Url::parse(location).expect("url");
+            let value = |name: &str| {
+                url.query_pairs()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.into_owned())
+            };
+            assert_eq!(value("ds_login").as_deref(), option, "{query}");
+            assert_eq!(value("prompt").as_deref(), prompt, "{query}");
+        }
+        let kept: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM oidc_login_state WHERE return_to = '/lines'")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        assert_eq!(kept, 2, "the option leaves return_to alone");
     }
 }
 
