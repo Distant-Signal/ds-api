@@ -82,7 +82,7 @@ async fn cleanup(pool: &PgPool) -> FixtureCleanup {
             .to_string(),
     );
     statements.extend([
-        "DELETE FROM stations WHERE crs IN ('ZZT', 'ZTB')".to_string(),
+        "DELETE FROM stations WHERE crs IN ('ZZT', 'ZTB', 'ZTC')".to_string(),
         format!("DELETE FROM transit_feed_versions WHERE network = '{NETWORK}'"),
         format!("DELETE FROM transit_networks WHERE network = '{NETWORK}'"),
         format!("DELETE FROM transit_rail_links WHERE network = '{NETWORK}'"),
@@ -429,6 +429,86 @@ async fn a_two_leg_journey_repeats_with_the_same_trains_and_its_walks_moved() {
     .await;
     assert_eq!(body["reason"], "same_operator", "{body}");
     assert_eq!(uids(&body["choice"]), ["TA0002", "TB0002"], "{body}");
+}
+
+/// A walk between two platforms of a station, saved with one name at both
+/// ends, says which is which once repeated, and once moved.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL"]
+async fn an_old_platform_walk_is_repeated_and_moved_with_its_codes() {
+    use crate::data::crs_groups;
+    struct GroupsGuard(std::sync::Arc<ds_store::station_groups::StationGroups>);
+    impl Drop for GroupsGuard {
+        fn drop(&mut self) {
+            crs_groups::replace(self.0.as_ref().clone());
+        }
+    }
+    let pool = connect().await;
+    let (_cleanup, token) = setup(&pool).await;
+    exec(
+        &pool,
+        "INSERT INTO stations (crs, name) VALUES ('ZTC', 'Repeat C')",
+    )
+    .await;
+    let _groups = GroupsGuard(crs_groups::current());
+    crs_groups::replace(
+        ds_store::station_groups::StationGroups::from_rows([
+            ("ZTC", "ZTC", "public"),
+            ("ZTC", "ZTD", "member"),
+        ])
+        .unwrap(),
+    );
+    let _now = crate::routes::pin_london_now_for_tests(london(day(DAY1), 6, 0));
+    let router = router(pool.clone());
+    let date = day(DAY1);
+    let journey = save(
+        &router,
+        &token,
+        json!([
+            {"trainUid": "TB0001", "serviceDate": DAY1, "originCrs": "ZTB", "destinationCrs": "ZTC"},
+            {"kind": "untracked", "transitMode": "walk", "originName": "Repeat C",
+             "destinationName": "Repeat C", "plannedDeparture": london(date, 8, 50),
+             "plannedArrival": london(date, 8, 55)},
+        ]),
+    )
+    .await;
+    let mut choice = Value::Null;
+    for basis in ["booked", "current"] {
+        let (status, body) = call(
+            &router,
+            "GET",
+            &format!("/Journeys/{journey}/repeat?date={DAY2}&basis={basis}"),
+            &token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        choice = body["choice"].clone();
+        let walk = &choice["legs"][1];
+        assert_eq!(walk["originName"], "Repeat C (ZTC)", "{body}");
+        assert_eq!(walk["destinationName"], "Repeat C (ZTD)", "{body}");
+    }
+    let (status, moved) = call(
+        &router,
+        "POST",
+        &format!("/Journeys/{journey}/move"),
+        &token,
+        Some(json!({"legs": request_legs(&choice)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let places: (String, String) = sqlx::query_as(
+        "SELECT origin_place, destination_place FROM journey_legs \
+         WHERE journey_id = $1 AND kind = 'untracked'",
+    )
+    .bind(journey)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        places,
+        ("Repeat C (ZTC)".to_string(), "Repeat C (ZTD)".to_string())
+    );
 }
 
 #[tokio::test]

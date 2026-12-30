@@ -2739,7 +2739,7 @@ async fn a_leg_deleted_with_a_code_for_a_name_stays_deleted() {
         vec![
             "DELETE FROM fixed_links WHERE to_crs = 'ZPC'".to_string(),
             "DELETE FROM tiploc_crs WHERE tiploc = 'RGTSTC'".to_string(),
-            "DELETE FROM stations WHERE crs = 'ZPC'".to_string(),
+            "DELETE FROM stations WHERE crs IN ('ZPC', 'ZPE')".to_string(),
         ],
     )
     .await;
@@ -2751,7 +2751,7 @@ async fn a_leg_deleted_with_a_code_for_a_name_stays_deleted() {
     .await;
     exec(
         &pool,
-        "INSERT INTO stations (crs, name) VALUES ('ZPC', 'Regular C')",
+        "INSERT INTO stations (crs, name) VALUES ('ZPC', 'Regular C'), ('ZPE', 'Regular E')",
     )
     .await;
     exec(
@@ -2761,7 +2761,18 @@ async fn a_leg_deleted_with_a_code_for_a_name_stays_deleted() {
          VALUES ('TUBE', 'ZPB', 'ZPC', 10, '0000', '2359', '1111111', 1)",
     )
     .await;
-    for (destination, legs) in [("ZPC", 1), ("Regular C", 1), ("ZPD", 2)] {
+    // Last, a station whose own name reads like another's code.
+    for (name, destination, legs) in [
+        ("Regular C", "ZPC", 1),
+        ("Regular C", "Regular C", 1),
+        ("Regular C", "ZPD", 2),
+        ("ZPE", "ZPE", 1),
+    ] {
+        exec(
+            &pool,
+            &format!("UPDATE stations SET name = '{name}' WHERE crs = 'ZPC'"),
+        )
+        .await;
         let journey = occurrence(&pool, "manual", "depart_after", "07:45", USUAL, date).await;
         exec(
             &pool,

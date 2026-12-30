@@ -449,6 +449,7 @@ async fn repeat(
     let Some((origin, destination, transit_ends)) = planned_ends(app, &shape).await? else {
         return Ok(unsupported(Unsupported::Transit, params.date, time, now));
     };
+    shape.name_platforms(&app.database).await;
     let original = journey_repeat::london_clock(shape.first_departure).1;
     let time = time.unwrap_or(original);
     let date = params
