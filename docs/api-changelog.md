@@ -3,6 +3,26 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-30: 16 more lines, and 79 stations that were on none (DS-1305)
+
+Data only; no field changes. The catalogue has 271 lines (was 255), so a client that
+keeps its own copy of the list should read it again. No line id changes or goes away.
+
+- New: `greater-anglia-ipswich-peterborough`, `gwr-gloucester-worcester`,
+  `lnwr-birmingham-liverpool`, `northern-brigg-line`, `northern-crewe-manchester`,
+  `northern-ellesmere-port-helsby`, `northern-hull-york`,
+  `northern-liverpool-newton-manchester`, `northern-newcastle-chathill`,
+  `northern-sheffield-doncaster`, `northern-sheffield-york`,
+  `northern-stalybridge-bolton-wigan`, `northern-stoke-manchester`,
+  `northern-styal-line`, `southern-wivelsfield-lewes`, `swr-eastleigh-fareham`.
+- Three names are longer, as the lines go further: `northern-erewash-valley` (to
+  Sheffield), `northern-liverpool-st-helens-wigan` (to Preston) and
+  `southern-metro-sutton` (to Epsom).
+- A new line has no trains or delay figures until the first timetable after the
+  deploy. Other lines' delay figures move then too, as trains count on their own line.
+- A custom line saved with operator `LN` or `WM` is read as `LM`, the code that its
+  trains and notices have.
+
 ## 2026-12-30: moving a journey that went wrong (DS-1362)
 
 `POST /Journeys/{id}/move` with a break open:
