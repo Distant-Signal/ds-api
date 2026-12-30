@@ -55,6 +55,24 @@ pub(crate) fn leg_place_sql(end: LegEnd, leg: &str) -> String {
     )
 }
 
+/// SQL for a journey's end as its first or last leg names it:
+/// [`leg_place_sql`], but the station alone for a walk between two codes of
+/// one station, saved as "London St Pancras International (SPL)" to "London
+/// St Pancras International (STP)" (DS-1267). The leg itself needs the codes;
+/// a journey's name, the calendar feed and a group's list don't. The website
+/// names a journey's own page by the same rule (`platformChangeStation`).
+pub(crate) fn journey_end_place_sql(end: LegEnd, leg: &str) -> String {
+    let place = leg_place_sql(end, leg);
+    format!(
+        "(CASE WHEN {leg}.transit_mode IN ('walk', 'transfer') \
+                AND {leg}.origin_place ~ '^.+ [(][A-Z]{{3}}[)]$' \
+                AND {leg}.destination_place ~ '^.+ [(][A-Z]{{3}}[)]$' \
+                AND {leg}.origin_place <> {leg}.destination_place \
+                AND left({leg}.origin_place, -6) = left({leg}.destination_place, -6) \
+               THEN left({leg}.origin_place, -6) ELSE {place} END)"
+    )
+}
+
 /// Mirrors `train_tracking::tracked_train_owner` exactly -- `None` for "no
 /// journey with that id"; the route layer maps both that and a mismatch to
 /// `404`, never `403` (this codebase's universal ownership convention).
@@ -4011,6 +4029,8 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
     let r_destination = leg_crs_sql(LegEnd::Destination, "jl", "ts", "tr");
     let r_origin_place = leg_place_sql(LegEnd::Origin, "jl");
     let r_destination_place = leg_place_sql(LegEnd::Destination, "jl");
+    let first_place = journey_end_place_sql(LegEnd::Origin, "jl");
+    let last_place = journey_end_place_sql(LegEnd::Destination, "jl");
     let pruned = pruned_leg_sql("jl", "ts");
     let snap_delay = format!(
         "(CASE WHEN {pruned} AND jl.final_recorded_at IS NOT NULL \
@@ -4040,10 +4060,10 @@ static LIST_JOURNEYS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
                         AS timetable_on_row, \
                     COUNT(*) OVER (PARTITION BY jl.journey_id) AS leg_count, \
                     FIRST_VALUE({r_origin}) OVER first_leg AS first_origin_crs, \
-                    FIRST_VALUE({r_origin_place}) OVER first_leg AS first_origin_place, \
+                    FIRST_VALUE({first_place}) OVER first_leg AS first_origin_place, \
                     FIRST_VALUE(jl.service_date) OVER first_leg AS first_service_date, \
                     FIRST_VALUE({r_destination}) OVER last_leg AS last_destination_crs, \
-                    FIRST_VALUE({r_destination_place}) OVER last_leg AS last_destination_place, \
+                    FIRST_VALUE({last_place}) OVER last_leg AS last_destination_place, \
                     FIRST_VALUE(jl.planned_arrival) OVER last_leg AS last_planned_arrival, \
                     COUNT(*) FILTER (WHERE jl.kind = 'train') OVER journey AS train_leg_count, \
                     COUNT(*) FILTER (WHERE jl.kind = 'train' AND jl.train_subscription_id IS NULL) \
@@ -9712,6 +9732,144 @@ mod db_tests {
         cleanup_user(&pool, viewer).await;
         delete_train(&pool, trains_id).await;
         delete_route_stations(&pool).await;
+    }
+
+    /// DS-1267: a walk between two codes of one station is saved with a code
+    /// after each name. As a journey's first or last leg it names the journey
+    /// by the station alone, in the owner's list (which the calendar feed and
+    /// connected apps read) and in a group's and a viewer's; the leg keeps
+    /// its codes. A place that ends like one next to another place is whole.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p api \
+                a_platform_walk_at_a_journeys_end_names_it_by_the_station_alone \
+                -- --ignored --test-threads=1`"]
+    async fn a_platform_walk_at_a_journeys_end_names_it_by_the_station_alone() {
+        let pool = connect().await;
+        let owner = "TEST-DS1267-OWNER";
+        let viewer = "TEST-DS1267-VIEWER";
+        cleanup_user(&pool, owner).await;
+        cleanup_user(&pool, viewer).await;
+        seed_user(&pool, owner).await;
+        seed_user(&pool, viewer).await;
+        let group_id = crate::data::groups::create_group(&pool, "DS-1267 group", owner)
+            .await
+            .expect("create a group");
+        sqlx::query(
+            "INSERT INTO group_members (group_id, user_id, role) VALUES ($1, $2, 'member')",
+        )
+        .bind(&group_id)
+        .bind(viewer)
+        .execute(&pool)
+        .await
+        .expect("seed member");
+
+        let cases = [
+            (
+                vec![
+                    ("Testbury Cross (ZXK)", "Testbury Cross (ZXL)"),
+                    ("Testbury Cross", "Testbury Park"),
+                    ("Testbury Park (ZXM)", "Testbury Park (ZXN)"),
+                ],
+                ("Testbury Cross", "Testbury Park"),
+            ),
+            (
+                vec![("Depot (ABC)", "Yard (DEF)")],
+                ("Depot (ABC)", "Yard (DEF)"),
+            ),
+            (vec![("Home", "Home")], ("Home", "Home")),
+        ];
+        for (walks, (from, to)) in cases {
+            let journey_id: i64 =
+                sqlx::query_scalar("INSERT INTO journeys (user_id) VALUES ($1) RETURNING id")
+                    .bind(owner)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("seed a journey");
+            for (order, (origin, destination)) in (1_i32..).zip(&walks) {
+                sqlx::query(
+                    "INSERT INTO journey_legs \
+                         (journey_id, leg_order, service_date, kind, match_mode, transit_mode, \
+                          origin_place, destination_place, planned_departure, planned_arrival) \
+                     VALUES ($1, $2, CURRENT_DATE, 'untracked', 'manual', 'walk', $3, $4, \
+                             now() + $2 * interval '1 hour', \
+                             now() + $2 * interval '1 hour' + interval '5 minutes')",
+                )
+                .bind(journey_id)
+                .bind(order)
+                .bind(origin)
+                .bind(destination)
+                .execute(&pool)
+                .await
+                .expect("seed a walk");
+            }
+            crate::data::groups::add_journey_to_group(&pool, &group_id, journey_id, owner)
+                .await
+                .expect("share the journey");
+
+            let legs = list_legs_for_journey(&pool, journey_id)
+                .await
+                .expect("list legs");
+            assert_eq!(legs[0].origin_place.as_deref(), Some(walks[0].0));
+            assert_eq!(legs[0].destination_place.as_deref(), Some(walks[0].1));
+
+            let ends = (Some(from), Some(to));
+            let mine = list_journeys_for_user(&pool, owner, ListInclude::OWN)
+                .await
+                .expect("list the owner's journeys");
+            let row = mine
+                .iter()
+                .find(|row| row.id == journey_id)
+                .expect("the journey is listed");
+            assert_eq!(
+                (
+                    row.first_origin_name.as_deref(),
+                    row.last_destination_name.as_deref()
+                ),
+                ends
+            );
+            let event = crate::data::calendar_feed::JourneyFacts::from(row);
+            assert_eq!(
+                (event.origin.as_str(), event.destination.as_str()),
+                (from, to)
+            );
+
+            let in_group = crate::data::groups::list_group_journeys(&pool, &group_id)
+                .await
+                .expect("list group journeys");
+            let row = in_group
+                .iter()
+                .find(|row| row.journey_id == journey_id)
+                .expect("the journey is in the group");
+            assert_eq!(
+                (
+                    row.first_origin_name.as_deref(),
+                    row.last_destination_name.as_deref()
+                ),
+                ends
+            );
+            let shared = crate::data::groups::list_shared_journeys_for_user(&pool, viewer)
+                .await
+                .expect("list journeys shared with the viewer");
+            let row = shared
+                .iter()
+                .find(|row| row.journey_id == journey_id)
+                .expect("the journey is shared with the viewer");
+            assert_eq!(
+                (
+                    row.first_origin_name.as_deref(),
+                    row.last_destination_name.as_deref()
+                ),
+                ends
+            );
+        }
+
+        sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(&group_id)
+            .execute(&pool)
+            .await
+            .expect("cleanup fixture group");
+        cleanup_user(&pool, owner).await;
+        cleanup_user(&pool, viewer).await;
     }
 
     /// DS-144: a new leg on a subscription made before its train had a

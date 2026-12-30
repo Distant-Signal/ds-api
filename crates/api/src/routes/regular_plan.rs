@@ -336,15 +336,9 @@ pub(crate) async fn plan_options(
     let mut codes: Vec<String> = Vec::new();
     let mut operators: Vec<String> = Vec::new();
     for itinerary in itineraries {
+        codes.extend(journey_alternatives::station_codes(&itinerary.legs));
         for leg in &itinerary.legs {
-            if let PlannedLeg::Train {
-                origin_crs,
-                destination_crs,
-                operator,
-                ..
-            } = leg
-            {
-                codes.extend(origin_crs.iter().chain(destination_crs).cloned());
+            if let PlannedLeg::Train { operator, .. } = leg {
                 operators.extend(operator.iter().cloned());
             }
         }

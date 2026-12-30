@@ -1057,17 +1057,7 @@ pub(crate) async fn plan_suggestions(
     let mut codes: Vec<String> = vec![origin.clone(), destination.clone()];
     codes.extend(board.clone());
     for planned in &plans {
-        for leg in &planned.itinerary.legs {
-            if let crate::data::trip_planning_itinerary::PlannedLeg::Train {
-                origin_crs,
-                destination_crs,
-                ..
-            } = leg
-            {
-                codes.extend(origin_crs.iter().cloned());
-                codes.extend(destination_crs.iter().cloned());
-            }
-        }
+        codes.extend(journey_alternatives::station_codes(&planned.itinerary.legs));
     }
     let state = analysis.states[index].as_ref();
     codes.extend(analysis.alight_crs(index));

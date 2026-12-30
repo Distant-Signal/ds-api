@@ -448,6 +448,24 @@ fn planned_transfer_mode(leg: &PlannedLeg) -> Option<&'static str> {
     )
 }
 
+/// The station codes to name `legs` by: each ride's and each walk's ends, as
+/// a walk can start or end a plan at a code no train in it calls at.
+pub fn station_codes(legs: &[PlannedLeg]) -> impl Iterator<Item = String> + '_ {
+    legs.iter().flat_map(|leg| {
+        let (PlannedLeg::Train {
+            origin_crs,
+            destination_crs,
+            ..
+        }
+        | PlannedLeg::Transfer {
+            origin_crs,
+            destination_crs,
+            ..
+        }) = leg;
+        origin_crs.iter().chain(destination_crs).cloned()
+    })
+}
+
 /// Station names for every code in `codes` (best effort): the shared
 /// [`queries::station_names_for_crs_batch`], so a platform pseudo-CRS
 /// (`RDZ`, `ALE`) reads as its station, not a bare code.
@@ -670,14 +688,35 @@ pub(crate) fn suggestion_legs(
                 else {
                     continue;
                 };
+                // Two codes of one station (St Pancras's `SPL` and `STP`)
+                // have one name, so each end has its code too, as the
+                // website saves such a walk. Not a `tiploc:` one.
+                let one_station = match (origin_stop, destination_stop, origin_crs, destination_crs)
+                {
+                    (None, None, Some(from), Some(to)) => {
+                        let (from, to) = (from.trim(), to.trim());
+                        let is_crs = |code: &str| {
+                            code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())
+                        };
+                        from != to
+                            && is_crs(from)
+                            && is_crs(to)
+                            && names.contains_key(from)
+                            && names.get(from) == names.get(to)
+                    }
+                    _ => false,
+                };
                 let place = |stop: &Option<Box<crate::data::tfl_stops::TflStopSummary>>,
                              crs: &Option<String>,
                              towards_stop: bool| {
                     stop.as_ref()
                         .map(|s| s.name.clone())
                         .or_else(|| {
-                            crs.as_ref()
-                                .map(|code| names.get(code.trim()).cloned().unwrap_or(code.clone()))
+                            crs.as_ref().map(|code| match names.get(code.trim()) {
+                                Some(name) if one_station => format!("{name} ({})", code.trim()),
+                                Some(name) => name.clone(),
+                                None => code.clone(),
+                            })
                         })
                         .or_else(|| {
                             // The tram or Tube station end of a walk.
@@ -1188,6 +1227,82 @@ mod tests {
         for field in ["transitNetwork", "transitLineId", "headsign"] {
             assert!(bus.get(field).is_none(), "{bus}");
         }
+    }
+
+    /// A walk at the end of a plan is named, not shown by its code.
+    #[test]
+    fn a_plans_station_codes_include_its_walks() {
+        let legs = [
+            ride(TransitServiceMode::Tube),
+            transfer("WALK", "STP", None, false, 5),
+        ];
+        assert_eq!(
+            super::station_codes(&legs).collect::<Vec<_>>(),
+            ["EUS", "STP"]
+        );
+    }
+
+    /// A walk between two codes of one station (St Pancras's `SPL` and `STP`)
+    /// says which each end is; one between two stations has their names, and
+    /// a stop has its own.
+    #[test]
+    fn a_walk_between_two_codes_of_one_station_keeps_them_apart() {
+        let names = HashMap::from(
+            [
+                ("SPL", "London St Pancras International"),
+                ("STP", "London St Pancras International"),
+                ("EUS", "London Euston"),
+                ("tiploc:STPANCI", "London St Pancras International"),
+            ]
+            .map(|(code, name)| (code.to_owned(), name.to_owned())),
+        );
+        let ends = |from: &str, to: &str, mode: &str, stops: bool| {
+            let mut leg = transfer(mode, to, None, stops, 5);
+            if let PlannedLeg::Transfer { origin_crs, .. } = &mut leg {
+                *origin_crs = Some(from.to_owned());
+            }
+            let legs = suggestion_legs(
+                &planned(vec![leg, ride(TransitServiceMode::Tube)]),
+                &names,
+                &HashMap::new(),
+            )
+            .expect("legs");
+            match &legs[0] {
+                SuggestionLeg::Untracked {
+                    origin_name,
+                    destination_name,
+                    ..
+                } => (
+                    origin_name.clone().expect("an origin"),
+                    destination_name.clone().expect("a destination"),
+                ),
+                SuggestionLeg::Train { .. } => panic!("a walk is untracked"),
+            }
+        };
+        let pair = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+        let platforms = pair(
+            "London St Pancras International (SPL)",
+            "London St Pancras International (STP)",
+        );
+        assert_eq!(ends("SPL", "STP", "WALK", false), platforms);
+        assert_eq!(ends("SPL", "STP", "TRANSFER", false), platforms);
+        assert_eq!(
+            ends("EUS", "STP", "WALK", false),
+            pair("London Euston", "London St Pancras International")
+        );
+        // Only a station code is shown, never a location's own.
+        for (from, to) in [("tiploc:STPANCI", "STP"), ("STP", "tiploc:STPANCI")] {
+            assert_eq!(
+                ends(from, to, "WALK", false),
+                pair(
+                    "London St Pancras International",
+                    "London St Pancras International"
+                )
+            );
+        }
+        assert_eq!(ends("XXA", "XXB", "WALK", false), pair("XXA", "XXB"));
+        let stop_names = ends("SPL", "STP", "WALK", true);
+        assert!(!stop_names.0.ends_with("(SPL)"), "{stop_names:?}");
     }
 
     /// The ranking's "no Tube" pick and its transfer weight see a

@@ -3,6 +3,21 @@
 Changes to the Distant Signal (DS) HTTP API that a client such as DS-MCP
 needs to know about. Newest first. Field names are as served (camelCase).
 
+## 2026-12-29: walks between two platforms of one station (DS-1267)
+
+A walk or transfer between two codes of one station, such as St Pancras's `SPL` and
+`STP`, had the same name at both ends. Where the api makes such a leg (another way
+after a missed train, and a regular journey's day), `originName` and
+`destinationName` now have the code after the name, as the website saves them:
+"London St Pancras International (SPL)" to "London St Pancras International (STP)".
+Show it as a change of platforms at that station.
+
+- A walk between two stations has their names as before. Legs already saved keep the
+  names they have.
+- `firstOriginName` and `lastDestinationName`, in `GET /Journeys/mine` and the lists
+  of shared journeys, have the station's name alone when the first or last leg is
+  such a walk. So does the calendar feed. Name a journey from these.
+
 ## 2026-12-29: a journey changed during a pause (DS-1233)
 
 Accepting a suggestion on a regular journey's day, or moving the day, while the
